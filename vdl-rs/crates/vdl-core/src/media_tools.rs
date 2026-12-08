@@ -8,7 +8,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
-/// 定位 `ffmpeg.exe`：程序目录/tools -> 祖先级 douyin-downloader/tools -> dist/tools -> PATH。
+/// 定位 `ffmpeg.exe`：程序目录/tools -> 祖先级 tools / vdl-rs/tools / sidecar/tools -> PATH。
 pub fn find_ffmpeg(base_dir: &Path) -> Option<PathBuf> {
     let mut candidates = vec![
         base_dir.join("tools").join("ffmpeg.exe"),
@@ -16,24 +16,14 @@ pub fn find_ffmpeg(base_dir: &Path) -> Option<PathBuf> {
     ];
     for root in base_dir.ancestors().take(6) {
         candidates.push(root.join("tools").join("ffmpeg.exe"));
-        candidates.push(root.join("douyin-downloader").join("tools").join("ffmpeg.exe"));
-        candidates.push(
-            root.join("douyin-downloader")
-                .join("dist")
-                .join("tools")
-                .join("ffmpeg.exe"),
-        );
+        candidates.push(root.join("vdl-rs").join("tools").join("ffmpeg.exe"));
+        candidates.push(root.join("sidecar").join("tools").join("ffmpeg.exe"));
     }
     if let Ok(exe) = std::env::current_exe() {
         for root in exe.ancestors().take(6) {
             candidates.push(root.join("tools").join("ffmpeg.exe"));
-            candidates.push(root.join("douyin-downloader").join("tools").join("ffmpeg.exe"));
-            candidates.push(
-                root.join("douyin-downloader")
-                    .join("dist")
-                    .join("tools")
-                    .join("ffmpeg.exe"),
-            );
+            candidates.push(root.join("vdl-rs").join("tools").join("ffmpeg.exe"));
+            candidates.push(root.join("sidecar").join("tools").join("ffmpeg.exe"));
         }
     }
     for c in candidates {

@@ -8,3 +8,11 @@ video_library.json.*
 manga_library.json
 manga_library.json.*
 video_covers/
+_preview_cache/
+tools/
+.venv/
+profiles/
+edge_profile*/
+sidecar/.venv/
+sidecar/**/__pycache__/
+**/*.py[cod]

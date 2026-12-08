@@ -40,52 +40,72 @@ pub fn discover_runtime_paths() -> RuntimePaths {
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // 1. Sidecar Python (douyin-downloader/.venv/Scripts/python.exe + app/core/sites.py)
-    let mut sidecar_root = None;
-    let mut sidecar_python = None;
+    // 1. 独立定位 Sidecar 脚本根目录（含 app/core/sites.py，优先 vdl-rs/sidecar 或 exe 同级 sidecar）
+    let mut sidecar_root: Option<PathBuf> = None;
     for r in &roots {
-        for cand_root in [r.clone(), r.join("douyin-downloader")] {
-            let py = cand_root.join(".venv").join("Scripts").join("python.exe");
-            let sites = cand_root.join("app").join("core").join("sites.py");
-            if py.is_file() && sites.is_file() {
+        for cand_root in [
+            r.join("sidecar"),
+            r.join("vdl-rs").join("sidecar"),
+            r.clone(),
+        ] {
+            if cand_root.join("app").join("core").join("sites.py").is_file() {
                 sidecar_root = Some(cand_root);
-                sidecar_python = Some(py);
                 break;
             }
         }
-        if sidecar_python.is_some() {
+        if sidecar_root.is_some() {
             break;
         }
     }
 
-    // 2. 探测已有 Cookie / Profile 资产目录（优先包含 edge_profile_bili / config.json 的真实用户运行时目录）
+    // 2. 独立定位 Python 运行时（优先 sidecar/.venv -> vdl-rs/.venv）
+    let mut sidecar_python: Option<PathBuf> = None;
+    let mut py_roots = Vec::new();
+    if let Some(ref sr) = sidecar_root {
+        py_roots.push(sr.clone());
+    }
+    for r in &roots {
+        py_roots.push(r.clone());
+        py_roots.push(r.join("vdl-rs"));
+        py_roots.push(r.join("sidecar"));
+    }
+    for pr in py_roots {
+        let py = pr.join(".venv").join("Scripts").join("python.exe");
+        if py.is_file() {
+            sidecar_python = Some(py);
+            break;
+        }
+    }
+
+    // 3. 探测已有 Cookie / Profile 资产目录（优先 vdl-rs/profiles 与同级 edge_profile*，再收集种子 config.json）
     let mut seed_config_path = None;
     let mut profile_root_dir = exe_dir.clone();
+    let mut profile_found = false;
     for r in &roots {
         for cand in [
-            r.join("douyin-downloader").join("dist").join("1.8.19.4"),
-            r.join("dist").join("1.8.19.4"),
-            r.join("douyin-downloader"),
+            r.join("profiles"),
+            r.join("vdl-rs").join("profiles"),
+            r.join("vdl-rs"),
             r.clone(),
         ] {
             let cfg = cand.join("config.json");
-            if cfg.is_file() {
-                if seed_config_path.is_none() {
-                    seed_config_path = Some(cfg);
-                }
-                if cand.join("edge_profile").is_dir() || cand.join("edge_profile_bili").is_dir() {
-                    profile_root_dir = cand;
-                    break;
-                }
+            if seed_config_path.is_none() && cfg.is_file() {
+                seed_config_path = Some(cfg);
+            }
+            if !profile_found
+                && (cand.join("edge_profile").is_dir() || cand.join("edge_profile_bili").is_dir())
+            {
+                profile_root_dir = cand;
+                profile_found = true;
             }
         }
-        if profile_root_dir != exe_dir {
+        if profile_found && seed_config_path.is_some() {
             break;
         }
     }
 
-    // 3. 应用自身的配置落盘目录：若从 Cargo `target/debug` 或 `target/release` 启动则统一落在 `vdl-rs/`，
-    //    部署到独立目录（同级存在 config.json）则落在 exe 同级，不污染原 `dist/1.8.19.4`。
+    // 4. 应用自身的配置落盘目录：若从 Cargo `target/debug` 或 `target/release` 启动则统一落在 `vdl-rs/`，
+    //    部署到独立目录（同级存在 config.json）则落在 exe 同级。
     let in_cargo_target = exe_dir
         .parent()
         .and_then(|p| p.file_name())
