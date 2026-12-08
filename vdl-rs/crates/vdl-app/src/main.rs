@@ -410,13 +410,29 @@ fn main() -> wry::Result<()> {
         })
         .build(&window)?;
 
+    fn initiate_clean_exit(window: &tao::window::Window, control_flow: &mut ControlFlow) {
+        static EXIT_GUARD: std::sync::Once = std::sync::Once::new();
+        window.set_visible(false);
+        EXIT_GUARD.call_once(|| {
+            vdl_parsers::sidecar::shutdown_worker_best_effort();
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                std::process::exit(0);
+            });
+        });
+        *control_flow = ControlFlow::Exit;
+    }
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *control_flow = ControlFlow::Exit,
+            } => initiate_clean_exit(&window, control_flow),
+            Event::LoopDestroyed => {
+                vdl_parsers::sidecar::shutdown_worker_best_effort();
+            }
             Event::UserEvent(ue) => match ue {
                 UserEvent::EvalScript(js) => {
                     let _ = webview.evaluate_script(&js);
@@ -430,9 +446,7 @@ fn main() -> wry::Result<()> {
                 UserEvent::MaximizeToggle => {
                     window.set_maximized(!window.is_maximized());
                 }
-                UserEvent::CloseWindow => {
-                    *control_flow = ControlFlow::Exit;
-                }
+                UserEvent::CloseWindow => initiate_clean_exit(&window, control_flow),
                 UserEvent::SetThemeStyle { dark: _dark, mica: _mica } => {
                     #[cfg(windows)]
                     apply_win11_dark_style(&window, _dark, _mica);

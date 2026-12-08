@@ -207,7 +207,10 @@
               <div class="stage-bay">
                 <div class="bay-top">
                   <span class="bay-label">MONITOR.A // PREVIEW FEED</span>
-                  <span class="fps-pill" id="qualityFpsBadge" style="display:none"></span>
+                  <div class="row" style="gap:6px">
+                    <span class="fps-pill" id="qualityFpsBadge" style="display:none"></span>
+                    <button class="btn btn-sm" id="btnPreviewLoop" title="预览循环：未开启" aria-pressed="false" style="display:none;padding:2px 8px;font-size:11px">循环</button>
+                  </div>
                 </div>
                 <div class="stage-box viewfinder" id="previewStage"></div>
               </div>
@@ -460,6 +463,7 @@
                   <button class="btn btn-sm" id="btnPlayNext" title="下一集 (PgDn)">下一集</button>
                 </div>
                 <div class="row">
+                  <button class="btn btn-sm" id="btnVidLoop" title="单曲循环：未开启 (L)" aria-pressed="false">循环</button>
                   <select class="select" id="playSpeed" style="padding:4px 8px;font-size:12px">
                     <option value="0.5">0.5x</option>
                     <option value="0.75">0.75x</option>
