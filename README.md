@@ -1,51 +1,111 @@
-# 视频下载器
+# VDL MK.II — 精密多平台媒体工作站
 
-个人自用的多站点视频 / 漫画下载与处理工具。Windows 桌面端已全面重构升级为原生 **Rust + WebView2 (`vdl-rs/`)**，Android 端位于 `flutter_app/`；两者解析与下载链路独立。
+![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B-orange?style=flat-square&logo=rust)
+![Platform](https://img.shields.io/badge/Windows-Win32_%2B_WebView2-0078D4?style=flat-square&logo=windows)
+![Async](https://img.shields.io/badge/Engine-Tokio_%2B_HTTP%2F2-2B7AE4?style=flat-square)
+![Android](https://img.shields.io/badge/Android-Flutter_3.47-02569B?style=flat-square&logo=flutter)
+![Sites](https://img.shields.io/badge/Platforms-9_Sites-0E8A58?style=flat-square)
+![Release](https://img.shields.io/badge/Version-v2.0.0-141820?style=flat-square)
 
-仅供个人学习与备份使用。
+> 个人自用的多站点视频 / 图文 / 漫画解析与高速下载工作站。Windows 桌面端全面重构为原生 **Rust + WebView2 (`vdl-rs/`)**，以工业仪表控制台为设计语言重构全套交互界面；Android 端位于 `flutter_app/`，双端解析与下载链路完全独立。
 
-## 目录结构
+---
 
+## 界面一览
+
+> **Gunmetal Dark 工业暗黑主控制台** · 无边框 Win11 Mica 窗口 · 约 `5.6 MiB` 单文件发布 · 十位数毫秒级冷启动与实时硬件遥测状态栏
+
+![VDL MK.II 首页解析控制台](docs/assets/shot-home.png)
+
+| 下载任务总线与队列管理 | 媒体处理工具箱（WebP → MP4 / MP4 → GIF） |
+| :---: | :---: |
+| ![下载任务总线与队列管理](docs/assets/shot-tasks.png) | ![媒体处理工具箱](docs/assets/shot-tools.png) |
+| **精密时间轴 · 无损原始帧截取 (`Raw Frame Scrubber`)** | **Braun 银灰陶瓷浅色主题 · 作者主页批量抓拍** |
+| ![精密时间轴原始帧截取](docs/assets/shot-frames.png) | ![Braun 陶瓷浅色批量抓拍](docs/assets/shot-batch-light.png) |
+
+---
+
+## 架构与核心特性
+
+桌面端采用 **原生 Rust 主路径 + 轻量化无 GUI Python Sidecar 兜底** 的混合架构：常见站点直接由 Rust 异步连接池完成毫秒级解析与高并发传输；仅在遇到复杂前端 JS 挑战（YouTube 签名、禁漫切片反混淆、Edge 网页扫码登录与深层风控增强）时按需调度本地 `vdl-rs/sidecar/`。
+
+```mermaid
+flowchart LR
+    UI["WebView2 工业控制前端 · vdl-app/ui"] -->|JSON-RPC IPC| CORE["vdl-app + vdl-core · Tokio 调度与本地库"]
+    CORE --> PARSER["vdl-parsers · 原生 HTTP/2 极速解析"]
+    PARSER -->|常规链路| DL["分段并发下载引擎 · Overlapped I/O"]
+    PARSER -->|JS 挑战 / Edge 登录 / 禁漫| SIDECAR["vdl-rs/sidecar · 常驻 JSON-Lines 桥接"]
+    CORE --> PROXY["Hyper 本地媒体代理 · 自动降级预览"]
+    CORE --> FF["FFmpeg / FFprobe · 合流与离线工坊"]
 ```
+
+- **双模高速解析引擎**：原生 Rust 覆盖抖音、Bilibili、X、Instagram、小红书、Pornhub、Hanime1 快路径；抖音低画质兜底与 YouTube / 禁漫自动无缝切入常驻 Sidecar。
+- **Overlapped 无锁并发落盘与 PCDN 躲避**：大文件自动多线程分片并发下载并按字节偏移原位写入，支持断点续传重连、B 站 CDN 质量优选（优先 UPOS / 自动躲避问题 PCDN）、下载完成自动写系统剪贴板（`CF_HDROP`）。
+- **内置本地视频库与沉浸式播放器**：自动收录已下载媒体与扫描导入目录，支持封面提取、续播进度保存、倍速/全屏播放，以及 WebView2 流畅预览自动画质降级策略。
+- **漫画书架与离线媒体工坊**：支持禁漫下载完成自动入库阅读、全本地化的 **WebP → MP4**、**两遍调色板 MP4 → GIF** 与 **毫秒级起止点逐帧导图**，底层直接复用同一套 `ffmpeg.exe` / `ffprobe.exe`。
+- **双色工业交互体系**：内建 Gunmetal Dark 深色工作台与 Braun 银灰陶瓷浅色主题，支持 Win11 Mica 材质、10 套强调色与动画减弱模式，所有设置即时生效。
+
+---
+
+## 支持的站点
+
+| 站点 | 解析链路（桌面端） | 核心能力 | 两端支持 |
+| :--- | :--- | :--- | :---: |
+| **抖音** | Rust 原生 + Sidecar 增强 | 无水印解析、多画质补全、作者主页批量、Live 动图转 GIF | 桌面 ✅ / 安卓 ✅ |
+| **Bilibili** | Rust 原生 HTTP/2 | DASH 高码率音视频无损合流、UPOS CDN 优选、流畅降级预览 | 桌面 ✅ / 安卓 ✅ |
+| **小红书** | Rust 原生 + Sidecar 兜底 | App 分享短链与网页解析（含实况图文） | 两端 ✅ |
+| **X (Twitter)** | Rust 原生 + Sidecar 兜底 | 多清晰度视频与图集，支持 Cookie / Edge 登录态敏感内容 | 两端 ✅ |
+| **Instagram** | Rust 原生 + Sidecar 兜底 | Reels / 帖子 / 多图集与登录态读取 | 仅桌面 |
+| **YouTube** | Sidecar (`yt-dlp` + Node) | 高画质音视频分离合流与后台网页登录 | 仅桌面 |
+| **Pornhub / Hanime1** | Rust 原生 HTTP/2 | 视频信息解析与 HLS / TLS 直链下载 | 桌面 ✅ / 安卓 ✅ |
+| **禁漫天堂** | Sidecar (`jmcomic`) | 车号与链接直达、分章逐页解密预览、漫画书架阅读器 | 两端 ✅ |
+
+---
+
+## 工程结构
+
+```text
 .
 ├── vdl-rs/                  # Windows 原生桌面端（Rust + WebView2 + Tokio）与 CLI
 │   ├── crates/
-│   │   ├── vdl-core/        # 配置、分片下载引擎、媒体代理、本地库、FFmpeg 工具封装
-│   │   ├── vdl-parsers/     # 9 大站点原生 HTTP/2 解析 + 精简 Python Sidecar 桥接
-│   │   ├── vdl-app/         # Win32 无边框窗口 + 工业控制面板前端 (ui/)
-│   │   └── vdl-cli/         # 命令行工具与基准测试
+│   │   ├── vdl-core/        # 配置、分片下载引擎、媒体代理、本地库、FFmpeg 封装
+│   │   ├── vdl-parsers/     # 多平台原生解析与持久化 Sidecar JSON-Lines 桥接
+│   │   ├── vdl-app/         # Win32 无边框窗口 + VDL MK.II 工业控制界面 (ui/)
+│   │   └── vdl-cli/         # 命令行解析、下载与基准测试工具
 │   └── sidecar/             # 轻量化风控/登录/禁漫/WebP 合成 Python 运行时（无 GUI）
-├── flutter_app/             # Android 端（Flutter + 原生合成桥）
-├── docs/                    # 设计与功能文档
+├── flutter_app/             # Android 端（Flutter + 原生媒体合成桥）
+├── docs/                    # 设计规格、功能细节与 README 界面截图 (docs/assets/)
 ├── release-notes/           # 各版本发布说明
 └── website/                 # 静态下载展示页
 ```
+
+---
 
 ## 快速开始
 
 ### Windows 桌面端 (`vdl-rs`)
 
-环境要求：Windows 10 / 11（带 WebView2）、Rust 1.90+、MSVC 工具链、本机 Microsoft Edge；如需使用风控过盾、Edge 网页登录、禁漫与 WebP 合成 Sidecar 能力，需为 `vdl-rs/sidecar/` 配置 Python 3.10+ 虚拟环境。
+环境要求：Windows 10 / 11（内置 WebView2）、Rust 1.85+、MSVC 工具链、本机 Microsoft Edge；若需使用风控过盾、Edge 网页登录、YouTube、禁漫与动态 WebP 合成，需配置 Python 3.10+ 虚拟环境并安装 Sidecar 依赖。
 
 ```powershell
-# 1. 可选：准备 Sidecar 运行时依赖
+# 1. 可选：初始化 Sidecar 运行时虚拟环境
 cd vdl-rs/sidecar
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 
-# 2. 编译与运行
+# 2. 运行测试并编译 Release 桌面端与 CLI
 cd ..
 cargo test --workspace
 cargo build --release -p vdl-app -p vdl-cli
 .\target\release\vdl-app.exe
 ```
 
-- 音视频合并、MP4 转 GIF 与导出原始帧依赖 `ffmpeg.exe` / `ffprobe.exe`（可置于 `vdl-rs/tools/` 或在应用「账号与设置」页一键下载）。
-- `config.json`、`logs/`、`tools/`、`.venv/`、本地媒体库与 `target/` 均已通过 `.gitignore` 排除。
+- **媒体合并组件**：音视频合流、MP4 转 GIF 与导出原始帧依赖 `ffmpeg.exe` 与 `ffprobe.exe`（可置于 `vdl-rs/tools/` 或在应用「账号与设置」页内一键在线下载）。
+- **本地运行时目录**：`config.json`、`logs/`、`profiles/`、`tools/`、`.venv/`、本地媒体库记录与 `target/` 均已通过 `.gitignore` 排除，不会泄露个人登录凭据。
 
 ### Android 端 (`flutter_app`)
 
-环境：Flutter 3.47（Dart 3.13）、Android SDK 34（`minSdk` 24）、JDK 17+。
+环境要求：Flutter 3.47（Dart 3.13+）、Android SDK 34（`minSdk` 24）、JDK 17+。
 
 ```bash
 cd flutter_app
@@ -54,27 +114,18 @@ flutter build apk --release
 flutter test
 ```
 
-## 支持的站点
-
-| 站点 | 能力 | 两端 |
-|---|---|---|
-| 抖音 | 去水印、作者主页批量、Live 动图转 GIF | 桌面 ✅ / 安卓 ✅ |
-| B 站 | DASH 音视频合并、流畅预览自动降级 | 桌面 ✅ / 安卓 ✅ |
-| 小红书 | App 分享链接解析（含实况图文） | 两端 ✅ |
-| X (Twitter) | 敏感内容支持（Cookie / 登录） | 两端 ✅ |
-| Instagram | 需登录内容与图集支持 | 仅桌面 |
-| YouTube | 高画质音视频分离与后台登录 | 仅桌面 |
-| Pornhub / hanime1 | 解析与 HLS/TLS 直链支持 | 桌面 ✅ / 安卓 ✅ |
-| 禁漫天堂 | 在线章节预览、切片解码与漫画书架阅读器 | 两端 ✅ |
+---
 
 ## 第三方代码与许可
 
 本仓库**未声明许可证**（个人自用项目，保留所有权利）。未授权任何人使用、复制、修改或分发。
 
-| 位置 | 来源 | 许可证 | 参与构建 |
-|---|---|---|---|
-| `vdl-rs/sidecar/app/core/xhsapi/` | [cv-cat/Spider_XHS](https://github.com/cv-cat/Spider_XHS)（派生裁剪） | **上游未声明** | Sidecar 运行时 |
+| 位置 | 来源 | 许可证 | 用途 |
+| :--- | :--- | :--- | :--- |
+| `vdl-rs/sidecar/app/core/xhsapi/` | [cv-cat/Spider_XHS](https://github.com/cv-cat/Spider_XHS)（派生裁剪） | **上游未声明** | Sidecar 小红书签名运行时 |
 
-## 免责
+---
 
-个人学习与备份用途，解析能力来自公开网页接口。下载、存储、传播内容的责任由使用者自负。
+## 免责声明
+
+本项目仅供个人学习与备份使用，解析能力来自各平台公开网页接口；下载、存储与传播内容的责任均由使用者自负。
