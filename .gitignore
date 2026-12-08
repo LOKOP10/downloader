@@ -50,7 +50,8 @@ captures/
 
 # ---------- 敏感数据（绝不公开）----------
 # Edge 浏览器用户配置：含 cookie / 登录态
-edge_profile/
+edge_profile*/
+profiles/
 # 浏览器调试配置
 browser_profile/
 # 密钥 / 凭据
@@ -59,9 +60,9 @@ browser_profile/
 cookies*.json
 cookie*.txt
 config.local.json
-# 运行时配置：源码运行时 config.json 就写在项目根目录，里面明文存 Cookie。
-# 忽略掉，避免登录一次之后整份凭据被误提交（默认值在 core/config.py 里）。
-douyin-downloader/config.json
+# 运行时配置：源码运行时 config.json 写在应用目录，里面明文存 Cookie。
+# 忽略掉，避免登录一次之后整份凭据被误提交。
+config.json
 # 本地漫画路径、阅读进度与收藏，不提交个人书架。
 manga_library.json*
 .manga-*.tmp
@@ -125,10 +126,6 @@ Desktop.ini
 /build-archive/
 /cleanup-report/
 .runtime-temp/
-
-# 离屏几何回归测试临时配置
-/douyin-downloader/colfix_*/
-/douyin-downloader/colreg_*/
 
 # ---------- 网站（website/）----------
 # wrangler 在部署目录留下的本地缓存，不是站点内容

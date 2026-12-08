@@ -52,9 +52,8 @@ WebP 转 MP4、MP4 转 GIF、设置八页，底部状态条常驻显示后台任
 - 转换结果可用系统默认图片查看器预览，或直接打开输出目录。
 
 ```bash
-cd douyin-downloader
-python -m unittest discover -s tests -p "test_mp4_to_gif.py" -v
-python -m unittest discover -s tests -p "test_gif_interface.py" -v
+cd vdl-rs
+cargo test --workspace
 ```
 
 ### 抖音图文动图转 GIF
@@ -89,9 +88,9 @@ Ctrl + 滚轮、`+` / `-` 缩放，`0` 恢复适配。F11 或双击全屏，Tab 
 `manga_library.json.bak`）。损坏记录会尝试备份恢复，原漫画图片不会被修改。书架包含个人本地路径，
 已加入 `.gitignore`。移动漫画文件夹后请重新添加新路径，再移除旧记录。
 
-漫画功能复用 PySide6 与项目现有 UI 组件，无新增运行依赖。
+漫画与桌面端主体采用 Rust（`vdl-rs`）+ WebView2 架构构建，解析兜底复用轻量化 `vdl-rs/sidecar` 引擎。
 
 ```bash
-cd douyin-downloader
-python -m unittest discover -s tests -p "test_manga*.py" -v
+cd vdl-rs
+cargo test --workspace
 ```

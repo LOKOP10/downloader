@@ -1,0 +1,8 @@
+# VDL Rust Sidecar 最小 Python 运行依赖（不含 PySide6/PyInstaller）
+requests>=2.31.0
+Pillow>=10.0,<13
+playwright>=1.40.0
+curl_cffi>=0.15.0
+yt-dlp>=2026.10.26
+yt-dlp-ejs>=0.8.0
+jmcomic>=2.7.0
