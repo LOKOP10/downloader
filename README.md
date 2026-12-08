@@ -7,8 +7,6 @@
 ![Sites](https://img.shields.io/badge/Platforms-9_Sites-0E8A58?style=flat-square)
 ![Release](https://img.shields.io/badge/Version-v2.0.0-141820?style=flat-square)
 
-> 个人自用的多站点视频 / 图文 / 漫画解析与高速下载工作站。Windows 桌面端全面重构为原生 **Rust + WebView2 (`vdl-rs/`)**，以工业仪表控制台为设计语言重构全套交互界面；Android 端位于 `flutter_app/`，双端解析与下载链路完全独立。
-
 ---
 
 ## 界面一览
