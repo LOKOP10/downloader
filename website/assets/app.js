@@ -35,12 +35,12 @@
     var caption = document.getElementById("shotCaption");
     var tabs = shotsRoot.querySelectorAll(".tab");
     var meta = {
-      home: "粘贴一条链接，选清晰度，下载。解析结果展会在下方，不用切页。",
-      batch: "贴一个作者主页，整页作品一次抓取，按作者自动建目录。",
-      task: "队列进度与失败重试都在这里；底部日志记录解析与下载的关键节点。",
-      manga: "文件夹即一本书，按自然排序翻页；支持搜索、收藏与阅读进度。",
-      converter: "多选或拖入 WebP，批量转换或按顺序合并成一个 MP4。",
-      setting: "Cookie、下载目录、命名规则、主题与强调色都在设置页。"
+      home: "粘贴一条链接，选清晰度并支持循环预览或直接下载；边栏实时显示引擎与代理状态。",
+      batch: "支持抖音作者主页全量抓取与多行混排并发入队，按作者自动建目录并支持增量去重。",
+      task: "多线程分段并发进度与失败重试控制台，底部可随时展开实时 SYS.LOG 终端流水。",
+      manga: "文件夹即一本书，自然排序翻页；支持搜索、收藏、阅读进度与禁漫下载自动入库。",
+      converter: "本地媒体处理工坊：WebP 转 MP4、调色板 MP4 转 GIF 与精密时间轴原始帧导出。",
+      setting: "7 平台 Cookie / Edge 登录态槽位、下载引擎参数、深浅双色主题与 10 套强调色。"
     };
     var cache = {};
 

@@ -336,9 +336,29 @@ struct WorkerProc {
 }
 
 static WORKER: OnceLock<Arc<Mutex<Option<WorkerProc>>>> = OnceLock::new();
+static WORKER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn worker_slot() -> &'static Arc<Mutex<Option<WorkerProc>>> {
     WORKER.get_or_init(|| Arc::new(Mutex::new(None)))
+}
+
+/// 窗口退出前无锁快速清理常驻 Sidecar 子进程，避免关窗后后台残留 `python.exe`。
+pub fn shutdown_worker_best_effort() {
+    let pid = WORKER_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut guard) = worker_slot().try_lock() {
+        if let Some(mut w) = guard.take() {
+            let _ = w.child.start_kill();
+        }
+    }
+    if pid != 0 {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut killer = std::process::Command::new("taskkill");
+            killer.creation_flags(CREATE_NO_WINDOW);
+            let _ = killer.args(["/F", "/T", "/PID", &pid.to_string()]).output();
+        }
+    }
 }
 
 async fn ensure_worker(hint: &Path) -> Result<(), String> {
@@ -360,9 +380,11 @@ async fn ensure_worker(hint: &Path) -> Result<(), String> {
         .arg(RESIDENT_BRIDGE_PY)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|e| format!("启动 Sidecar 失败: {e}"))?;
+    WORKER_PID.store(child.id().unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
     let stdin = child.stdin.take().ok_or("Sidecar stdin missing")?;
     let stdout = child.stdout.take().ok_or("Sidecar stdout missing")?;
     *guard = Some(WorkerProc {
@@ -434,6 +456,7 @@ pub async fn call_sidecar(
         }
         _ => {
             // 超时或 EOF：清理已损坏的子进程以备下次重建
+            WORKER_PID.store(0, std::sync::atomic::Ordering::SeqCst);
             let _ = w.child.kill().await;
             *guard = None;
             Err(format!("Sidecar 命令 `{cmd_name}` 超时或异常退出"))
@@ -488,7 +511,8 @@ where
         .arg(STREAM_JOB_PY)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|e| format!("启动 Sidecar 任务失败: {e}"))?;
     let mut stdin = BufWriter::new(child.stdin.take().ok_or("Sidecar stdin missing")?);

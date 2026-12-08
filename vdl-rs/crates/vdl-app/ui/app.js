@@ -92,6 +92,7 @@
     filteredVideos: [],
     playingIdx: -1,
     videoCtrlHidden: false,
+    videoLoop: (() => { try { return localStorage.getItem("vdl_video_loop") === "1"; } catch { return false; } })(),
     mangaBooks: [],
     mangaPrefs: { fit: "page", rtl: false, paper: false },
     mangaPages: [],
@@ -494,7 +495,10 @@
     videoEl.onplay = () => { syncPos(); audioEl.play().catch(() => {}); };
     videoEl.onpause = () => audioEl.pause();
     videoEl.onseeking = () => { audioEl.currentTime = videoEl.currentTime || 0; };
-    videoEl.onseeked = () => { audioEl.currentTime = videoEl.currentTime || 0; };
+    videoEl.onseeked = () => {
+      audioEl.currentTime = videoEl.currentTime || 0;
+      if (!videoEl.paused && audioEl.paused) audioEl.play().catch(() => {});
+    };
     videoEl.onratechange = () => { audioEl.playbackRate = videoEl.playbackRate; };
     videoEl.onvolumechange = () => { audioEl.muted = videoEl.muted; audioEl.volume = videoEl.volume; };
     videoEl.onwaiting = () => audioEl.pause();
@@ -616,10 +620,11 @@
     hintBar.style.display = "none";
     stopHomePreviewAudio();
 
-    // 重置禁漫预览面板
+    // 重置禁漫与预览循环状态
     state.jmSessionId = "";
     document.getElementById("jmChapterSel").style.display = "none";
     document.getElementById("jmPageNav").style.display = "none";
+    document.getElementById("btnPreviewLoop").style.display = "none";
     jmBar.style.display = info.source === "jmcomic" ? "block" : "none";
 
     if (info.is_image && res.image_proxies?.length) {
@@ -643,7 +648,10 @@
       const video = document.createElement("video");
       video.controls = true;
       video.preload = "metadata";
+      video.loop = !!state.videoLoop;
       stage.appendChild(video);
+      document.getElementById("btnPreviewLoop").style.display = "inline-block";
+      applyVideoLoopUi();
       loadHomePreviewVideo(video, res.recommended_preview || opts[0], res.cover_proxy);
       sel.onchange = async () => {
         const idx = Number(sel.value);
@@ -1140,6 +1148,29 @@
   const vidEl = document.getElementById("localVideoPlayer");
   const playerStage = document.getElementById("localPlayerStage");
 
+  function applyVideoLoopUi() {
+    const on = !!state.videoLoop;
+    vidEl.loop = on;
+    const pv = document.querySelector("#previewStage video");
+    if (pv) pv.loop = on;
+    ["btnVidLoop", "btnPreviewLoop"].forEach(id => {
+      const btn = document.getElementById(id);
+      if (!btn) return;
+      btn.classList.toggle("btn-primary", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+      btn.title = id === "btnVidLoop"
+        ? (on ? "单曲循环：已开启 (L)" : "单曲循环：未开启 (L)")
+        : (on ? "预览循环：已开启" : "预览循环：未开启");
+    });
+  }
+
+  function toggleVideoLoop() {
+    state.videoLoop = !state.videoLoop;
+    try { localStorage.setItem("vdl_video_loop", state.videoLoop ? "1" : "0"); } catch {}
+    applyVideoLoopUi();
+    toast(state.videoLoop ? "已开启循环播放" : "已关闭循环播放");
+  }
+
   function syncPlayerUi() {
     document.getElementById("btnVidPlay").textContent = vidEl.paused ? "播放" : "暂停";
     document.getElementById("btnVidMute").textContent = vidEl.muted || vidEl.volume === 0 ? "🔇" : "🔊";
@@ -1161,6 +1192,8 @@
     document.getElementById("localControlsOverlay").classList.remove("hidden-ctrl");
 
     vidEl.src = item.play_url;
+    vidEl.loop = !!state.videoLoop;
+    applyVideoLoopUi();
     vidEl.playbackRate = Number(document.getElementById("playSpeed").value || 1);
     vidEl.volume = Number(document.getElementById("vidVolSlider").value || 80) / 100;
 
@@ -1230,6 +1263,8 @@
     playVideoAt((state.playingIdx + 1) % state.filteredVideos.length);
   };
   document.getElementById("playSpeed").onchange = (e) => { vidEl.playbackRate = Number(e.target.value || 1); };
+  document.getElementById("btnVidLoop").onclick = toggleVideoLoop;
+  document.getElementById("btnPreviewLoop").onclick = toggleVideoLoop;
   document.getElementById("btnVidMute").onclick = () => { vidEl.muted = !vidEl.muted; syncPlayerUi(); };
   document.getElementById("vidVolSlider").oninput = (e) => { vidEl.volume = Number(e.target.value) / 100; vidEl.muted = false; syncPlayerUi(); };
   document.getElementById("btnVidHideCtrl").onclick = () => {
@@ -1251,6 +1286,7 @@
     ["← / →", "后退 / 快进 5 秒"],
     ["↑ / ↓", "音量增大 / 减小 5%"],
     ["M", "静音切换"],
+    ["L", "单曲循环开关"],
     ["0", "从头播放"],
     ["PgUp / PgDn", "上一集 / 下一集"],
     ["F11 或 双击画面", "进入 / 退出全屏"],
@@ -1722,6 +1758,7 @@
       else if (e.key === "ArrowUp") { e.preventDefault(); stepVidVol(0.05); }
       else if (e.key === "ArrowDown") { e.preventDefault(); stepVidVol(-0.05); }
       else if (e.key.toLowerCase() === "m") { document.getElementById("btnVidMute").click(); }
+      else if (e.key.toLowerCase() === "l") { document.getElementById("btnVidLoop").click(); }
       else if (e.key === "0") { document.getElementById("btnVidRestart").click(); }
       else if (e.key === "PageUp") { e.preventDefault(); document.getElementById("btnPlayPrev").click(); }
       else if (e.key === "PageDown") { e.preventDefault(); document.getElementById("btnPlayNext").click(); }
@@ -2540,6 +2577,7 @@
     fillSettingsForm(state.config, data.proxy_desc, data.ffmpeg_path);
     renderAccounts();
     renderTasks();
+    applyVideoLoopUi();
     pollLogs();
   }).catch(e => toast("初始化失败: " + e.message));
 })();
