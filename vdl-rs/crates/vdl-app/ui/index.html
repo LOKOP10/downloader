@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>VDL MK.II — 精密多平台媒体工作站</title>
+  <link rel="icon" type="image/png" href="app-icon.png" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -12,10 +13,7 @@
   <header class="titlebar" id="titlebar">
     <div class="titlebar-left">
       <span class="led-dot live" title="核心引擎在线"></span>
-      <svg class="brand-glyph" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6">
-        <path d="M2 6V2h4M14 2h4v4M18 14v4h-4M6 18H2v-4"/>
-        <polygon points="8,6.5 14,10 8,13.5" fill="currentColor" stroke="none"/>
-      </svg>
+      <img class="brand-glyph" src="app-icon.png" alt="VDL" />
       <span class="brand-name">VDL <span class="brand-mk">MK.II</span></span>
       <span class="sys-divider"></span>
       <span class="boot-pill" id="bootPill">BOOT -- ms</span>
@@ -823,6 +821,10 @@
             </div>
           </div>
           <div class="setting-row">
+            <div><div class="setting-label">全局剪贴板链接嗅探</div><div class="setting-desc">复制受支持平台的分享文案、链接或禁漫车号 (JM123) 时自动识别并提示解析</div></div>
+            <input type="checkbox" id="cfgClipboardSniff" />
+          </div>
+          <div class="setting-row">
             <div><div class="setting-label">文件命名规则</div><div class="setting-desc">「唯一命名」= 作品ID + 标题 + 时间戳：同一作品不重名、可增量去重</div></div>
             <select class="select" id="cfgNaming">
               <option value="unique_id">唯一命名</option>
@@ -1046,6 +1048,24 @@
   <div class="drop-target-frame">
     <div class="drop-kicker">INGEST READY // DROP TO LOAD</div>
     <div>松开即可导入当前工作区</div>
+  </div>
+</div>
+
+<!-- 剪贴板信号嗅探悬浮提示条 -->
+<div class="clip-sniff-bar" id="clipSniffBar" role="status" aria-live="polite">
+  <div class="clip-sniff-head">
+    <div class="row" style="gap:6px">
+      <span class="led-dot live"></span>
+      <span class="clip-sniff-kicker">SIGNAL INTERCEPT</span>
+      <span class="clip-sniff-badge" id="clipSniffBadge">LINK</span>
+    </div>
+    <button class="clip-sniff-x" id="btnClipSniffClose" title="关闭">✕</button>
+  </div>
+  <div class="clip-sniff-url mono" id="clipSniffText" title=""></div>
+  <div class="clip-sniff-actions">
+    <button class="btn btn-sm btn-primary" id="btnClipSniffParse">立即解析</button>
+    <button class="btn btn-sm" id="btnClipSniffBatch" style="display:none">去批量抓拍</button>
+    <button class="btn btn-sm" id="btnClipSniffIgnore">忽略</button>
   </div>
 </div>
 

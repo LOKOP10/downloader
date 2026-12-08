@@ -6,11 +6,11 @@ mod ipc;
 use ipc::{dispatch_ipc, AppState, IpcRequest};
 use serde_json::json;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+use tao::window::{Icon, WindowBuilder};
 use wry::http::{header::CONTENT_TYPE, Request, Response};
 use wry::WebViewBuilder;
 
@@ -21,10 +21,77 @@ use vdl_core::http_pool::HttpPool;
 use vdl_core::media_proxy::MediaProxyServer;
 use vdl_core::paths::discover_runtime_paths;
 use vdl_core::proxy::{ProxyManager, ProxyMode};
+use vdl_parsers::extract_sniffable_link;
 
 const HTML_INDEX: &str = include_str!("../ui/index.html");
 const CSS_STYLES: &str = include_str!("../ui/styles.css");
 const JS_APP: &str = include_str!("../ui/app.js");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/app.png");
+const APP_ICON_SVG: &str = include_str!("../../../assets/app.svg");
+const APP_ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/app_64.rgba");
+
+fn load_window_icon() -> Option<Icon> {
+    Icon::from_rgba(APP_ICON_RGBA_64.to_vec(), 64, 64).ok()
+}
+
+fn spawn_clipboard_watcher(state: Arc<AppState>, rt_handle: &tokio::runtime::Handle) {
+    rt_handle.spawn(async move {
+        let mut last_seq = vdl_core::clipboard::clipboard_sequence_number();
+        let mut busy_retries = 0u8;
+        let mut last_pushed_key = String::new();
+        let mut last_pushed_at = Instant::now() - Duration::from_secs(10);
+        let mut ticker = tokio::time::interval(Duration::from_millis(350));
+
+        loop {
+            ticker.tick().await;
+            let seq = vdl_core::clipboard::clipboard_sequence_number();
+            if seq == last_seq {
+                continue;
+            }
+            if !state.config.snapshot().clipboard_sniff {
+                last_seq = seq;
+                busy_retries = 0;
+                continue;
+            }
+            match tokio::task::spawn_blocking(vdl_core::clipboard::read_clipboard_text).await {
+                Ok(Ok(Some(text))) => {
+                    last_seq = seq;
+                    busy_retries = 0;
+                    if let Some(link) = extract_sniffable_link(&text) {
+                        if state.consume_clipboard_suppressed(&text, &link.dedup_key) {
+                            continue;
+                        }
+                        if link.dedup_key == last_pushed_key
+                            && last_pushed_at.elapsed() < Duration::from_secs(3)
+                        {
+                            continue;
+                        }
+                        last_pushed_key = link.dedup_key.clone();
+                        last_pushed_at = Instant::now();
+                        applog::info(
+                            "clipboard",
+                            format!("嗅探到 {} 链接: {}", link.label, link.target),
+                        );
+                        if let Ok(payload) = serde_json::to_value(&link) {
+                            state.push_event("clipboard_link", payload);
+                        }
+                    }
+                }
+                Ok(Ok(None)) => {
+                    last_seq = seq;
+                    busy_retries = 0;
+                }
+                Ok(Err(_)) | Err(_) => {
+                    busy_retries = busy_retries.saturating_add(1);
+                    if busy_retries >= 3 {
+                        last_seq = seq;
+                        busy_retries = 0;
+                    }
+                }
+            }
+        }
+    });
+}
 
 enum UserEvent {
     EvalScript(String),
@@ -178,9 +245,11 @@ fn apply_window_fullscreen(window: &tao::window::Window, fullscreen: bool, dark:
 fn serve_embedded_asset(request: Request<Vec<u8>>) -> Response<std::borrow::Cow<'static, [u8]>> {
     let path = request.uri().path().trim_start_matches('/');
     let (mime, body): (&str, &'static [u8]) = match path {
-        "" | "index.html" => ("text/html; charset=utf-8", HTML_INDEX.as_bytes()),
+        "index.html" | "" => ("text/html; charset=utf-8", HTML_INDEX.as_bytes()),
         "styles.css" => ("text/css; charset=utf-8", CSS_STYLES.as_bytes()),
         "app.js" => ("application/javascript; charset=utf-8", JS_APP.as_bytes()),
+        "app-icon.png" => ("image/png", APP_ICON_PNG),
+        "favicon.svg" => ("image/svg+xml; charset=utf-8", APP_ICON_SVG.as_bytes()),
         _ => ("text/plain; charset=utf-8", b"Not Found"),
     };
     let status = if mime.starts_with("text/plain") { 404 } else { 200 };
@@ -245,6 +314,7 @@ fn main() -> wry::Result<()> {
             boot_ms,
             event_tx,
             tool_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            suppressed_clipboard: Arc::new(std::sync::Mutex::new(Vec::new())),
         });
         let init_res = rt.block_on(dispatch_ipc(
             state,
@@ -268,13 +338,17 @@ fn main() -> wry::Result<()> {
         boot_ms,
         event_tx,
         tool_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        suppressed_clipboard: Arc::new(std::sync::Mutex::new(Vec::new())),
     });
+
+    spawn_clipboard_watcher(state.clone(), rt.handle());
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy_loop = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
         .with_title("视频下载器 v2.0")
+        .with_window_icon(load_window_icon())
         .with_inner_size(LogicalSize::new(1180.0, 780.0))
         .with_min_inner_size(LogicalSize::new(880.0, 580.0))
         .with_decorations(false)
@@ -550,5 +624,11 @@ mod tests {
             );
         }
         assert_eq!(corner_restored, DWMWCP_ROUND);
+    }
+
+    #[test]
+    fn embedded_window_icon_rgba_loads_cleanly() {
+        assert_eq!(APP_ICON_RGBA_64.len(), 64 * 64 * 4);
+        assert!(load_window_icon().is_some());
     }
 }

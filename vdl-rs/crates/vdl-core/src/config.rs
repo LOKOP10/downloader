@@ -23,6 +23,7 @@ pub struct AppConfig {
     pub create_author_folder: bool,
     pub download_cover: bool,
     pub auto_copy_file: bool,
+    pub clipboard_sniff: bool,
     pub mica_effect: bool,
     pub reduce_motion: bool,
     pub timeout: u64,
@@ -50,6 +51,7 @@ impl Default for AppConfig {
             create_author_folder: true,
             download_cover: false,
             auto_copy_file: true,
+            clipboard_sniff: true,
             mica_effect: false,
             reduce_motion: false,
             timeout: 15,
@@ -246,6 +248,17 @@ mod tests {
         assert!(dir.join("config.json.corrupt").exists());
         let snap = store.snapshot();
         assert_eq!(snap.segment_connections, 8);
+        assert!(snap.clipboard_sniff);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_config_defaults_clipboard_sniff_true_and_respects_false() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
+        assert!(legacy.clipboard_sniff);
+        assert_eq!(legacy.theme, "light");
+
+        let disabled: AppConfig = serde_json::from_str(r#"{"clipboard_sniff":false}"#).unwrap();
+        assert!(!disabled.clipboard_sniff);
     }
 }

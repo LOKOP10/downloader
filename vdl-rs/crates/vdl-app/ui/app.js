@@ -108,6 +108,8 @@
     batchCursor: 0,
     batchHasMore: false,
     lastBatchClipSeen: "",
+    clipSniffPayload: null,
+    clipSniffTimer: null,
     logSeq: 0,
     logTimer: null,
     logPath: "",
@@ -145,8 +147,62 @@
       onToolProgressEvent(msg);
     } else if (msg.type === "tool_done") {
       onToolDoneEvent(msg);
+    } else if (msg.type === "clipboard_link") {
+      onClipboardLinkEvent(msg);
     }
   };
+
+  function suppressSelfCopy(text, dedupKey = "") {
+    const raw = String(text || "").trim();
+    if (!raw && !dedupKey) return;
+    rpc("clipboard.suppress", { text: raw, dedup_key: String(dedupKey || "") }).catch(() => {});
+  }
+
+  async function readClipboardSafe() {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip && clip.trim()) return clip;
+    } catch {}
+    try {
+      const r = await rpc("clipboard.read_text");
+      return String(r?.text || "");
+    } catch {
+      return "";
+    }
+  }
+
+  function hideClipSniffBar() {
+    const bar = document.getElementById("clipSniffBar");
+    if (bar) bar.classList.remove("show");
+    clearTimeout(state.clipSniffTimer);
+    state.clipSniffTimer = null;
+  }
+
+  function armClipSniffTimer() {
+    clearTimeout(state.clipSniffTimer);
+    state.clipSniffTimer = setTimeout(() => hideClipSniffBar(), 12000);
+  }
+
+  function onClipboardLinkEvent(msg) {
+    if (!msg || !msg.target) return;
+    state.clipSniffPayload = msg;
+    const bar = document.getElementById("clipSniffBar");
+    const badge = document.getElementById("clipSniffBadge");
+    const txt = document.getElementById("clipSniffText");
+    const batchBtn = document.getElementById("btnClipSniffBatch");
+    if (!bar || !badge || !txt) return;
+    badge.textContent = msg.label || String(msg.platform || "LINK").toUpperCase();
+    txt.textContent = msg.target;
+    txt.title = msg.raw_text || msg.target;
+    if (batchBtn) batchBtn.style.display = msg.is_user_profile ? "inline-flex" : "none";
+    bar.classList.add("show");
+    armClipSniffTimer();
+  }
+
+  document.addEventListener("copy", () => {
+    const sel = window.getSelection ? window.getSelection().toString().trim() : "";
+    if (sel) suppressSelfCopy(sel);
+  });
 
   function toast(msg, duration = 2600) {
     const el = document.getElementById("toast");
@@ -747,12 +803,47 @@
   };
   document.getElementById("shareInput").addEventListener("keydown", (e) => { if (e.key === "Enter") doParse(); });
   document.getElementById("btnPasteParse").onclick = async () => {
-    try {
-      const clip = await navigator.clipboard.readText();
-      document.getElementById("shareInput").value = clip;
-      doParse(clip);
-    } catch { toast("读取剪贴板失败，请直接 Ctrl+V 粘贴"); }
+    const clip = (await readClipboardSafe()).trim();
+    if (!clip) return toast("剪贴板为空或读取失败，请直接 Ctrl+V 粘贴");
+    document.getElementById("shareInput").value = clip;
+    doParse(clip);
   };
+
+  (() => {
+    const bar = document.getElementById("clipSniffBar");
+    if (!bar) return;
+    bar.addEventListener("mouseenter", () => {
+      clearTimeout(state.clipSniffTimer);
+      state.clipSniffTimer = null;
+    });
+    bar.addEventListener("mouseleave", () => {
+      if (bar.classList.contains("show")) armClipSniffTimer();
+    });
+    const dismiss = () => {
+      const p = state.clipSniffPayload;
+      if (p) suppressSelfCopy(p.raw_text || p.target, p.dedup_key || "");
+      hideClipSniffBar();
+    };
+    document.getElementById("btnClipSniffClose").onclick = dismiss;
+    document.getElementById("btnClipSniffIgnore").onclick = dismiss;
+    document.getElementById("btnClipSniffParse").onclick = () => {
+      const p = state.clipSniffPayload;
+      hideClipSniffBar();
+      if (!p) return;
+      const raw = p.raw_text || p.target;
+      switchPage("home");
+      document.getElementById("shareInput").value = raw;
+      doParse(raw);
+    };
+    document.getElementById("btnClipSniffBatch").onclick = () => {
+      const p = state.clipSniffPayload;
+      hideClipSniffBar();
+      if (!p) return;
+      state.lastBatchClipSeen = p.target;
+      switchPage("batch");
+      document.getElementById("batchUserInput").value = p.target;
+    };
+  })();
 
   const triggerDownload = async () => {
     if (!state.currentInfo) return;
@@ -788,6 +879,7 @@
     if (!state.currentInfo) return;
     const t = document.getElementById("resTitle").textContent || state.currentInfo.title || "";
     if (!t) return;
+    suppressSelfCopy(t);
     await navigator.clipboard.writeText(t);
     toast("已复制标题");
   };
@@ -798,6 +890,7 @@
   };
   document.getElementById("btnCopyUrl").onclick = async () => {
     if (!state.currentInfo?.play_url) return toast("当前作品没有直链");
+    suppressSelfCopy(state.currentInfo.play_url);
     await navigator.clipboard.writeText(state.currentInfo.play_url);
     toast("已复制直链地址");
   };
@@ -821,22 +914,18 @@
   async function checkBatchClipboardPrefill() {
     const inp = document.getElementById("batchUserInput");
     if (inp.value.trim()) return;
-    try {
-      const clip = (await navigator.clipboard.readText() || "").trim();
-      if (clip && clip !== state.lastBatchClipSeen && /https?:\/\/|douyin\.com|iesdouyin/i.test(clip)) {
-        state.lastBatchClipSeen = clip;
-        inp.value = clip;
-        toast("已自动识别并填入剪贴板中的主页链接");
-      }
-    } catch {}
+    const clip = (await readClipboardSafe()).trim();
+    if (clip && clip !== state.lastBatchClipSeen && /https?:\/\/|douyin\.com|iesdouyin/i.test(clip)) {
+      state.lastBatchClipSeen = clip;
+      inp.value = clip;
+      toast("已自动识别并填入剪贴板中的主页链接");
+    }
   }
 
   document.getElementById("btnBatchPaste").onclick = async () => {
-    try {
-      const clip = (await navigator.clipboard.readText() || "").trim();
-      if (clip) document.getElementById("batchUserInput").value = clip;
-      else toast("剪贴板为空");
-    } catch { toast("读取剪贴板失败"); }
+    const clip = (await readClipboardSafe()).trim();
+    if (clip) document.getElementById("batchUserInput").value = clip;
+    else toast("剪贴板为空或读取失败");
   };
 
   function updateBatchSelCount() {
@@ -1136,6 +1225,7 @@
   document.getElementById("btnCopyLogs").onclick = async () => {
     const txt = document.getElementById("logBox").innerText.trim();
     if (!txt) return toast("当前暂无可复制的日志");
+    suppressSelfCopy(txt);
     await navigator.clipboard.writeText(txt);
     toast("日志已复制");
   };
@@ -2480,6 +2570,7 @@
     document.getElementById("cfgAuthorDir").checked = !!c.create_author_folder;
     document.getElementById("cfgDlCover").checked = !!c.download_cover;
     document.getElementById("cfgAutoCopy").checked = !!c.auto_copy_file;
+    document.getElementById("cfgClipboardSniff").checked = c.clipboard_sniff !== false;
     document.getElementById("cfgProxyMode").value = c.proxy_mode || "system";
     document.getElementById("cfgProxyVal").value = c.proxy_value || "";
     document.getElementById("proxyDescLabel").textContent = proxyDesc || "";
@@ -2502,6 +2593,7 @@
       create_author_folder: document.getElementById("cfgAuthorDir").checked,
       download_cover: document.getElementById("cfgDlCover").checked,
       auto_copy_file: document.getElementById("cfgAutoCopy").checked,
+      clipboard_sniff: document.getElementById("cfgClipboardSniff").checked,
       proxy_mode: document.getElementById("cfgProxyMode").value,
       proxy_value: document.getElementById("cfgProxyVal").value.trim(),
     };
@@ -2520,7 +2612,7 @@
   }
 
   // 即时保存绑定
-  ["cfgTheme", "cfgMica", "cfgReduceMotion", "cfgSegmentDownload", "cfgMaxConcurrent", "cfgConns", "cfgNaming", "cfgAuthorDir", "cfgDlCover", "cfgAutoCopy", "cfgProxyMode"].forEach(id => {
+  ["cfgTheme", "cfgMica", "cfgReduceMotion", "cfgSegmentDownload", "cfgMaxConcurrent", "cfgConns", "cfgNaming", "cfgAuthorDir", "cfgDlCover", "cfgAutoCopy", "cfgClipboardSniff", "cfgProxyMode"].forEach(id => {
     document.getElementById(id).onchange = () => persistSettings(true);
   });
   document.getElementById("btnSaveSettings").onclick = () => persistSettings(false);

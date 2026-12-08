@@ -9,7 +9,7 @@ pub mod x;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use vdl_core::config::AppConfig;
-use vdl_core::domain::{extract_first_url, host_of, platform_of_host, Platform};
+use vdl_core::domain::{extract_first_url, host_is, host_of, host_slice, platform_of_host, Platform};
 use vdl_core::http_pool::HttpPool;
 use vdl_core::models::VideoInfo;
 use vdl_core::paths::RuntimePaths;
@@ -119,6 +119,140 @@ pub fn detect_platform(text: &str) -> Result<Platform, String> {
         return Ok(Platform::Hanime1);
     }
     Err("未在文本中检测到链接，请粘贴分享文案、链接或禁漫车号（JM123）".into())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SniffedLink {
+    pub platform: String,
+    pub label: String,
+    pub target: String,
+    pub raw_text: String,
+    pub dedup_key: String,
+    pub is_user_profile: bool,
+}
+
+pub fn platform_display_label(p: Platform) -> &'static str {
+    match p {
+        Platform::Douyin => "抖音",
+        Platform::Bilibili => "B站",
+        Platform::X => "X (Twitter)",
+        Platform::Instagram => "Instagram",
+        Platform::Xiaohongshu => "小红书",
+        Platform::Youtube => "YouTube",
+        Platform::Pornhub => "Pornhub",
+        Platform::Hanime1 => "Hanime1",
+        Platform::Jmcomic => "禁漫天堂",
+    }
+}
+
+fn is_direct_cdn_or_asset_url(url: &str) -> bool {
+    const CDN_ONLY_HOSTS: &[&str] = &[
+        "douyinvod.com",
+        "douyinpic.com",
+        "bilivideo",
+        "hdslb",
+        "akamaized",
+        "twimg.com",
+        "cdninstagram",
+        "fbcdn",
+        "xhscdn",
+        "phncdn.com",
+        "googlevideo.com",
+        "jmapinode",
+        "jmapiproxy",
+    ];
+    let host = host_slice(url);
+    if CDN_ONLY_HOSTS.iter().any(|kw| host_is(host, kw)) {
+        return true;
+    }
+    let path_only = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    const MEDIA_EXTS: &[&str] = &[
+        ".mp4", ".m4s", ".m3u8", ".mp3", ".m4a", ".webm", ".flv", ".ts", ".jpg", ".jpeg", ".png",
+        ".webp", ".gif",
+    ];
+    MEDIA_EXTS.iter().any(|ext| path_only.ends_with(ext))
+}
+
+/// 从全局剪贴板文本中精准嗅探支持的媒体分享入口（规避长文/JSON/CDN直链与纯数字验证码误报）。
+pub fn extract_sniffable_link(text: &str) -> Option<SniffedLink> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 2000 {
+        return None;
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return None;
+    }
+
+    if let Some(url) = extract_first_url(trimmed) {
+        if is_direct_cdn_or_asset_url(&url) {
+            return None;
+        }
+        let platform = platform_of_host(&url).or_else(|| {
+            let low = url.to_ascii_lowercase();
+            (low.contains("/album/") || low.contains("/photo/"))
+                .then(|| other_sites::try_parse_jm(&url))
+                .flatten()
+                .map(|_| Platform::Jmcomic)
+        })?;
+        let is_user_profile = platform == Platform::Douyin
+            && (url.contains("/user/") || url.contains("sec_uid="));
+        let raw_text: String = if trimmed.chars().count() <= 400 {
+            trimmed.to_string()
+        } else {
+            url.clone()
+        };
+        return Some(SniffedLink {
+            platform: platform.as_str().to_string(),
+            label: platform_display_label(platform).to_string(),
+            dedup_key: format!("{}:{}", platform.as_str(), url),
+            target: url,
+            raw_text,
+            is_user_profile,
+        });
+    }
+
+    // 无 HTTP 链接时，仅识别明确带独立 `JM` 前缀的短禁漫车号，避免纯数字验证码/订单号或英文 token 误报
+    if trimmed.chars().count() <= 80 && trimmed.lines().count() <= 2 {
+        let lower = trimmed.to_ascii_lowercase();
+        let lbytes = lower.as_bytes();
+        let mut idx = 0usize;
+        while let Some(rel) = lower[idx..].find("jm") {
+            let pos = idx + rel;
+            let prev_ok = pos == 0 || !lbytes[pos - 1].is_ascii_alphanumeric();
+            if prev_ok {
+                let after = &lower[pos + 2..];
+                let after_trimmed = after.trim_start();
+                let digits_len = after_trimmed
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                let after_digits = &after_trimmed[digits_len..];
+                let next_ok = after_digits
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric());
+                if (2..=10).contains(&digits_len) && next_ok {
+                    let digits = &after_trimmed[..digits_len];
+                    let canonical = format!("JM{digits}");
+                    return Some(SniffedLink {
+                        platform: Platform::Jmcomic.as_str().to_string(),
+                        label: platform_display_label(Platform::Jmcomic).to_string(),
+                        dedup_key: format!("jmcomic:{canonical}"),
+                        target: canonical.clone(),
+                        raw_text: canonical,
+                        is_user_profile: false,
+                    });
+                }
+            }
+            idx = pos + 2;
+        }
+    }
+
+    None
 }
 
 /// 解析分享文案或链接：优先走原生零进程毫秒级 Rust 快路径；遇 JS 挑战/登录风控自动落至 Sidecar。
@@ -242,5 +376,31 @@ mod tests {
         assert_eq!(detect_platform("https://www.pornhub.com/view_video.php?viewkey=ph64a1b2c3d4e5f").unwrap(), Platform::Pornhub);
         assert_eq!(detect_platform("https://hanime1.me/watch?v=98765").unwrap(), Platform::Hanime1);
         assert_eq!(detect_platform("JM422866").unwrap(), Platform::Jmcomic);
+    }
+
+    #[test]
+    fn sniff_extracts_valid_shares_and_ignores_noise() {
+        let dy = extract_sniffable_link("7.48 复制打开抖音 https://v.douyin.com/rGSuBvJJtOk/ 看看")
+            .unwrap();
+        assert_eq!(dy.platform, "douyin");
+        assert_eq!(dy.target, "https://v.douyin.com/rGSuBvJJtOk/");
+        assert!(!dy.is_user_profile);
+
+        let user = extract_sniffable_link("https://www.douyin.com/user/MS4wLjABAAAA12345").unwrap();
+        assert!(user.is_user_profile);
+
+        let jm = extract_sniffable_link("车号 jm422866").unwrap();
+        assert_eq!(jm.platform, "jmcomic");
+        assert_eq!(jm.target, "JM422866");
+
+        // 绝不误报纯数字验证码、乱码 token、JSON、CDN媒体直链、不支持域名与超长文档
+        assert!(extract_sniffable_link("684920").is_none());
+        assert!(extract_sniffable_link("xxjm123abc").is_none());
+        assert!(extract_sniffable_link("jm12abc").is_none());
+        assert!(extract_sniffable_link(r#"{"url":"https://v.douyin.com/abc/"}"#).is_none());
+        assert!(extract_sniffable_link("https://upos-sz-mirrorcos.bilivideo.com/a.m4s").is_none());
+        assert!(extract_sniffable_link("https://www.douyin.com/video.mp4?a=1").is_none());
+        assert!(extract_sniffable_link("https://example.com/watch?v=1").is_none());
+        assert!(extract_sniffable_link(&"a".repeat(2050)).is_none());
     }
 }

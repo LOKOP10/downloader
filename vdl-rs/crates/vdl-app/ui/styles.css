@@ -192,9 +192,10 @@ video:-webkit-full-screen { object-fit: contain; }
   flex-shrink: 0;
 }
 .brand-glyph {
-  width: 16px;
-  height: 16px;
-  color: var(--accent-text);
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  object-fit: cover;
   flex-shrink: 0;
 }
 .brand-name {
@@ -1516,6 +1517,86 @@ input[type="checkbox"]:checked::after {
   grid-column: 1 / -1;
 }
 .empty-ico { width: 34px; height: 34px; color: var(--text-tertiary); opacity: 0.72; }
+
+.clip-sniff-bar {
+  position: fixed;
+  top: 52px;
+  right: 18px;
+  width: 396px;
+  max-width: calc(100vw - 36px);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  padding: 11px 13px;
+  z-index: 9998;
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: var(--shadow-panel), 0 14px 36px rgba(0, 0, 0, 0.48);
+}
+.clip-sniff-bar.show {
+  display: flex;
+  animation: clipSniffSlide 180ms var(--ease-out);
+}
+@keyframes clipSniffSlide {
+  from { opacity: 0; transform: translateY(-8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.clip-sniff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.clip-sniff-kicker {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-tertiary);
+}
+.clip-sniff-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-edge);
+}
+.clip-sniff-x {
+  background: transparent;
+  border: none;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  padding: 2px 5px;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 3px;
+}
+.clip-sniff-x:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.clip-sniff-url {
+  font-size: 12px;
+  color: var(--text-primary);
+  background: var(--bg-recessed);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 6px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.clip-sniff-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: flex-end;
+}
 
 .toast {
   position: fixed;

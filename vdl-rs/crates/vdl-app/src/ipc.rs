@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use vdl_core::applog;
+use vdl_core::clipboard::read_clipboard_text;
 use vdl_core::config::{resolve_theme_dark, system_prefers_dark, AppConfig, ConfigStore};
 use vdl_core::domain::platform_of;
 use vdl_core::downloader::{copy_file_to_clipboard, DownloadCandidate, DownloadManager, EnqueueRequest};
@@ -34,7 +35,7 @@ use vdl_core::paths::RuntimePaths;
 use vdl_core::proxy::{ProxyManager, ProxyMode};
 use vdl_parsers::other_sites::try_parse_jm;
 use vdl_parsers::sidecar::{call_sidecar, call_sidecar_streaming, find_sidecar_python};
-use vdl_parsers::{parse_share, SiteContext};
+use vdl_parsers::{extract_sniffable_link, parse_share, SiteContext};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -71,6 +72,7 @@ pub struct AppState {
     pub boot_ms: f64,
     pub event_tx: tokio::sync::broadcast::Sender<Value>,
     pub tool_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub suppressed_clipboard: Arc<Mutex<Vec<(String, std::time::Instant)>>>,
 }
 
 impl AppState {
@@ -97,6 +99,37 @@ impl AppState {
         } else {
             false
         }
+    }
+
+    pub fn suppress_clipboard_text(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut guard = self.suppressed_clipboard.lock().unwrap();
+        guard.retain(|(_, ts)| now.duration_since(*ts).as_secs() < 6);
+        guard.push((trimmed.to_string(), now));
+        if let Some(link) = extract_sniffable_link(trimmed) {
+            guard.push((link.dedup_key, now));
+        }
+        if guard.len() > 32 {
+            let drain = guard.len() - 32;
+            guard.drain(..drain);
+        }
+    }
+
+    pub fn consume_clipboard_suppressed(&self, text: &str, dedup_key: &str) -> bool {
+        let trimmed = text.trim();
+        let now = std::time::Instant::now();
+        let mut guard = self.suppressed_clipboard.lock().unwrap();
+        guard.retain(|(_, ts)| now.duration_since(*ts).as_secs() < 6);
+        let is_match = |s: &String| s == trimmed || (!dedup_key.is_empty() && s == dedup_key);
+        let matched = guard.iter().any(|(s, _)| is_match(s));
+        if matched {
+            guard.retain(|(s, _)| !is_match(s));
+        }
+        matched
     }
 
     pub fn remove_tool_cancel(&self, job_id: &str) {
@@ -767,6 +800,28 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             }
             copy_file_to_clipboard(&p)?;
             Ok(json!({ "copied": true }))
+        }
+
+        "clipboard.read_text" => {
+            let text = tokio::task::spawn_blocking(read_clipboard_text)
+                .await
+                .map_err(|e| e.to_string())??
+                .unwrap_or_default();
+            let sniffed = extract_sniffable_link(&text);
+            Ok(json!({
+                "text": text,
+                "sniffed": sniffed,
+            }))
+        }
+
+        "clipboard.suppress" => {
+            if let Some(t) = params["text"].as_str() {
+                state.suppress_clipboard_text(t);
+            }
+            if let Some(k) = params["dedup_key"].as_str() {
+                state.suppress_clipboard_text(k);
+            }
+            Ok(json!({ "ok": true }))
         }
 
         "library.videos.load" | "library.videos.reload" => Ok(build_videos_load_json(&state)),
@@ -2065,5 +2120,38 @@ mod tests {
         let uniq = build_stem_at(&info, "unique_id", dt);
         assert!(uniq.starts_with("douyin_7716774470106500371_【自制ai动画】聊斋系列之《陆判》（上）：test_title_20261208_153005"));
         assert!(uniq.chars().count() <= 150);
+    }
+
+    #[test]
+    fn suppress_clipboard_consumes_self_copied_text_within_window() {
+        let rt_paths = vdl_core::paths::discover_runtime_paths();
+        let dir = std::env::temp_dir().join(format!("vdl_clip_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = ConfigStore::load_or_default(dir.join("cfg.json"));
+        let proxy = ProxyManager::new(ProxyMode::Off, "");
+        let pool = HttpPool::new(proxy.clone());
+        let downloader = DownloadManager::new(pool.clone(), dir.clone(), 1, false, 1);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let media_proxy = rt.block_on(MediaProxyServer::start(pool.clone())).unwrap();
+        let (event_tx, _) = tokio::sync::broadcast::channel(8);
+        let state = AppState {
+            config: cfg,
+            rt_paths,
+            proxy,
+            pool,
+            downloader,
+            media_proxy,
+            boot_ms: 1.0,
+            event_tx,
+            tool_cancels: Arc::new(Mutex::new(HashMap::new())),
+            suppressed_clipboard: Arc::new(Mutex::new(Vec::new())),
+        };
+        let url = "https://v.douyin.com/rGSuBvJJtOk/";
+        let link = extract_sniffable_link(url).unwrap();
+        state.suppress_clipboard_text(url);
+        assert!(state.consume_clipboard_suppressed(url, &link.dedup_key));
+        // 已被消费后同一内容再次主动复制不应永久拦截
+        assert!(!state.consume_clipboard_suppressed(url, &link.dedup_key));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

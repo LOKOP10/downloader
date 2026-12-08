@@ -1,5 +1,6 @@
 //! vdl-core: 原生高性能视频与漫画下载核心引擎
 pub mod applog;
+pub mod clipboard;
 pub mod config;
 pub mod domain;
 pub mod downloader;

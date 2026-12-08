@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="obsidianTile" x1="16%" y1="6%" x2="84%" y2="94%">
+      <stop offset="0%" stop-color="#22262E" />
+      <stop offset="50%" stop-color="#13161C" />
+      <stop offset="100%" stop-color="#090B0E" />
+    </linearGradient>
+    <radialGradient id="causticAmbient" cx="50%" cy="48%" r="48%">
+      <stop offset="0%" stop-color="#E4ECFA" stop-opacity="0.16" />
+      <stop offset="55%" stop-color="#9EB0CC" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#090B0E" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="glassRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32" />
+      <stop offset="45%" stop-color="#B0BECE" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.03" />
+    </linearGradient>
+    <linearGradient id="crystalLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.94" />
+      <stop offset="48%" stop-color="#CDD7E6" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#6B778A" stop-opacity="0.56" />
+    </linearGradient>
+    <linearGradient id="crystalRight" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F2F6FC" stop-opacity="0.88" />
+      <stop offset="45%" stop-color="#9BA8BB" stop-opacity="0.56" />
+      <stop offset="100%" stop-color="#3E4756" stop-opacity="0.46" />
+    </linearGradient>
+    <linearGradient id="facetHighlight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.82" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.10" />
+    </linearGradient>
+    <filter id="prismGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="14" stdDeviation="20" flood-color="#D8E4F8" flood-opacity="0.18" />
+    </filter>
+  </defs>
+
+  <rect x="62" y="62" width="900" height="900" rx="214" fill="url(#obsidianTile)" />
+  <rect x="62" y="62" width="900" height="900" rx="214" fill="url(#causticAmbient)" />
+  <rect x="64" y="64" width="896" height="896" rx="212" fill="none" stroke="url(#glassRim)" stroke-width="3.5" />
+
+  <g filter="url(#prismGlow)">
+    <!-- 右玻璃棱翼 -->
+    <polygon points="646,320 792,320 554,704 470,704 446,660" fill="url(#crystalRight)" stroke="rgba(255,255,255,0.40)" stroke-width="2" />
+    <!-- 左玻璃棱翼（前层折光交叠） -->
+    <polygon points="232,320 378,320 536,612 512,704 470,704" fill="url(#crystalLeft)" stroke="rgba(255,255,255,0.58)" stroke-width="2" />
+    <!-- 中心折射切面高光 -->
+    <polygon points="470,704 548,600 512,520 448,616" fill="url(#facetHighlight)" opacity="0.72" />
+  </g>
+
+  <!-- 悬浮细晶体光棒 -->
+  <rect x="382" y="768" width="260" height="24" rx="12" fill="url(#crystalLeft)" stroke="rgba(255,255,255,0.52)" stroke-width="1.5" />
+</svg>
