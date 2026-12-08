@@ -1,0 +1,17 @@
+[package]
+name = "vdl-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tao.workspace = true
+tokio.workspace = true
+vdl-core = { path = "../vdl-core" }
+vdl-parsers = { path = "../vdl-parsers" }
+wry.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

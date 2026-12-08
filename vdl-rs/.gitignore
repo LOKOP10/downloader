@@ -1,0 +1,10 @@
+target/
+**/*.rs.bk
+config.json
+config.json.*
+logs/
+video_library.json
+video_library.json.*
+manga_library.json
+manga_library.json.*
+video_covers/
