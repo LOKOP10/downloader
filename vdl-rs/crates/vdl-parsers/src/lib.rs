@@ -1,0 +1,246 @@
+//! vdl-parsers: 多平台原生高速解析入口 + 自动 Sidecar 降级兜底。
+pub mod bilibili;
+pub mod douyin;
+pub mod other_sites;
+pub mod pornhub;
+pub mod sidecar;
+pub mod x;
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use vdl_core::config::AppConfig;
+use vdl_core::domain::{extract_first_url, host_of, platform_of_host, Platform};
+use vdl_core::http_pool::HttpPool;
+use vdl_core::models::VideoInfo;
+use vdl_core::paths::RuntimePaths;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SiteContext {
+    pub cookie: String,
+    pub x_cookie: String,
+    pub ins_cookie: String,
+    pub bili_cookie: String,
+    pub xhs_cookie: String,
+    pub jm_cookie: String,
+    pub yt_cookie: String,
+    pub base_dir: PathBuf,
+    pub dy_profile_dir: PathBuf,
+    pub x_profile_dir: PathBuf,
+    pub ins_profile_dir: PathBuf,
+    pub xhs_profile_dir: PathBuf,
+    pub jm_profile_dir: PathBuf,
+    pub yt_profile_dir: PathBuf,
+    pub proxy_mode: String,
+    pub proxy_value: String,
+}
+
+impl SiteContext {
+    pub fn effective_profile_root(_cfg: &AppConfig, rt: &RuntimePaths) -> PathBuf {
+        rt.profile_root_dir.clone()
+    }
+
+    pub fn from_config(cfg: &AppConfig, rt: &RuntimePaths) -> Self {
+        let prof_root = &rt.profile_root_dir;
+        Self {
+            cookie: cfg.cookie.clone(),
+            x_cookie: cfg.x_cookie.clone(),
+            ins_cookie: cfg.ins_cookie.clone(),
+            bili_cookie: cfg.bili_cookie.clone(),
+            xhs_cookie: cfg.xhs_cookie.clone(),
+            jm_cookie: cfg.jm_cookie.clone(),
+            yt_cookie: cfg.yt_cookie.clone(),
+            base_dir: rt.app_base_dir.clone(),
+            dy_profile_dir: prof_root.join("edge_profile"),
+            x_profile_dir: prof_root.join("edge_profile_x"),
+            ins_profile_dir: prof_root.join("edge_profile_ins"),
+            xhs_profile_dir: prof_root.join("edge_profile_xhs"),
+            jm_profile_dir: prof_root.join("edge_profile_jm"),
+            yt_profile_dir: prof_root.join("edge_profile_yt"),
+            proxy_mode: cfg.proxy_mode.clone(),
+            proxy_value: cfg.proxy_value.clone(),
+        }
+    }
+
+    pub fn cookie_for(&self, platform: Platform) -> &str {
+        match platform {
+            Platform::Douyin => &self.cookie,
+            Platform::X => &self.x_cookie,
+            Platform::Instagram => &self.ins_cookie,
+            Platform::Bilibili => &self.bili_cookie,
+            Platform::Xiaohongshu => &self.xhs_cookie,
+            Platform::Jmcomic => &self.jm_cookie,
+            Platform::Youtube => &self.yt_cookie,
+            Platform::Pornhub | Platform::Hanime1 => "",
+        }
+    }
+
+    pub fn to_sidecar_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "cookie": self.cookie,
+            "x_cookie": self.x_cookie,
+            "ins_cookie": self.ins_cookie,
+            "bili_cookie": self.bili_cookie,
+            "xhs_cookie": self.xhs_cookie,
+            "jm_cookie": self.jm_cookie,
+            "yt_cookie": self.yt_cookie,
+            "base_dir": self.base_dir.to_string_lossy(),
+            "dy_profile_dir": self.dy_profile_dir.to_string_lossy(),
+            "x_profile_dir": self.x_profile_dir.to_string_lossy(),
+            "ins_profile_dir": self.ins_profile_dir.to_string_lossy(),
+            "xhs_profile_dir": self.xhs_profile_dir.to_string_lossy(),
+            "jm_profile_dir": self.jm_profile_dir.to_string_lossy(),
+            "yt_profile_dir": self.yt_profile_dir.to_string_lossy(),
+            "proxy_mode": self.proxy_mode,
+            "proxy_value": self.proxy_value,
+        })
+    }
+}
+
+pub fn detect_platform(text: &str) -> Result<Platform, String> {
+    if let Some(url) = extract_first_url(text) {
+        if let Some(p) = platform_of_host(&url) {
+            return Ok(p);
+        }
+        if other_sites::try_parse_jm(&url).is_some() {
+            return Ok(Platform::Jmcomic);
+        }
+        let host = host_of(&url);
+        return Err(format!(
+            "暂不支持该链接（{host}）。目前支持 抖音 / X / Instagram / B站 / 小红书 / YouTube / Pornhub / hanime1 / 禁漫"
+        ));
+    }
+    if other_sites::try_parse_jm(text).is_some() {
+        return Ok(Platform::Jmcomic);
+    }
+    if !pornhub::pornhub_viewkey(text).is_empty() {
+        return Ok(Platform::Pornhub);
+    }
+    if !other_sites::hanime1_video_id(text).is_empty() {
+        return Ok(Platform::Hanime1);
+    }
+    Err("未在文本中检测到链接，请粘贴分享文案、链接或禁漫车号（JM123）".into())
+}
+
+/// 解析分享文案或链接：优先走原生零进程毫秒级 Rust 快路径；遇 JS 挑战/登录风控自动落至 Sidecar。
+pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
+    let platform = detect_platform(text)?;
+    let url_opt = extract_first_url(text);
+
+    let fast_res = match platform {
+        Platform::Bilibili => {
+            let u = url_opt.as_deref().unwrap_or(text);
+            bilibili::parse_bilibili(pool, u, &ctx.bili_cookie).await
+        }
+        Platform::Pornhub => {
+            let u = url_opt.as_deref().unwrap_or(text);
+            pornhub::parse_pornhub(pool, u).await
+        }
+        Platform::Douyin => {
+            let u = url_opt.as_deref().unwrap_or(text);
+            douyin::parse_douyin_fast(pool, u, &ctx.cookie).await
+        }
+        Platform::X => {
+            let u = url_opt.as_deref().unwrap_or(text);
+            x::parse_x_fast(pool, u, &ctx.x_cookie).await
+        }
+        Platform::Instagram => {
+            let u = url_opt.as_deref().unwrap_or(text);
+            other_sites::parse_instagram_fast(pool, u, &ctx.ins_cookie).await
+        }
+        Platform::Xiaohongshu => {
+            let u = url_opt.as_deref().unwrap_or(text);
+            other_sites::parse_xiaohongshu_fast(pool, u, &ctx.xhs_cookie).await
+        }
+        Platform::Hanime1 => {
+            let u = url_opt.as_deref().unwrap_or(text);
+            other_sites::parse_hanime1_fast(pool, u).await
+        }
+        Platform::Youtube => Err("YouTube 需通过 yt-dlp JS 签名求解".into()),
+        Platform::Jmcomic => Err("禁漫需通过切片反混淆引擎解析".into()),
+    };
+
+    match fast_res {
+        Ok(info) => {
+            // 抖音兜底页偶尔只下发 1 条低画质单链；若有登录 Cookie 或 Edge 缓存则平滑调用 Sidecar dyapi 补全高画质
+            if platform == Platform::Douyin
+                && !info.is_image
+                && info.quality_options.len() <= 1
+                && (!ctx.cookie.trim().is_empty() || ctx.dy_profile_dir.is_dir())
+            {
+                if let Ok(rich) = sidecar::parse_via_python_sidecar(
+                    &ctx.base_dir,
+                    text,
+                    ctx.to_sidecar_json(),
+                )
+                .await
+                {
+                    if rich.quality_options.len() > info.quality_options.len() {
+                        vdl_core::applog::info(
+                            "parse",
+                            format!(
+                                "抖音画质增强完成「{}」| {} → {} 档",
+                                rich.title.chars().take(36).collect::<String>(),
+                                info.quality_options.len(),
+                                rich.quality_options.len()
+                            ),
+                        );
+                        return Ok(rich);
+                    }
+                }
+            }
+            vdl_core::applog::info(
+                "parse",
+                format!(
+                    "原生解析成功 {}「{}」| 画质 {} 档",
+                    info.source,
+                    info.title.chars().take(40).collect::<String>(),
+                    info.quality_options.len()
+                ),
+            );
+            Ok(info)
+        }
+        Err(native_err) => {
+            vdl_core::applog::warn(
+                "parse",
+                format!("原生快路径未命中（{native_err}），切入 Sidecar 引擎解析…"),
+            );
+            match sidecar::parse_via_python_sidecar(&ctx.base_dir, text, ctx.to_sidecar_json()).await {
+                Ok(info) => {
+                    vdl_core::applog::info(
+                        "parse",
+                        format!(
+                            "Sidecar 解析成功 {}「{}」| 画质 {} 档",
+                            info.source,
+                            info.title.chars().take(40).collect::<String>(),
+                            info.quality_options.len()
+                        ),
+                    );
+                    Ok(info)
+                }
+                Err(sidecar_err) => {
+                    let msg = format!("{native_err}（兜底提示：{sidecar_err}）");
+                    vdl_core::applog::error("parse", &msg);
+                    Err(msg)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_detection_covers_all_9_platforms() {
+        assert_eq!(detect_platform("https://v.douyin.com/abc/").unwrap(), Platform::Douyin);
+        assert_eq!(detect_platform("https://www.bilibili.com/video/BV1xx411c7mD").unwrap(), Platform::Bilibili);
+        assert_eq!(detect_platform("https://x.com/user/status/123456").unwrap(), Platform::X);
+        assert_eq!(detect_platform("https://www.instagram.com/reel/C12345/").unwrap(), Platform::Instagram);
+        assert_eq!(detect_platform("https://www.xiaohongshu.com/explore/65a1b2c3d4e5f60708090a1b").unwrap(), Platform::Xiaohongshu);
+        assert_eq!(detect_platform("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap(), Platform::Youtube);
+        assert_eq!(detect_platform("https://www.pornhub.com/view_video.php?viewkey=ph64a1b2c3d4e5f").unwrap(), Platform::Pornhub);
+        assert_eq!(detect_platform("https://hanime1.me/watch?v=98765").unwrap(), Platform::Hanime1);
+        assert_eq!(detect_platform("JM422866").unwrap(), Platform::Jmcomic);
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "vdl-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+vdl-core = { path = "../vdl-core" }
+vdl-parsers = { path = "../vdl-parsers" }

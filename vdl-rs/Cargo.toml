@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vdl-core",
+    "crates/vdl-parsers",
+    "crates/vdl-cli",
+    "crates/vdl-app",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+bytes = "1"
+chrono = "0.4"
+dirs = "6"
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+md-5 = "0.10"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "json", "stream", "gzip", "deflate", "cookies", "socks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.37"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "fs"] }
+url = "2"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell"] }
+winreg = "0.55"
+wry = { version = "0.57", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
