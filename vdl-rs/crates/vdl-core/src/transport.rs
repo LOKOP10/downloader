@@ -3,7 +3,7 @@ use crate::http_pool::HttpPool;
 use chrono::NaiveDateTime;
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, RANGE};
-use reqwest::StatusCode;
+use reqwest::{Client, StatusCode};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -20,7 +20,9 @@ pub const SEGMENT_CHUNK_MIN: u64 = 1024 * 1024;
 pub const SEGMENT_CHUNK_MAX: u64 = 4 * 1024 * 1024;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
+pub const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(12);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+pub const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(120);
 pub const SIGNED_URL_TTL_SECS: i64 = 30 * 60;
 pub const CHUNK_SLOW_AFTER: f64 = 8.0;
 pub const CHUNK_SLOW_RATIO: f64 = 0.30;
@@ -142,24 +144,66 @@ pub struct ProbeResult {
     pub supports_range: bool,
 }
 
-pub async fn probe_total(
+enum WaitOutcome<T> {
+    Ready(T),
+    TimedOut,
+}
+
+/// 带超时与高频取消检查的统一异步等待器，防止阻塞在代理/CDN 等待时无法秒级中断。
+async fn await_with_cancel<T, F>(
+    timeout: Duration,
+    cancel: &AtomicBool,
+    fut: F,
+) -> Result<WaitOutcome<T>, TransportError>
+where
+    F: std::future::Future<Output = T>,
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(TransportError::Cancelled);
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::pin!(fut);
+    let mut ticker = tokio::time::interval(CANCEL_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => return Ok(WaitOutcome::Ready(res)),
+            _ = tokio::time::sleep_until(deadline) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(TransportError::Cancelled);
+                }
+                return Ok(WaitOutcome::TimedOut);
+            }
+            _ = ticker.tick() => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(TransportError::Cancelled);
+                }
+            }
+        }
+    }
+}
+
+async fn probe_once(
     pool: &HttpPool,
+    client: &Client,
     url: &str,
     cookie: &str,
+    cancel: &AtomicBool,
 ) -> Result<ProbeResult, TransportError> {
-    let client = pool.client_for(url)?;
     let mut headers = HttpPool::media_headers(url, cookie);
     headers.insert(RANGE, "bytes=0-0".parse().unwrap());
-    let resp = tokio::time::timeout(PROBE_TIMEOUT, client.get(url).headers(headers).send())
-        .await
-        .map_err(|_| {
-            pool.health.report_bad(url);
-            TransportError::InvalidContent("探测响应超时".to_string())
-        })?
-        .map_err(|e| {
+    let resp = match await_with_cancel(PROBE_TIMEOUT, cancel, client.get(url).headers(headers).send()).await? {
+        WaitOutcome::Ready(r) => r.map_err(|e| {
             pool.health.report_bad(url);
             TransportError::Http(e)
-        })?;
+        })?,
+        WaitOutcome::TimedOut => {
+            pool.health.report_bad(url);
+            return Err(TransportError::InvalidContent("探测响应超时".to_string()));
+        }
+    };
 
     if resp.status() == StatusCode::PARTIAL_CONTENT {
         let total = resp
@@ -198,6 +242,37 @@ pub async fn probe_total(
     )))
 }
 
+pub async fn probe_total_with_cancel(
+    pool: &HttpPool,
+    url: &str,
+    cookie: &str,
+    cancel: &AtomicBool,
+) -> Result<ProbeResult, TransportError> {
+    let client = pool.client_for(url)?;
+    match probe_once(pool, &client, url, cookie, cancel).await {
+        Ok(res) => Ok(res),
+        Err(TransportError::Cancelled) => Err(TransportError::Cancelled),
+        Err(first_err) => {
+            // 默认池（可能复用 H2 预览/挂起通道）遇瞬时错/超时后，自动切换独立 HTTP/1.1 通道兜底探测一次。
+            let h1_client = pool.http1_client_for(url)?;
+            match probe_once(pool, &h1_client, url, cookie, cancel).await {
+                Ok(res) => Ok(res),
+                Err(TransportError::Cancelled) => Err(TransportError::Cancelled),
+                Err(_) => Err(first_err),
+            }
+        }
+    }
+}
+
+pub async fn probe_total(
+    pool: &HttpPool,
+    url: &str,
+    cookie: &str,
+) -> Result<ProbeResult, TransportError> {
+    let no_cancel = AtomicBool::new(false);
+    probe_total_with_cancel(pool, url, cookie, &no_cancel).await
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SegmentChunk {
     start: u64,
@@ -229,10 +304,14 @@ where
 
     let conns = connections.clamp(1, 32);
     let probe = if segment_enabled && conns > 1 {
-        probe_total(pool, url, cookie).await.unwrap_or(ProbeResult {
-            total: 0,
-            supports_range: false,
-        })
+        match probe_total_with_cancel(pool, url, cookie, &cancel).await {
+            Ok(p) => p,
+            Err(TransportError::Cancelled) => return Err(TransportError::Cancelled),
+            Err(_) => ProbeResult {
+                total: 0,
+                supports_range: false,
+            },
+        }
     } else {
         ProbeResult {
             total: 0,
@@ -288,23 +367,33 @@ fn validate_media_headers(headers: &HeaderMap) -> Result<(), TransportError> {
     Ok(())
 }
 
-async fn stream_single(
+async fn stream_single_once(
     pool: &HttpPool,
+    client: &Client,
     url: &str,
     cookie: &str,
     part_path: &Path,
     known_total: u64,
-    cancel: Arc<AtomicBool>,
-    progress_cb: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
-) -> Result<u64, TransportError> {
-    let client = pool.client_for(url)?;
+    cancel: &AtomicBool,
+    progress_cb: &Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
+) -> Result<(u64, bool), TransportError> {
     let headers = HttpPool::media_headers(url, cookie);
-    let resp = tokio::time::timeout(CONNECT_TIMEOUT + READ_TIMEOUT, client.get(url).headers(headers).send())
-        .await
-        .map_err(|_| {
+    let resp = match await_with_cancel(
+        CONNECT_TIMEOUT + FIRST_BYTE_TIMEOUT,
+        cancel,
+        client.get(url).headers(headers).send(),
+    )
+    .await?
+    {
+        WaitOutcome::Ready(r) => r.map_err(|e| {
             pool.health.report_bad(url);
-            TransportError::InvalidContent("下载建连超时".to_string())
-        })??;
+            TransportError::Http(e)
+        })?,
+        WaitOutcome::TimedOut => {
+            pool.health.report_bad(url);
+            return Err(TransportError::InvalidContent("下载建连超时".to_string()));
+        }
+    };
 
     if !resp.status().is_success() {
         pool.health.report_bad(url);
@@ -321,20 +410,35 @@ async fn stream_single(
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(known_total);
 
+    if expected > 0 {
+        progress_cb(0, expected, 0.0);
+    }
+
     let mut file = File::create(part_path)?;
     let mut stream = resp.bytes_stream();
     let mut got: u64 = 0;
     let started = Instant::now();
     let mut last_tick = Instant::now();
 
-    while let Some(chunk_res) = tokio::time::timeout(READ_TIMEOUT, stream.next())
-        .await
-        .map_err(|_| TransportError::InvalidContent("读取流超时".to_string()))?
-    {
+    loop {
+        let timeout = if got == 0 { FIRST_BYTE_TIMEOUT } else { READ_TIMEOUT };
+        let next_item = match await_with_cancel(timeout, cancel, stream.next()).await? {
+            WaitOutcome::Ready(item) => item,
+            WaitOutcome::TimedOut => {
+                pool.health.report_bad(url);
+                return Err(TransportError::InvalidContent("读取流超时".to_string()));
+            }
+        };
+        let Some(chunk_res) = next_item else {
+            break;
+        };
         if cancel.load(Ordering::Relaxed) {
             return Err(TransportError::Cancelled);
         }
-        let chunk = chunk_res?;
+        let chunk = chunk_res.map_err(|e| {
+            pool.health.report_bad(url);
+            TransportError::Http(e)
+        })?;
         file.write_all(&chunk)?;
         got += chunk.len() as u64;
         if last_tick.elapsed() >= Duration::from_millis(80) {
@@ -350,7 +454,75 @@ async fn stream_single(
     let secs = started.elapsed().as_secs_f64().max(0.001);
     progress_cb(got, expected.max(got), got as f64 / secs);
     pool.health.report_good(url);
-    Ok(got)
+    Ok((got, false))
+}
+
+async fn stream_single(
+    pool: &HttpPool,
+    url: &str,
+    cookie: &str,
+    part_path: &Path,
+    known_total: u64,
+    cancel: Arc<AtomicBool>,
+    progress_cb: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
+) -> Result<u64, TransportError> {
+    let default_client = pool.client_for(url)?;
+    match stream_single_once(
+        pool,
+        &default_client,
+        url,
+        cookie,
+        part_path,
+        known_total,
+        &cancel,
+        &progress_cb,
+    )
+    .await
+    {
+        Ok((got, _)) => Ok(got),
+        Err(TransportError::Cancelled) => Err(TransportError::Cancelled),
+        Err(first_err) => {
+            // 非 HTTP 业务状态/风控错误时，自动切独立 HTTP/1.1 连接通道重试一次
+            let is_non_retryable = matches!(
+                &first_err,
+                TransportError::InvalidContent(m)
+                    if m.starts_with("HTTP ") || m.starts_with("疑似风控")
+            ) || matches!(first_err, TransportError::Io(_));
+            if is_non_retryable || cancel.load(Ordering::Relaxed) {
+                return Err(first_err);
+            }
+            let h1_client = pool.http1_client_for(url)?;
+            let (got, _) = stream_single_once(
+                pool,
+                &h1_client,
+                url,
+                cookie,
+                part_path,
+                known_total,
+                &cancel,
+                &progress_cb,
+            )
+            .await?;
+            Ok(got)
+        }
+    }
+}
+
+fn requeue_if_budget(
+    queue: &Mutex<VecDeque<SegmentChunk>>,
+    start: u64,
+    end: u64,
+    attempts: u32,
+) -> bool {
+    if attempts + 1 >= CHUNK_MAX_ATTEMPTS || start > end {
+        return false;
+    }
+    queue.lock().unwrap().push_front(SegmentChunk {
+        start,
+        end,
+        attempts: attempts + 1,
+    });
+    true
 }
 
 #[cfg(windows)]
@@ -394,6 +566,7 @@ async fn stream_segmented(
         .open(part_path)?;
     file.set_len(total)?;
     let shared_file = Arc::new(file);
+    progress_cb(0, total, 0.0);
 
     let chunk_size = (total / (connections as u64 * 2)).clamp(SEGMENT_CHUNK_MIN, SEGMENT_CHUNK_MAX);
     let mut initial_queue = VecDeque::new();
@@ -410,6 +583,7 @@ async fn stream_segmented(
     let queue = Arc::new(Mutex::new(initial_queue));
     let done_bytes = Arc::new(AtomicU64::new(0));
     let best_bps_bits = Arc::new(AtomicU64::new(0));
+    let last_progress_ms = Arc::new(AtomicU64::new(0));
     let abandon_budget = Arc::new(AtomicUsize::new((connections * 2).max(8)));
     let started = Instant::now();
 
@@ -424,12 +598,14 @@ async fn stream_segmented(
         let queue = queue.clone();
         let done_bytes = done_bytes.clone();
         let best_bps_bits = best_bps_bits.clone();
+        let last_progress_ms = last_progress_ms.clone();
         let abandon_budget = abandon_budget.clone();
         let cancel = cancel.clone();
         let progress_cb = progress_cb.clone();
 
         set.spawn(async move {
-            let client = pool.client_for(&url)?;
+            let h1_client = pool.http1_client_for(&url)?;
+            let fallback_client = pool.client_for(&url)?;
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(TransportError::Cancelled);
@@ -438,6 +614,11 @@ async fn stream_segmented(
                 let Some(seg) = next_chunk else {
                     return Ok(());
                 };
+                let client = if seg.attempts == 0 {
+                    &h1_client
+                } else {
+                    &fallback_client
+                };
                 let length = seg.end - seg.start + 1;
                 let mut headers = HttpPool::media_headers(&url, &cookie);
                 headers.insert(
@@ -445,12 +626,27 @@ async fn stream_segmented(
                     format!("bytes={}-{}", seg.start, seg.end).parse().unwrap(),
                 );
 
-                let resp = tokio::time::timeout(
-                    CONNECT_TIMEOUT + READ_TIMEOUT,
+                let resp = match await_with_cancel(
+                    CONNECT_TIMEOUT + FIRST_BYTE_TIMEOUT,
+                    &cancel,
                     client.get(&url).headers(headers).send(),
                 )
-                .await
-                .map_err(|_| TransportError::InvalidContent("分段建连超时".to_string()))??;
+                .await?
+                {
+                    WaitOutcome::Ready(Ok(r)) => r,
+                    WaitOutcome::Ready(Err(e)) => {
+                        if requeue_if_budget(&queue, seg.start, seg.end, seg.attempts) {
+                            continue;
+                        }
+                        return Err(TransportError::Http(e));
+                    }
+                    WaitOutcome::TimedOut => {
+                        if requeue_if_budget(&queue, seg.start, seg.end, seg.attempts) {
+                            continue;
+                        }
+                        return Err(TransportError::InvalidContent("分段建连超时".to_string()));
+                    }
+                };
 
                 if resp.status() != StatusCode::PARTIAL_CONTENT && resp.status() != StatusCode::OK {
                     return Err(TransportError::InvalidContent(format!(
@@ -466,14 +662,34 @@ async fn stream_segmented(
                 let seg_start = Instant::now();
                 let mut requeued = false;
 
-                while let Some(buf_res) = tokio::time::timeout(READ_TIMEOUT, stream.next())
-                    .await
-                    .map_err(|_| TransportError::InvalidContent("分段读取超时".to_string()))?
-                {
+                loop {
+                    let read_to = if chunk_got == 0 { FIRST_BYTE_TIMEOUT } else { READ_TIMEOUT };
+                    let next_item = match await_with_cancel(read_to, &cancel, stream.next()).await? {
+                        WaitOutcome::Ready(item) => item,
+                        WaitOutcome::TimedOut => {
+                            if requeue_if_budget(&queue, pos, seg.end, seg.attempts) {
+                                requeued = true;
+                                break;
+                            }
+                            return Err(TransportError::InvalidContent("分段读取超时".to_string()));
+                        }
+                    };
+                    let Some(buf_res) = next_item else {
+                        break;
+                    };
                     if cancel.load(Ordering::Relaxed) {
                         return Err(TransportError::Cancelled);
                     }
-                    let buf = buf_res?;
+                    let buf = match buf_res {
+                        Ok(b) => b,
+                        Err(e) => {
+                            if requeue_if_budget(&queue, pos, seg.end, seg.attempts) {
+                                requeued = true;
+                                break;
+                            }
+                            return Err(TransportError::Http(e));
+                        }
+                    };
                     let remain = (seg.end - pos + 1) as usize;
                     let slice = &buf[..buf.len().min(remain)];
                     if slice.is_empty() {
@@ -485,9 +701,17 @@ async fn stream_segmented(
                     let total_got = done_bytes.fetch_add(slice.len() as u64, Ordering::Relaxed)
                         + slice.len() as u64;
 
-                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                    let overall_bps = total_got as f64 / elapsed;
-                    progress_cb(total_got.min(total), total, overall_bps);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let prev_ms = last_progress_ms.load(Ordering::Relaxed);
+                    if elapsed_ms.saturating_sub(prev_ms) >= 80
+                        && last_progress_ms
+                            .compare_exchange(prev_ms, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        let elapsed = (elapsed_ms as f64 / 1000.0).max(0.001);
+                        let overall_bps = total_got as f64 / elapsed;
+                        progress_cb(total_got.min(total), total, overall_bps);
+                    }
 
                     let seg_elapsed = seg_start.elapsed().as_secs_f64();
                     if seg_elapsed > 1.0 {
@@ -496,19 +720,14 @@ async fn stream_segmented(
                         if seg_bps > cur_best {
                             best_bps_bits.store(seg_bps.to_bits(), Ordering::Relaxed);
                         }
-                        let budget_ok = seg.attempts < CHUNK_MAX_ATTEMPTS
+                        let budget_ok = seg.attempts + 1 < CHUNK_MAX_ATTEMPTS
                             && abandon_budget.load(Ordering::Relaxed) > 0;
                         if should_reconnect_slow_chunk(chunk_got, length, seg_elapsed, cur_best, budget_ok) {
-                            abandon_budget.fetch_sub(1, Ordering::Relaxed);
-                            if pos <= seg.end {
-                                queue.lock().unwrap().push_front(SegmentChunk {
-                                    start: pos,
-                                    end: seg.end,
-                                    attempts: seg.attempts + 1,
-                                });
+                            if requeue_if_budget(&queue, pos, seg.end, seg.attempts) {
+                                abandon_budget.fetch_sub(1, Ordering::Relaxed);
+                                requeued = true;
+                                break;
                             }
-                            requeued = true;
-                            break;
                         }
                     }
                     if pos > seg.end {
@@ -516,17 +735,12 @@ async fn stream_segmented(
                     }
                 }
                 if !requeued && pos <= seg.end {
-                    if seg.attempts >= CHUNK_MAX_ATTEMPTS {
+                    if !requeue_if_budget(&queue, pos, seg.end, seg.attempts) {
                         return Err(TransportError::Incomplete {
                             got: pos - seg.start,
                             expected: length,
                         });
                     }
-                    queue.lock().unwrap().push_front(SegmentChunk {
-                        start: pos,
-                        end: seg.end,
-                        attempts: seg.attempts + 1,
-                    });
                 }
             }
         });
@@ -537,10 +751,14 @@ async fn stream_segmented(
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 cancel.store(true, Ordering::Relaxed);
+                set.abort_all();
+                while set.join_next().await.is_some() {}
                 return Err(e);
             }
             Err(e) => {
                 cancel.store(true, Ordering::Relaxed);
+                set.abort_all();
+                while set.join_next().await.is_some() {}
                 return Err(TransportError::InvalidContent(format!("任务线程异常: {e}")));
             }
         }

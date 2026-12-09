@@ -286,7 +286,7 @@ fn main() -> wry::Result<()> {
         snap.segment_connections,
     );
     let media_proxy = rt
-        .block_on(MediaProxyServer::start(pool.clone()))
+        .block_on(MediaProxyServer::start(pool.isolated_fork()))
         .expect("media proxy bind");
 
     let boot_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -365,7 +365,12 @@ fn main() -> wry::Result<()> {
     let state_on_task = state.clone();
     rt.spawn(async move {
         let mut recorded_done = std::collections::HashSet::<String>::new();
-        while let Ok(task) = rx.recv().await {
+        loop {
+            let task = match rx.recv().await {
+                Ok(t) => t,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             if matches!(task.status, vdl_core::models::TaskStatus::Completed)
                 && recorded_done.insert(task.task_id.clone())
             {

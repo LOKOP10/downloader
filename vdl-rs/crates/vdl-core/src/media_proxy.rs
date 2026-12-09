@@ -2,7 +2,7 @@
 use crate::http_pool::HttpPool;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use http::{header, Request, Response, StatusCode};
+use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -137,6 +137,16 @@ impl MediaProxyServer {
     }
 
     async fn handle_request(&self, req: Request<Incoming>) -> Response<RespBody> {
+        if req.method() == Method::OPTIONS {
+            return Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
+                .body(Full::new(Bytes::new()).boxed())
+                .unwrap();
+        }
+        let is_head = req.method() == Method::HEAD;
         let path = req.uri().path();
         if let Some(id) = path.strip_prefix("/media/") {
             let entry = self
@@ -148,7 +158,7 @@ impl MediaProxyServer {
             let Some(entry) = entry else {
                 return empty_or_text(StatusCode::NOT_FOUND, "Not Found");
             };
-            return self.serve_remote(req, entry).await;
+            return self.serve_remote(req, entry, is_head).await;
         }
         if let Some(id) = path.strip_prefix("/local/") {
             let local_path = self
@@ -160,12 +170,17 @@ impl MediaProxyServer {
             let Some(local_path) = local_path else {
                 return empty_or_text(StatusCode::NOT_FOUND, "Not Found");
             };
-            return serve_local_file(req, local_path).await;
+            return serve_local_file(req, local_path, is_head).await;
         }
         empty_or_text(StatusCode::NOT_FOUND, "Not Found")
     }
 
-    async fn serve_remote(&self, req: Request<Incoming>, entry: MediaEntry) -> Response<RespBody> {
+    async fn serve_remote(
+        &self,
+        req: Request<Incoming>,
+        entry: MediaEntry,
+        is_head: bool,
+    ) -> Response<RespBody> {
         let range_hdr = req
             .headers()
             .get(header::RANGE)
@@ -178,38 +193,76 @@ impl MediaProxyServer {
         }
 
         for cand in ordered {
-            let Ok(client) = self.pool.client_for(&cand) else {
-                continue;
-            };
-            let mut headers = HttpPool::media_headers(&cand, &entry.cookie);
-            if let Some(r) = &range_hdr {
-                if let Ok(v) = r.parse() {
-                    headers.insert(RANGE, v);
+            let mut connected_upstream = None;
+            for attempt in 0..2 {
+                let Ok(client) = self.pool.client_for(&cand) else {
+                    break;
+                };
+                let mut headers = HttpPool::media_headers(&cand, &entry.cookie);
+                if let Some(r) = &range_hdr {
+                    if let Ok(v) = r.parse() {
+                        headers.insert(RANGE, v);
+                    }
                 }
+                let req_fut = if is_head {
+                    client.head(&cand).headers(headers.clone()).send()
+                } else {
+                    client.get(&cand).headers(headers.clone()).send()
+                };
+                let Ok(Ok(mut resp)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(12), req_fut).await
+                else {
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        continue;
+                    }
+                    break;
+                };
+
+                if is_head
+                    && matches!(
+                        resp.status(),
+                        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+                    )
+                {
+                    if let Ok(Ok(get_resp)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(12),
+                        client.get(&cand).headers(headers).send(),
+                    )
+                    .await
+                    {
+                        resp = get_resp;
+                    }
+                }
+
+                let status = resp.status();
+                if status.as_u16() >= 500 && attempt == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    continue;
+                }
+                if status.as_u16() >= 400 {
+                    break;
+                }
+                if let Some(ct) = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if ct.to_ascii_lowercase().contains("text/html") {
+                        break;
+                    }
+                }
+                connected_upstream = Some(resp);
+                break;
             }
-            let send_fut = client.get(&cand).headers(headers).send();
-            let Ok(Ok(upstream)) =
-                tokio::time::timeout(std::time::Duration::from_secs(8), send_fut).await
-            else {
+
+            let Some(upstream) = connected_upstream else {
                 self.pool.health.report_bad(&cand);
                 continue;
             };
 
             let status = upstream.status();
-            if status.as_u16() >= 400 {
-                self.pool.health.report_bad(&cand);
-                continue;
-            }
-            if let Some(ct) = upstream
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-            {
-                if ct.to_ascii_lowercase().contains("text/html") {
-                    self.pool.health.report_bad(&cand);
-                    continue;
-                }
-            }
+            self.pool.health.report_good(&cand);
 
             let mut builder = Response::builder()
                 .status(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK))
@@ -236,27 +289,35 @@ impl MediaProxyServer {
                 });
             builder = builder.header(header::CONTENT_TYPE, ct);
 
+            if is_head {
+                return builder.body(Full::new(Bytes::new()).boxed()).unwrap();
+            }
+
             let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
             let pool = self.pool.clone();
             let cand_ok = cand.clone();
             tokio::spawn(async move {
                 let mut stream = upstream.bytes_stream();
-                let mut ok = true;
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(bytes) => {
-                            if tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        item = stream.next() => {
+                            let Some(item) = item else {
                                 break;
+                            };
+                            match item {
+                                Ok(bytes) => {
+                                    if tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    pool.health.report_bad(&cand_ok);
+                                    break;
+                                }
                             }
                         }
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
                     }
-                }
-                if ok {
-                    pool.health.report_good(&cand_ok);
                 }
             });
 
@@ -291,7 +352,11 @@ fn guess_mime(path: &PathBuf) -> &'static str {
     }
 }
 
-async fn serve_local_file(req: Request<Incoming>, path: PathBuf) -> Response<RespBody> {
+async fn serve_local_file(
+    req: Request<Incoming>,
+    path: PathBuf,
+    is_head: bool,
+) -> Response<RespBody> {
     let Ok(meta) = fs::metadata(&path) else {
         return empty_or_text(StatusCode::NOT_FOUND, "File not found");
     };
@@ -338,6 +403,9 @@ async fn serve_local_file(req: Request<Incoming>, path: PathBuf) -> Response<Res
         .header(header::CONTENT_LENGTH, total_to_send.to_string());
     if is_partial {
         builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));
+    }
+    if is_head {
+        return builder.body(Full::new(Bytes::new()).boxed()).unwrap();
     }
 
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(8);

@@ -31,6 +31,7 @@ pub struct EnqueueRequest {
 struct TaskControl {
     cancel: Arc<AtomicBool>,
     req: EnqueueRequest,
+    generation: u64,
 }
 
 #[derive(Clone)]
@@ -122,6 +123,7 @@ impl DownloadManager {
                 TaskControl {
                     cancel: cancel.clone(),
                     req: req.clone(),
+                    generation: 1,
                 },
             );
         }
@@ -131,7 +133,7 @@ impl DownloadManager {
             format!("入队 {} | {} | 保存到 {}", info.task_id, info.name, info.save_path),
         );
 
-        self.spawn_worker(task_id, req, cancel);
+        self.spawn_worker(task_id, req, cancel, 1);
         info
     }
 
@@ -147,28 +149,38 @@ impl DownloadManager {
     }
 
     pub fn retry(&self, task_id: &str) -> bool {
-        let req = {
+        let (req, cancel, run_gen, name) = {
             let mut ctrls = self.controls.lock().unwrap();
             let Some(ctrl) = ctrls.get_mut(task_id) else {
                 return false;
             };
+            ctrl.cancel.store(true, Ordering::Relaxed);
             ctrl.cancel = Arc::new(AtomicBool::new(false));
-            (ctrl.req.clone(), ctrl.cancel.clone())
+            ctrl.generation = ctrl.generation.saturating_add(1);
+            (
+                ctrl.req.clone(),
+                ctrl.cancel.clone(),
+                ctrl.generation,
+                ctrl.req.name.clone(),
+            )
         };
+        crate::applog::info("download", format!("重试任务 {task_id} (#{run_gen}) | {name}"));
         self.mutate_task(task_id, |t| {
             t.status = TaskStatus::Waiting;
             t.error.clear();
             t.downloaded = 0;
             t.speed = 0.0;
         });
-        self.spawn_worker(task_id.to_string(), req.0, req.1);
+        self.spawn_worker(task_id.to_string(), req, cancel, run_gen);
         true
     }
 
     pub fn remove_task(&self, task_id: &str) {
-        self.cancel(task_id);
+        if let Some(ctrl) = self.controls.lock().unwrap().remove(task_id) {
+            ctrl.cancel.store(true, Ordering::Relaxed);
+        }
         self.tasks.lock().unwrap().retain(|t| t.task_id != task_id);
-        self.controls.lock().unwrap().remove(task_id);
+        crate::applog::info("download", format!("移除任务 {task_id}"));
     }
 
     /// 记录外部 Sidecar 任务（如禁漫切片反混淆下载）使其与普通下载统一展示于任务列表并支持取消/进度。
@@ -205,6 +217,7 @@ impl DownloadManager {
                     gif_path: None,
                     plans: Vec::new(),
                 },
+                generation: 1,
             },
         );
         self.tasks.lock().unwrap().insert(0, info.clone());
@@ -254,6 +267,26 @@ impl DownloadManager {
         });
     }
 
+    fn is_current_generation(&self, task_id: &str, run_gen: u64) -> bool {
+        self.controls
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .is_some_and(|c| c.generation == run_gen)
+    }
+
+    fn mutate_task_for_gen(
+        &self,
+        task_id: &str,
+        run_gen: u64,
+        f: impl FnOnce(&mut DownloadTaskInfo),
+    ) {
+        if !self.is_current_generation(task_id, run_gen) {
+            return;
+        }
+        self.mutate_task(task_id, f);
+    }
+
     fn mutate_task(&self, task_id: &str, f: impl FnOnce(&mut DownloadTaskInfo)) {
         let updated = {
             let mut g = self.tasks.lock().unwrap();
@@ -266,23 +299,32 @@ impl DownloadManager {
         let _ = self.tx.send(updated);
     }
 
-    fn spawn_worker(&self, task_id: String, req: EnqueueRequest, cancel: Arc<AtomicBool>) {
+    fn spawn_worker(
+        &self,
+        task_id: String,
+        req: EnqueueRequest,
+        cancel: Arc<AtomicBool>,
+        run_gen: u64,
+    ) {
         let mgr = self.clone();
         tokio::spawn(async move {
             let _permit = mgr.semaphore.acquire().await;
-            if cancel.load(Ordering::Relaxed) {
-                mgr.mutate_task(&task_id, |t| t.status = TaskStatus::Cancelled);
+            if cancel.load(Ordering::Relaxed) || !mgr.is_current_generation(&task_id, run_gen) {
+                mgr.mutate_task_for_gen(&task_id, run_gen, |t| t.status = TaskStatus::Cancelled);
                 return;
             }
-            mgr.mutate_task(&task_id, |t| t.status = TaskStatus::Downloading);
+            mgr.mutate_task_for_gen(&task_id, run_gen, |t| t.status = TaskStatus::Downloading);
 
-            match mgr.run_task(&task_id, &req, cancel.clone()).await {
+            match mgr.run_task(&task_id, &req, cancel.clone(), run_gen).await {
                 Ok(final_bytes) => {
+                    if !mgr.is_current_generation(&task_id, run_gen) {
+                        return;
+                    }
                     crate::applog::info(
                         "download",
                         format!("下载完成 {task_id} | {final_bytes} 字节 | {}", req.save_path.display()),
                     );
-                    mgr.mutate_task(&task_id, |t| {
+                    mgr.mutate_task_for_gen(&task_id, run_gen, |t| {
                         t.status = TaskStatus::Completed;
                         t.downloaded = final_bytes.max(t.downloaded);
                         if t.total < t.downloaded {
@@ -293,13 +335,16 @@ impl DownloadManager {
                     });
                 }
                 Err(err) => {
+                    if !mgr.is_current_generation(&task_id, run_gen) {
+                        return;
+                    }
                     let cancelled = cancel.load(Ordering::Relaxed) || err == "下载已取消";
                     if cancelled {
                         crate::applog::warn("download", format!("下载取消 {task_id}"));
                     } else {
                         crate::applog::error("download", format!("下载失败 {task_id}: {err}"));
                     }
-                    mgr.mutate_task(&task_id, |t| {
+                    mgr.mutate_task_for_gen(&task_id, run_gen, |t| {
                         t.status = if cancelled {
                             TaskStatus::Cancelled
                         } else {
@@ -318,6 +363,7 @@ impl DownloadManager {
         task_id: &str,
         req: &EnqueueRequest,
         cancel: Arc<AtomicBool>,
+        run_gen: u64,
     ) -> Result<u64, String> {
         let clean_target = prepare_target_path(&req.save_path).map_err(|e| e.to_string())?;
         let seg_on = self.segment_enabled.load(Ordering::Relaxed);
@@ -350,7 +396,7 @@ impl DownloadManager {
                     seg_on,
                     cancel.clone(),
                     move |got, total, bps| {
-                        mgr_cb.mutate_task(&tid_cb, |t| {
+                        mgr_cb.mutate_task_for_gen(&tid_cb, run_gen, |t| {
                             t.downloaded = got;
                             if total > 0 {
                                 t.total = total;
@@ -394,7 +440,7 @@ impl DownloadManager {
                                 last_err = "伴随音频轨下载失败".into();
                                 continue;
                             }
-                            self.mutate_task(task_id, |t| t.status = TaskStatus::Merging);
+                            self.mutate_task_for_gen(task_id, run_gen, |t| t.status = TaskStatus::Merging);
                             let mux_res = tokio::task::spawn_blocking(move || {
                                 let r = mux_video_audio(&ffmpeg, &video_dest, &audio_dest, &clean_target);
                                 let _ = fs::remove_file(&video_dest);
@@ -426,6 +472,13 @@ impl DownloadManager {
                     }
                     Err(TransportError::Cancelled) => return Err("下载已取消".into()),
                     Err(e) => {
+                        crate::applog::warn(
+                            "download",
+                            format!(
+                                "候选源失败 {task_id} ({})，尝试下一源: {e}",
+                                crate::domain::host_of(v_url)
+                            ),
+                        );
                         last_err = e.to_string();
                     }
                 }

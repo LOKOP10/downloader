@@ -79,6 +79,7 @@
     systemTheme: "dark",
     accounts: {},
     tasks: [],
+    removedTaskIds: new Set(),
     completedToastSeen: new Set(),
     currentInfo: null,
     previewOptions: [],
@@ -515,6 +516,7 @@
       }
       state.currentInfo = res.info;
       state.previewOptions = res.preview_options || [];
+      if (res.proxy_desc) { state.proxyDesc = res.proxy_desc; updateRailTelemetry(); }
       st.textContent = `解析成功 [${res.info.source}] · 用时 ${res.elapsed_ms} ms`;
       renderParseResult(res);
     } catch (e) {
@@ -572,22 +574,62 @@
   function loadHomePreviewVideo(videoEl, previewInfo, posterUrl) {
     if (!previewInfo) return;
     const hintBar = document.getElementById("previewHintBar");
-    videoEl.src = previewInfo.preview_url || "";
-    if (posterUrl) videoEl.poster = posterUrl;
-    bindDashAudioSync(videoEl, previewInfo.audio_preview_url || "");
-    const hints = [];
+    const baseSrc = previewInfo.preview_url || "";
+    const baseHints = [];
     if (previewInfo.downgraded_from) {
-      hints.push(`流畅预览：${previewInfo.label}（点下载仍保存 ${previewInfo.downgraded_from}）`);
+      baseHints.push(`流畅预览：${previewInfo.label}（点下载仍保存 ${previewInfo.downgraded_from}）`);
     }
     if (previewInfo.audio_preview_url) {
-      hints.push("已开启音视频双轨同步预览");
+      baseHints.push("已开启音视频双轨同步预览");
     }
-    if (hints.length) {
-      hintBar.textContent = hints.join(" · ");
+
+    const renderHintBar = (msg, withRetry = false) => {
+      if (!msg && !baseHints.length) {
+        hintBar.style.display = "none";
+        hintBar.innerHTML = "";
+        return;
+      }
+      hintBar.innerHTML = "";
+      const span = document.createElement("span");
+      span.textContent = msg || baseHints.join(" · ");
+      hintBar.appendChild(span);
+      if (withRetry) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-sm";
+        btn.style.marginLeft = "8px";
+        btn.textContent = "重试预览";
+        btn.onclick = () => attachStream(true);
+        hintBar.appendChild(btn);
+      }
       hintBar.style.display = "block";
-    } else {
-      hintBar.style.display = "none";
-    }
+    };
+
+    let autoRetried = false;
+    const attachStream = (manual = false) => {
+      if (manual) autoRetried = false;
+      const sep = baseSrc.includes("?") ? "&" : "?";
+      videoEl.src = manual || autoRetried ? `${baseSrc}${sep}t=${Date.now()}` : baseSrc;
+      if (posterUrl) videoEl.poster = posterUrl;
+      bindDashAudioSync(videoEl, previewInfo.audio_preview_url || "");
+      renderHintBar(manual ? "正在重新连接预览流…" : "", false);
+      if (manual) videoEl.load();
+    };
+
+    videoEl.onloadedmetadata = () => renderHintBar("", false);
+    videoEl.onerror = () => {
+      if (!baseSrc) return;
+      if (!autoRetried) {
+        autoRetried = true;
+        renderHintBar("预览流连接波动，正在自动重连…", false);
+        setTimeout(() => attachStream(false), 450);
+      } else {
+        const code = videoEl.error ? `代码 ${videoEl.error.code}` : "网络/超时";
+        renderHintBar(`预览加载失败（${code}，可直接下载或检查左侧代理状态）`, true);
+      }
+    };
+
+    attachStream(false);
   }
 
   function renderParseResult(res) {
@@ -1059,7 +1101,7 @@
   // ==================== 3. 下载任务（阅读漫画直达 + 应用内确认删源文件） ====================
   let renderQueued = false;
   function onTaskUpdateEvent(t) {
-    if (!t) return;
+    if (!t || state.removedTaskIds.has(t.task_id)) return;
     const idx = state.tasks.findIndex(x => x.task_id === t.task_id);
     if (idx >= 0) state.tasks[idx] = t;
     else state.tasks.unshift(t);
@@ -1096,6 +1138,84 @@
     } catch (e) { toast(e.message); }
   }
 
+  function buildTaskActionButtons(ops, t, isJm, isImgGallery) {
+    ops.innerHTML = "";
+    const addOp = (label, fn, cls = "") => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn btn-sm " + cls;
+      b.textContent = label;
+      b.onclick = fn;
+      ops.appendChild(b);
+      return b;
+    };
+    if (["等待中", "下载中"].includes(t.status)) {
+      const btnCancel = addOp("取消", async () => {
+        btnCancel.disabled = true;
+        btnCancel.textContent = "取消中…";
+        try {
+          await rpc("download.cancel", { task_id: t.task_id });
+        } catch (e) {
+          btnCancel.disabled = false;
+          btnCancel.textContent = "取消";
+          toast(e.message);
+        }
+      });
+    }
+    if (["失败", "已取消"].includes(t.status)) {
+      addOp("重试", () => rpc("download.retry", { task_id: t.task_id }).catch(e => toast(e.message)));
+    }
+    if (t.status === "已完成") {
+      if ((isJm || isImgGallery) && t.save_path) {
+        addOp("阅读漫画", () => openComicFromTask(t), "btn-primary");
+      } else {
+        addOp("复制文件", () => rpc("download.copy_file", { path: t.save_path }).then(() => toast("文件已入剪贴板")).catch(e => toast(e.message)));
+      }
+      addOp("打开目录", () => rpc("system.open", { target: t.save_path, select: true }));
+      addOp("删源文件", async () => {
+        const ok = await openConfirm("删除磁盘源文件", `确定删除本地文件及关联封面吗？（此操作不可撤销）\n${t.save_path}`, "删除源文件");
+        if (!ok) return;
+        try {
+          await rpc("download.delete_file", { task_id: t.task_id, path: t.save_path });
+          state.removedTaskIds.add(t.task_id);
+          state.tasks = state.tasks.filter(x => x.task_id !== t.task_id);
+          renderTasks();
+          toast("已从磁盘删除源文件");
+        } catch (e) { toast(e.message); }
+      }, "btn-danger");
+    }
+    addOp("移除", () => {
+      state.removedTaskIds.add(t.task_id);
+      state.tasks = state.tasks.filter(x => x.task_id !== t.task_id);
+      renderTasks();
+      rpc("download.remove", { task_id: t.task_id }).catch(() => {});
+    });
+  }
+
+  function patchTaskRow(row, t) {
+    const pct = t.total > 0 ? Math.min(100, Math.round((t.downloaded * 100) / t.total)) : (t.status === "已完成" ? 100 : 0);
+    const isDone = t.status === "已完成";
+    const isErr = ["失败", "已取消"].includes(t.status);
+    const isRun = ["等待中", "下载中", "合并中"].includes(t.status);
+    row.className = "task-row " + (isDone ? "is-done" : (isErr ? "is-err" : (isRun ? "is-run" : "")));
+    const pillTag = isDone ? "DONE" : (t.status === "失败" ? "FAIL" : (t.status === "已取消" ? "VOID" : "RUN"));
+    row.querySelector(".task-pill").textContent = pillTag;
+    row.querySelector(".task-title-txt").textContent = `${t.name} [${t.quality || "-"}]`;
+    const isJm = (t.url || "").startsWith("jmcomic://");
+    const progressUnit = isJm && t.total > 0 ? `${t.downloaded}/${t.total} 页` : `${fmtBytes(t.downloaded)} / ${fmtBytes(t.total)}`;
+    const speedText = t.speed > 0 ? ` · ${fmtBytes(t.speed)}/s` : "";
+    const errText = t.error ? ` · ${t.error}` : "";
+    row.querySelector(".task-sub").textContent = `${t.status} · ${pct}% (${progressUnit})${speedText}${errText}`;
+    row.querySelector(".progress-fill").style.width = `${pct}%`;
+
+    const isImgGallery = /\.(jpg|jpeg|png|webp|gif)$/i.test(t.save_path || "") && !String(t.quality).includes("封面");
+    const btnSig = `${t.status}|${isJm ? 1 : 0}|${isImgGallery ? 1 : 0}|${t.save_path ? 1 : 0}`;
+    if (row.dataset.btnSig !== btnSig) {
+      row.dataset.btnSig = btnSig;
+      buildTaskActionButtons(row.querySelector(".row"), t, isJm, isImgGallery);
+    }
+  }
+
   function renderTasks() {
     const activeCount = state.tasks.filter(t => ["等待中", "下载中", "合并中"].includes(t.status)).length;
     const badge = document.getElementById("taskBadge");
@@ -1116,64 +1236,43 @@
       listEl.innerHTML = `<div class="empty-state"><svg class="empty-ico" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M20 7v17M13 18l7 7 7-7"/><rect x="6" y="27" width="28" height="6" rx="1.5"/></svg><div>当前筛选下暂无任务</div></div>`;
       return;
     }
-    listEl.innerHTML = "";
-    filtered.forEach(t => {
-      const pct = t.total > 0 ? Math.min(100, Math.round((t.downloaded * 100) / t.total)) : (t.status === "已完成" ? 100 : 0);
-      const row = document.createElement("div");
-      const isDone = t.status === "已完成";
-      const isErr = ["失败", "已取消"].includes(t.status);
-      const isRun = ["等待中", "下载中", "合并中"].includes(t.status);
-      row.className = "task-row " + (isDone ? "is-done" : (isErr ? "is-err" : (isRun ? "is-run" : "")));
-      const pillTag = isDone ? "DONE" : (t.status === "失败" ? "FAIL" : (t.status === "已取消" ? "VOID" : "RUN"));
-      row.innerHTML = `<div style="min-width:0"><div class="task-name"><span class="task-pill">${pillTag}</span><span class="task-title-txt"></span></div><div class="task-sub"></div><div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div></div><div class="row"></div>`;
-      row.querySelector(".task-title-txt").textContent = `${t.name} [${t.quality || "-"}]`;
-      const isJm = (t.url || "").startsWith("jmcomic://");
-      const progressUnit = isJm && t.total > 0 ? `${t.downloaded}/${t.total} 页` : `${fmtBytes(t.downloaded)} / ${fmtBytes(t.total)}`;
-      const speedText = t.speed > 0 ? ` · ${fmtBytes(t.speed)}/s` : "";
-      const errText = t.error ? ` · ${t.error}` : "";
-      row.querySelector(".task-sub").textContent = `${t.status} · ${pct}% (${progressUnit})${speedText}${errText}`;
-      const ops = row.querySelector(".row");
-      const addOp = (label, fn, cls = "") => {
-        const b = document.createElement("button");
-        b.className = "btn btn-sm " + cls;
-        b.textContent = label;
-        b.onclick = fn;
-        ops.appendChild(b);
-      };
-      if (["等待中", "下载中"].includes(t.status)) addOp("取消", () => rpc("download.cancel", { task_id: t.task_id }));
-      if (["失败", "已取消"].includes(t.status)) addOp("重试", () => rpc("download.retry", { task_id: t.task_id }));
-      if (t.status === "已完成") {
-        const isImgGallery = /\.(jpg|jpeg|png|webp|gif)$/i.test(t.save_path || "") && !String(t.quality).includes("封面");
-        if ((isJm || isImgGallery) && t.save_path) {
-          addOp("阅读漫画", () => openComicFromTask(t), "btn-primary");
-        } else {
-          addOp("复制文件", () => rpc("download.copy_file", { path: t.save_path }).then(() => toast("文件已入剪贴板")).catch(e => toast(e.message)));
-        }
-        addOp("打开目录", () => rpc("system.open", { target: t.save_path, select: true }));
-        addOp("删源文件", async () => {
-          const ok = await openConfirm("删除磁盘源文件", `确定删除本地文件及关联封面吗？（此操作不可撤销）\n${t.save_path}`, "删除源文件");
-          if (!ok) return;
-          try {
-            await rpc("download.delete_file", { task_id: t.task_id, path: t.save_path });
-            state.tasks = state.tasks.filter(x => x.task_id !== t.task_id);
-            renderTasks();
-            toast("已从磁盘删除源文件");
-          } catch (e) { toast(e.message); }
-        }, "btn-danger");
+
+    // Keyed 复用行节点：下载中高频刷新进度时绝不销毁按钮 DOM，防止吞掉“取消/移除”点击
+    const existingById = new Map();
+    Array.from(listEl.children).forEach(el => {
+      const tid = el.dataset?.taskId;
+      if (tid) existingById.set(tid, el);
+      else el.remove();
+    });
+    const keepIds = new Set(filtered.map(t => t.task_id));
+    existingById.forEach((el, tid) => {
+      if (!keepIds.has(tid)) el.remove();
+    });
+
+    filtered.forEach((t, idx) => {
+      let row = existingById.get(t.task_id);
+      if (!row) {
+        row = document.createElement("div");
+        row.dataset.taskId = t.task_id;
+        row.innerHTML = `<div style="min-width:0"><div class="task-name"><span class="task-pill"></span><span class="task-title-txt"></span></div><div class="task-sub"></div><div class="progress-track"><div class="progress-fill" style="width:0%"></div></div></div><div class="row"></div>`;
       }
-      addOp("移除", () => { rpc("download.remove", { task_id: t.task_id }); state.tasks = state.tasks.filter(x => x.task_id !== t.task_id); renderTasks(); });
-      listEl.appendChild(row);
+      patchTaskRow(row, t);
+      const currentAtIdx = listEl.children[idx];
+      if (currentAtIdx !== row) {
+        listEl.insertBefore(row, currentAtIdx || null);
+      }
     });
   }
 
   document.getElementById("btnRetryAllFailed").onclick = async () => { const r = await rpc("download.retry_failed"); toast(`已重试 ${r.retried} 个失败任务`); };
   document.getElementById("btnClearFinished").onclick = async () => {
-    const fin = state.tasks.filter(t => ["已完成", "已取消"].includes(t.status)).length;
-    if (!fin) return toast("暂无已结束任务");
-    const ok = await openConfirm("清理已结束列表", `仅从当前任务列表中移除 ${fin} 条已完成/已取消记录（不删除磁盘文件）`, "清理列表");
+    const finTasks = state.tasks.filter(t => ["已完成", "已取消"].includes(t.status));
+    if (!finTasks.length) return toast("暂无已结束任务");
+    const ok = await openConfirm("清理已结束列表", `仅从当前任务列表中移除 ${finTasks.length} 条已完成/已取消记录（不删除磁盘文件）`, "清理列表");
     if (!ok) return;
+    finTasks.forEach(t => state.removedTaskIds.add(t.task_id));
     const r = await rpc("download.clear_finished");
-    state.tasks = r.tasks || [];
+    state.tasks = (r.tasks || []).filter(t => !state.removedTaskIds.has(t.task_id));
     renderTasks();
   };
   document.getElementById("btnOpenDlDir").onclick = () => rpc("system.open", { target: state.config.download_path });

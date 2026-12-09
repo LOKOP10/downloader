@@ -77,6 +77,7 @@ impl HostHealthTracker {
 pub struct HttpPool {
     proxy_mgr: ProxyManager,
     clients: Arc<RwLock<HashMap<Option<String>, Client>>>,
+    http1_clients: Arc<RwLock<HashMap<Option<String>, Client>>>,
     no_redirect_clients: Arc<RwLock<HashMap<Option<String>, Client>>>,
     pub health: HostHealthTracker,
 }
@@ -86,19 +87,37 @@ impl HttpPool {
         Self {
             proxy_mgr,
             clients: Arc::new(RwLock::new(HashMap::new())),
+            http1_clients: Arc::new(RwLock::new(HashMap::new())),
             no_redirect_clients: Arc::new(RwLock::new(HashMap::new())),
             health: HostHealthTracker::default(),
         }
     }
 
+    /// 创建连接池完全隔离的独立副本（共享同一代理配置与节点健康度，但避免预览流与并发下载复用同一 H2/TCP 池）。
+    pub fn isolated_fork(&self) -> Self {
+        Self {
+            proxy_mgr: self.proxy_mgr.clone(),
+            clients: Arc::new(RwLock::new(HashMap::new())),
+            http1_clients: Arc::new(RwLock::new(HashMap::new())),
+            no_redirect_clients: Arc::new(RwLock::new(HashMap::new())),
+            health: self.health.clone(),
+        }
+    }
+
     pub fn client_for(&self, target_url: &str) -> Result<Client, reqwest::Error> {
         let proxy_key = self.proxy_mgr.active_proxy_for(target_url);
-        self.get_or_build(&self.clients, proxy_key, true)
+        self.get_or_build(&self.clients, proxy_key, true, false)
+    }
+
+    /// 返回强制 HTTP/1.1 的独立通道客户端，避免通过代理对同一 CDN 多路并发时出现 H2 单连接头阻/背压互锁。
+    pub fn http1_client_for(&self, target_url: &str) -> Result<Client, reqwest::Error> {
+        let proxy_key = self.proxy_mgr.active_proxy_for(target_url);
+        self.get_or_build(&self.http1_clients, proxy_key, true, true)
     }
 
     pub fn no_redirect_client_for(&self, target_url: &str) -> Result<Client, reqwest::Error> {
         let proxy_key = self.proxy_mgr.active_proxy_for(target_url);
-        self.get_or_build(&self.no_redirect_clients, proxy_key, false)
+        self.get_or_build(&self.no_redirect_clients, proxy_key, false, false)
     }
 
     fn get_or_build(
@@ -106,6 +125,7 @@ impl HttpPool {
         cache: &RwLock<HashMap<Option<String>, Client>>,
         proxy_key: Option<String>,
         follow_redirects: bool,
+        http1_only: bool,
     ) -> Result<Client, reqwest::Error> {
         if let Some(existing) = cache.read().expect("pool lock poisoned").get(&proxy_key) {
             return Ok(existing.clone());
@@ -117,6 +137,9 @@ impl HttpPool {
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true);
+        if http1_only {
+            builder = builder.http1_only();
+        }
         if !follow_redirects {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }

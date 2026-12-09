@@ -278,13 +278,13 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                     return Err(e);
                 }
             };
-            let elapsed_ms = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
             applog::info(
                 "parse",
                 format!(
                     "解析成功 [{}] ({} ms): {} (选项 {} 项)",
                     info.source,
-                    t0.elapsed().as_millis(),
+                    elapsed_ms,
                     info.safe_title(48),
                     info.quality_options.len()
                 ),
@@ -306,9 +306,12 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                 .map(|iu| state.media_proxy.register(vec![iu.clone()], cookie, "image/jpeg"))
                 .collect();
 
+            let (proxy_desc, _) = state.proxy.describe();
+
             Ok(json!({
                 "info": info,
                 "elapsed_ms": elapsed_ms,
+                "proxy_desc": proxy_desc,
                 "preview_options": preview_urls,
                 "recommended_preview": recommended_preview,
                 "cover_proxy": cover_proxy,
