@@ -347,7 +347,7 @@ fn main() -> wry::Result<()> {
     let proxy_loop = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("视频下载器 v2.0")
+        .with_title("视频下载器 v2.1")
         .with_window_icon(load_window_icon())
         .with_inner_size(LogicalSize::new(1180.0, 780.0))
         .with_min_inner_size(LogicalSize::new(880.0, 580.0))

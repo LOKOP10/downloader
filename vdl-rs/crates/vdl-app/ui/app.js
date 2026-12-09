@@ -73,7 +73,7 @@
   let seq = 1;
   const pending = new Map();
   const state = {
-    version: "2.0.0",
+    version: "2.1.0",
     config: {},
     resolvedTheme: "dark",
     systemTheme: "dark",
@@ -2843,7 +2843,7 @@
   // ==================== 启动初始化 ====================
   initAccentSwatches();
   rpc("app.init").then(data => {
-    state.version = data.version || "2.0.0";
+    state.version = data.version || "2.1.0";
     state.config = data.config || {};
     state.systemTheme = data.system_theme || "dark";
     state.resolvedTheme = data.resolved_theme || "dark";

@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/Engine-Tokio_%2B_HTTP%2F2-2B7AE4?style=flat-square" alt="Tokio + HTTP/2" />
   <img src="https://img.shields.io/badge/Android-Flutter_3.47-02569B?style=flat-square&logo=flutter" alt="Flutter 3.47" />
   <img src="https://img.shields.io/badge/Platforms-9_Sites-0E8A58?style=flat-square" alt="9 Platforms" />
-  <img src="https://img.shields.io/badge/Version-v2.0.0-141820?style=flat-square" alt="v2.0.0" />
+  <img src="https://img.shields.io/badge/Version-v2.1.0-141820?style=flat-square" alt="v2.1.0" />
   <img src="https://img.shields.io/badge/License-MIT-3B4F66?style=flat-square" alt="MIT License" />
 </p>
 
@@ -18,7 +18,7 @@
 
 ## 界面一览
 
-> **Gunmetal Dark 工业暗黑主控制台** · 无边框 Win11 Mica 窗口 · 约 `5.6 MiB` 单文件发布 · 十位数毫秒级冷启动与实时硬件遥测状态栏
+> **Gunmetal Dark 工业暗黑主控制台** · 无边框 Win11 Mica 窗口 · 约 `6.15 MiB` 单文件发布 · 十位数毫秒级冷启动与实时硬件遥测状态栏
 
 ![VDL MK.II 首页解析控制台](docs/assets/shot-home.png)
 
