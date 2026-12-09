@@ -361,7 +361,7 @@ async fn downloader_retry_generation_prevents_stale_cancel_override() {
         gif_path: None,
         plans: vec![DownloadCandidate {
             video_urls: vec![url.clone()],
-            audio_urls: vec![],
+            ..Default::default()
         }],
     });
 
@@ -437,7 +437,7 @@ async fn remove_task_aborts_transfer_without_emitting_resurrection_event() {
         gif_path: None,
         plans: vec![DownloadCandidate {
             video_urls: vec![format!("http://127.0.0.1:{port}/rem.mp4")],
-            audio_urls: vec![],
+            ..Default::default()
         }],
     });
 
@@ -457,5 +457,199 @@ async fn remove_task_aborts_transfer_without_emitting_resurrection_event() {
         "remove_task 不应继续发回状态事件导致前端行复活: {stray_events:?}"
     );
     assert!(dm.all_tasks().is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+async fn serve_bytes_map(map: Arc<std::collections::HashMap<String, Vec<u8>>>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let m = map.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                if let Some(body) = m.get(path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = s.write_all(body).await;
+                    }
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                }
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn audio_upgrade_fallback_keeps_original_video_when_companion_fails() {
+    let mut routes = std::collections::HashMap::new();
+    routes.insert("/main.mp4".to_string(), b"ORIGINAL_VIDEO_BYTES".to_vec());
+    let port = serve_bytes_map(Arc::new(routes)).await;
+
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_upgrade_fb_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let save_path = dir.join("fb.mp4");
+
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let dm = DownloadManager::new(pool, dir.clone(), 2, false, 1);
+    let mut rx = dm.subscribe();
+    let task = dm.enqueue(EnqueueRequest {
+        name: "upgrade_fallback_test".into(),
+        quality: "2160p".into(),
+        save_path: save_path.clone(),
+        cookie: String::new(),
+        cover_url: String::new(),
+        convert_to_gif: false,
+        gif_path: None,
+        plans: vec![DownloadCandidate {
+            video_urls: vec![format!("http://127.0.0.1:{port}/main.mp4")],
+            audio_urls: vec![],
+            audio_upgrade_urls: vec![format!("http://127.0.0.1:{port}/missing_audio.mp4")],
+        }],
+    });
+
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+    let mut completed = false;
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            ev = rx.recv() => {
+                if let Ok(t) = ev {
+                    if t.task_id == task.task_id && matches!(t.status, TaskStatus::Completed) {
+                        completed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(completed, "伴音失败应安全回退保留原视频而非使整单失败");
+    assert_eq!(fs::read(&save_path).unwrap(), b"ORIGINAL_VIDEO_BYTES");
+    assert!(!dir.join("fb.mp4.vpart").exists());
+    assert!(!dir.join("fb.mp4.apart").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audio_upgrade_muxes_higher_quality_audio_with_real_ffmpeg() {
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_upgrade_mux_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let Some(ffmpeg) = vdl_core::media_tools::find_ffmpeg(&dir) else {
+        eprintln!("SKIP audio_upgrade_muxes_higher_quality_audio_with_real_ffmpeg: ffmpeg not found");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+
+    // 生成两份真实 MP4：main = 640x360 + 440Hz@48k HE-AAC/AAC, companion = 160x120 + 880Hz@192k AAC-LC
+    let main_src = dir.join("gen_main.mp4");
+    let comp_src = dir.join("gen_comp.mp4");
+    vdl_core::media_tools::run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-y", "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.6",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6",
+            "-c:v", "mpeg4", "-c:a", "aac", "-b:a", "48k",
+            &main_src.to_string_lossy(),
+        ],
+    )
+    .unwrap();
+    vdl_core::media_tools::run_ffmpeg(
+        &ffmpeg,
+        &[
+            "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=0.6",
+            "-f", "lavfi", "-i", "sine=frequency=880:duration=0.6",
+            "-c:v", "mpeg4", "-c:a", "aac", "-b:a", "192k",
+            &comp_src.to_string_lossy(),
+        ],
+    )
+    .unwrap();
+
+    let mut routes = std::collections::HashMap::new();
+    routes.insert("/main.mp4".to_string(), fs::read(&main_src).unwrap());
+    routes.insert("/comp.mp4".to_string(), fs::read(&comp_src).unwrap());
+    let port = serve_bytes_map(Arc::new(routes)).await;
+
+    let save_path = dir.join("upgraded.mp4");
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let dm = DownloadManager::new(pool, dir.clone(), 2, false, 1);
+    let mut rx = dm.subscribe();
+    let task = dm.enqueue(EnqueueRequest {
+        name: "upgrade_mux_test".into(),
+        quality: "2160p".into(),
+        save_path: save_path.clone(),
+        cookie: String::new(),
+        cover_url: String::new(),
+        convert_to_gif: false,
+        gif_path: None,
+        plans: vec![DownloadCandidate {
+            video_urls: vec![format!("http://127.0.0.1:{port}/main.mp4")],
+            audio_urls: vec![],
+            audio_upgrade_urls: vec![format!("http://127.0.0.1:{port}/comp.mp4")],
+        }],
+    });
+
+    let deadline = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(deadline);
+    let mut saw_merging = false;
+    let mut completed = false;
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            ev = rx.recv() => {
+                if let Ok(t) = ev {
+                    if t.task_id == task.task_id {
+                        if matches!(t.status, TaskStatus::Merging) {
+                            saw_merging = true;
+                        }
+                        if matches!(t.status, TaskStatus::Completed) {
+                            completed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(completed, "高音质重封装应成功完成");
+    assert!(saw_merging, "应经过 Merging 状态");
+    assert!(!dir.join("upgraded.mp4.vpart").exists());
+    assert!(!dir.join("upgraded.mp4.apart").exists());
+
+    // 若 ffprobe 存在，验证混流后保留了 640x360 视频与更高的 ~192k 伴音码率
+    if let Some(ffprobe) = vdl_core::media_tools::find_ffprobe(&dir) {
+        let out = std::process::Command::new(ffprobe)
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&save_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let streams = val["streams"].as_array().unwrap();
+        let v_stream = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+        let a_stream = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
+        assert_eq!(v_stream["width"].as_u64(), Some(640));
+        assert_eq!(v_stream["height"].as_u64(), Some(360));
+        let abr: u64 = a_stream["bit_rate"].as_str().unwrap_or("0").parse().unwrap_or(0);
+        assert!(abr > 100_000, "音轨码率应已替换为 companion 的高码率 (>100kbps), 实际={abr}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }

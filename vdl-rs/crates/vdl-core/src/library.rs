@@ -64,6 +64,68 @@ pub struct RemoveVideoOutcome {
     pub cover_warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RemoveMangaOutcome {
+    pub deleted_disk: bool,
+    pub removed_record: bool,
+}
+
+/// 安全删除漫画/本子或图集目录（拦截盘符根目录及下载总目录自身误删）。
+pub fn safe_remove_manga_dir(dir: &Path, download_root: Option<&Path>) -> Result<bool, String> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let key = norm_path_key(dir);
+    if key.is_empty() || dir.parent().is_none() || (key.len() <= 2 && key.ends_with(':')) {
+        return Err("拒绝删除根目录或非法路径".into());
+    }
+    if let Some(root) = download_root {
+        if !root.as_os_str().is_empty() && key == norm_path_key(root) {
+            return Err("拒绝删除下载根目录本身".into());
+        }
+    }
+    if dir.is_dir() {
+        fs::remove_dir_all(dir)
+            .map_err(|e| format!("删除漫画目录失败（可能正被占用）: {e}"))?;
+        return Ok(true);
+    }
+    if dir.is_file() {
+        fs::remove_file(dir).map_err(|e| format!("删除源文件失败: {e}"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// 从漫画书架移除指定本子；当 `delete_disk = true` 时同时安全删除其本地目录及全部图片页。
+pub fn remove_manga_entry(
+    lib_path: &Path,
+    download_root: Option<&Path>,
+    folder: &str,
+    delete_disk: bool,
+) -> Result<RemoveMangaOutcome, String> {
+    let mut outcome = RemoveMangaOutcome::default();
+    if delete_disk && !folder.trim().is_empty() {
+        outcome.deleted_disk = safe_remove_manga_dir(Path::new(folder), download_root)?;
+    }
+
+    let mut doc: MangaLibraryDoc = load_json_or_default(lib_path);
+    let target_key = norm_path_key(Path::new(folder));
+    let before = doc.books.len();
+    doc.books.retain(|b| {
+        if target_key.is_empty() {
+            b.folder != folder
+        } else {
+            norm_path_key(Path::new(&b.folder)) != target_key
+        }
+    });
+    if doc.books.len() != before {
+        outcome.removed_record = true;
+        doc.revision += 1;
+        save_json_atomic(lib_path, &doc).map_err(|e| e.to_string())?;
+    }
+    Ok(outcome)
+}
+
 /// 从本地视频库移除视频：当 `delete_disk = true` 时先删除主视频文件（失败则保留记录并返回错误），
 /// 主文件删除成功后一并清理同目录 `_cover` 与截帧缓存图并更新 `video_library.json`。
 pub fn remove_video_entry(
@@ -827,6 +889,69 @@ mod tests {
         assert_eq!(after.books[1].title, "BookTwo");
         assert_eq!(after.books[1].last_page, "02.jpg");
         assert!(after.books[1].favorite);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_manga_entry_deletes_dir_or_keeps_on_record_only() {
+        let base = std::env::temp_dir().join(format!("vdl_manga_del_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("downloads");
+        let b1 = root.join("20261209_115848");
+        let b2 = root.join("20261209_115900");
+        fs::create_dir_all(b1.join("ch1")).unwrap();
+        fs::create_dir_all(&b2).unwrap();
+        fs::write(b1.join("ch1").join("001.jpg"), b"img1").unwrap();
+        fs::write(b2.join("001.jpg"), b"img2").unwrap();
+
+        let lib_path = base.join("manga_library.json");
+        let doc = MangaLibraryDoc {
+            revision: 1,
+            books: vec![
+                MangaBook {
+                    folder: b1.to_string_lossy().replace('\\', "/"),
+                    title: "BookOne".into(),
+                    page_count: 1,
+                    ..Default::default()
+                },
+                MangaBook {
+                    folder: b2.to_string_lossy().into_owned(),
+                    title: "BookTwo".into(),
+                    page_count: 1,
+                    ..Default::default()
+                },
+            ],
+            preferences: MangaPreferences::default(),
+        };
+        save_json_atomic(&lib_path, &doc).unwrap();
+
+        // 1. 仅移除记录：目录保留
+        let r_rec = remove_manga_entry(&lib_path, Some(&root), &b2.to_string_lossy(), false).unwrap();
+        assert!(!r_rec.deleted_disk);
+        assert!(r_rec.removed_record);
+        assert!(b2.is_dir());
+
+        // 2. 连带磁盘删除：即使斜杠格式不同也能匹配并彻底清理目录
+        let r_disk = remove_manga_entry(&lib_path, Some(&root), &b1.to_string_lossy(), true).unwrap();
+        assert!(r_disk.deleted_disk);
+        assert!(r_disk.removed_record);
+        assert!(!b1.exists());
+
+        let after: MangaLibraryDoc = load_json_or_default(&lib_path);
+        assert!(after.books.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_manga_entry_refuses_to_delete_download_root() {
+        let base = std::env::temp_dir().join(format!("vdl_manga_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let lib_path = base.join("manga_library.json");
+
+        let err = remove_manga_entry(&lib_path, Some(&base), &base.to_string_lossy(), true).unwrap_err();
+        assert!(err.contains("拒绝删除"));
+        assert!(base.is_dir());
         let _ = fs::remove_dir_all(&base);
     }
 }

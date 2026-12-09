@@ -5,15 +5,19 @@ use crate::models::{DownloadTaskInfo, TaskStatus};
 use crate::transport::{download_to_file, prepare_target_path, TransportError};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, Semaphore};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DownloadCandidate {
     pub video_urls: Vec<String>,
     pub audio_urls: Vec<String>,
+    /// 可选高音质伴随源（如抖音 720p `128k AAC-LC` MP4）：
+    /// 本机存在 `ffmpeg` 且抓包合并成功时执行 `-map 0:v:0 -map 1:a:0 -c copy` 无损替换音频；
+    /// 缺 `ffmpeg` 或伴随源/混流失败时安全保留原视频轨。
+    pub audio_upgrade_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,7 +146,10 @@ impl DownloadManager {
             ctrl.cancel.store(true, Ordering::Relaxed);
         }
         self.mutate_task(task_id, |t| {
-            if matches!(t.status, TaskStatus::Waiting | TaskStatus::Downloading) {
+            if matches!(
+                t.status,
+                TaskStatus::Waiting | TaskStatus::Downloading | TaskStatus::Merging
+            ) {
                 t.status = TaskStatus::Cancelled;
             }
         });
@@ -358,6 +365,40 @@ impl DownloadManager {
         });
     }
 
+    async fn download_first_candidate(
+        &self,
+        cands: &[String],
+        cookie: &str,
+        dest: &Path,
+        conns: usize,
+        seg_on: bool,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<(), TransportError> {
+        let mut last_err = TransportError::InvalidContent("无可用伴音候选地址".into());
+        for url in cands {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(TransportError::Cancelled);
+            }
+            match download_to_file(
+                &self.pool,
+                url,
+                cookie,
+                dest,
+                conns,
+                seg_on,
+                cancel.clone(),
+                |_, _, _| {},
+            )
+            .await
+            {
+                Ok(_) => return Ok(()),
+                Err(TransportError::Cancelled) => return Err(TransportError::Cancelled),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
     async fn run_task(
         &self,
         task_id: &str,
@@ -374,12 +415,29 @@ impl DownloadManager {
             let video_cands = self.pool.health.sort_candidates(plan.video_urls.clone());
             let audio_cands = self.pool.health.sort_candidates(plan.audio_urls.clone());
             let has_audio = !audio_cands.is_empty();
+            let upgrade_cands = if has_audio || req.convert_to_gif {
+                Vec::new()
+            } else {
+                self.pool.health.sort_candidates(plan.audio_upgrade_urls.clone())
+            };
+            let upgrade_ffmpeg = if !upgrade_cands.is_empty() {
+                find_ffmpeg(&self.base_dir)
+            } else {
+                None
+            };
+            if !upgrade_cands.is_empty() && upgrade_ffmpeg.is_none() {
+                crate::applog::info(
+                    "download",
+                    format!("未检测到 ffmpeg.exe，跳过音质自动升级 {task_id}，将保留原视频"),
+                );
+            }
+            let use_temp_video = has_audio || upgrade_ffmpeg.is_some();
 
             for v_url in &video_cands {
                 if cancel.load(Ordering::Relaxed) {
                     return Err("下载已取消".into());
                 }
-                let video_dest = if has_audio {
+                let video_dest = if use_temp_video {
                     PathBuf::from(format!("{}.vpart", clean_target.display()))
                 } else {
                     clean_target.clone()
@@ -416,42 +474,128 @@ impl DownloadManager {
                             };
                             let audio_dest =
                                 PathBuf::from(format!("{}.apart", clean_target.display()));
-                            let mut audio_ok = false;
-                            for a_url in &audio_cands {
-                                if download_to_file(
-                                    &self.pool,
-                                    a_url,
+                            match self
+                                .download_first_candidate(
+                                    &audio_cands,
                                     &req.cookie,
                                     &audio_dest,
                                     conns.min(4),
                                     seg_on,
-                                    cancel.clone(),
-                                    |_, _, _| {},
+                                    &cancel,
                                 )
                                 .await
-                                .is_ok()
-                                {
-                                    audio_ok = true;
-                                    break;
+                            {
+                                Ok(()) => {}
+                                Err(TransportError::Cancelled) => {
+                                    let _ = fs::remove_file(&video_dest);
+                                    let _ = fs::remove_file(&audio_dest);
+                                    return Err("下载已取消".into());
+                                }
+                                Err(_) => {
+                                    let _ = fs::remove_file(&video_dest);
+                                    let _ = fs::remove_file(&audio_dest);
+                                    last_err = "伴随音频轨下载失败".into();
+                                    continue;
                                 }
                             }
-                            if !audio_ok {
-                                let _ = fs::remove_file(&video_dest);
-                                last_err = "伴随音频轨下载失败".into();
-                                continue;
-                            }
-                            self.mutate_task_for_gen(task_id, run_gen, |t| t.status = TaskStatus::Merging);
+                            self.mutate_task_for_gen(task_id, run_gen, |t| {
+                                t.status = TaskStatus::Merging;
+                                t.speed = 0.0;
+                            });
+                            let v_src = video_dest.clone();
+                            let a_src = audio_dest.clone();
+                            let dst = clean_target.clone();
                             let mux_res = tokio::task::spawn_blocking(move || {
-                                let r = mux_video_audio(&ffmpeg, &video_dest, &audio_dest, &clean_target);
-                                let _ = fs::remove_file(&video_dest);
-                                let _ = fs::remove_file(&audio_dest);
+                                let r = mux_video_audio(&ffmpeg, &v_src, &a_src, &dst);
+                                let _ = fs::remove_file(&v_src);
+                                let _ = fs::remove_file(&a_src);
                                 r
                             })
                             .await
                             .map_err(|e| format!("合并线程异常: {e}"))?;
                             mux_res?;
-                            let final_sz = fs::metadata(&req.save_path).map(|m| m.len()).unwrap_or(v_bytes);
+                            let final_sz = fs::metadata(&clean_target)
+                                .map(|m| m.len())
+                                .unwrap_or(v_bytes);
                             return Ok(final_sz);
+                        }
+
+                        if let Some(ffmpeg) = upgrade_ffmpeg.clone() {
+                            if cancel.load(Ordering::Relaxed) {
+                                let _ = fs::remove_file(&video_dest);
+                                return Err("下载已取消".into());
+                            }
+                            self.mutate_task_for_gen(task_id, run_gen, |t| {
+                                t.status = TaskStatus::Merging;
+                                t.speed = 0.0;
+                            });
+                            let audio_dest =
+                                PathBuf::from(format!("{}.apart", clean_target.display()));
+                            match self
+                                .download_first_candidate(
+                                    &upgrade_cands,
+                                    &req.cookie,
+                                    &audio_dest,
+                                    conns.min(4),
+                                    seg_on,
+                                    &cancel,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    let v_src = video_dest.clone();
+                                    let a_src = audio_dest.clone();
+                                    let dst = clean_target.clone();
+                                    let mux_res = tokio::task::spawn_blocking(move || {
+                                        let r = mux_video_audio(&ffmpeg, &v_src, &a_src, &dst);
+                                        let _ = fs::remove_file(&a_src);
+                                        r
+                                    })
+                                    .await
+                                    .map_err(|e| format!("合并线程异常: {e}"))
+                                    .and_then(|inner| inner);
+
+                                    match mux_res {
+                                        Ok(()) => {
+                                            let _ = fs::remove_file(&video_dest);
+                                            let final_sz = fs::metadata(&clean_target)
+                                                .map(|m| m.len())
+                                                .unwrap_or(v_bytes);
+                                            crate::applog::info(
+                                                "download",
+                                                format!(
+                                                    "音质自动升级完成 {task_id}: 无损替换为高音质伴音 ({final_sz} 字节)"
+                                                ),
+                                            );
+                                            return Ok(final_sz);
+                                        }
+                                        Err(e) => {
+                                            crate::applog::warn(
+                                                "download",
+                                                format!("高音质轨重封装失败 {task_id}（已保留原视频轨）: {e}"),
+                                            );
+                                            replace_file_from_temp(&video_dest, &clean_target)
+                                                .map_err(|ioe| format!("还原原视频失败: {ioe}"))?;
+                                            return Ok(v_bytes);
+                                        }
+                                    }
+                                }
+                                Err(TransportError::Cancelled) => {
+                                    let _ = fs::remove_file(&video_dest);
+                                    let _ = fs::remove_file(&audio_dest);
+                                    return Err("下载已取消".into());
+                                }
+                                Err(e) => {
+                                    let _ = fs::remove_file(&audio_dest);
+                                    crate::applog::warn(
+                                        "download",
+                                        format!("高音质伴音拉取失败 {task_id}（已保留原视频轨）: {e}"),
+                                    );
+                                    replace_file_from_temp(&video_dest, &clean_target)
+                                        .map_err(|ioe| format!("还原原视频失败: {ioe}"))?;
+                                    return Ok(v_bytes);
+                                }
+                            }
                         }
 
                         if req.convert_to_gif {
@@ -468,10 +612,21 @@ impl DownloadManager {
                         return Ok(v_bytes);
                     }
                     Err(TransportError::SignedUrlExpired) => {
+                        if use_temp_video {
+                            let _ = fs::remove_file(&video_dest);
+                        }
                         return Err(TransportError::SignedUrlExpired.to_string());
                     }
-                    Err(TransportError::Cancelled) => return Err("下载已取消".into()),
+                    Err(TransportError::Cancelled) => {
+                        if use_temp_video {
+                            let _ = fs::remove_file(&video_dest);
+                        }
+                        return Err("下载已取消".into());
+                    }
                     Err(e) => {
+                        if use_temp_video {
+                            let _ = fs::remove_file(&video_dest);
+                        }
                         crate::applog::warn(
                             "download",
                             format!(
@@ -486,6 +641,18 @@ impl DownloadManager {
         }
         Err(last_err)
     }
+}
+
+fn replace_file_from_temp(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst)?;
+    let _ = fs::remove_file(src);
+    Ok(())
 }
 
 pub use crate::clipboard::copy_file_to_clipboard;

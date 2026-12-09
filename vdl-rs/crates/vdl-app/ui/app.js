@@ -653,11 +653,20 @@
       toggleTitleBtn.textContent = collapsed ? "展开全文 ▾" : "收起 ▴";
     };
 
-    document.getElementById("resAuthor").textContent = `@${info.author || "未知作者"} · ID ${info.aweme_id || "-"}` + (info.music_title ? ` · 🎵 ${info.music_title}` : "");
+    const isJm = info.source === "jmcomic";
+    const authorTail = (!isJm && info.music_title) ? ` · 🎵 ${info.music_title}` : "";
+    document.getElementById("resAuthor").textContent = `@${info.author || "未知作者"} · ID ${info.aweme_id || "-"}${authorTail}`;
     document.getElementById("statDigg").textContent = fmtCount(info.digg_count);
     document.getElementById("statComment").textContent = fmtCount(info.comment_count);
     document.getElementById("statThird").textContent = fmtCount(info.share_count);
-    document.getElementById("statThirdLbl").textContent = info.source === "youtube" ? "观看" : "分享";
+    document.getElementById("statThirdLbl").textContent = info.source === "youtube" ? "观看" : (isJm ? "浏览" : "分享");
+
+    const allTags = [...tags];
+    if (isJm && info.music_title) {
+      info.music_title.split("/").map(s => s.trim()).filter(Boolean).forEach(t => {
+        if (!allTags.includes(t)) allTags.push(t);
+      });
+    }
 
     const chips = document.getElementById("resChips");
     const hasLive = (info.image_live_url_groups || []).some(g => g && g.length);
@@ -672,18 +681,18 @@
         return s;
       };
       addChip(info.source.toUpperCase());
-      addChip(info.source === "jmcomic" ? `禁漫本子 ${(info.extra?.pages || "?")}P` : (info.is_image ? `图集 ${info.image_urls.length}P` : "视频"));
+      addChip(isJm ? `禁漫本子 ${(info.extra?.pages || "?")}P` : (info.is_image ? `图集 ${info.image_urls.length}P` : "视频"));
       const durTxt = fmtDuration(info.duration);
       if (durTxt) addChip(durTxt);
       if (hasLive) addChip("含 Live 动图", "ok");
 
-      const visibleTags = tagsExpanded ? tags : tags.slice(0, 3);
+      const visibleTags = tagsExpanded ? allTags : allTags.slice(0, 3);
       visibleTags.forEach(t => addChip(t));
-      if (tags.length > 3) {
+      if (allTags.length > 3) {
         const more = document.createElement("button");
         more.type = "button";
         more.className = "chip chip-toggle";
-        more.textContent = tagsExpanded ? "收起标签 ▴" : `+${tags.length - 3} 个标签 ▾`;
+        more.textContent = tagsExpanded ? "收起标签 ▴" : `+${allTags.length - 3} 个标签 ▾`;
         more.onclick = () => { tagsExpanded = !tagsExpanded; renderChips(); };
         chips.appendChild(more);
       }
@@ -725,10 +734,23 @@
     document.getElementById("btnPreviewLoop").style.display = "none";
     jmBar.style.display = info.source === "jmcomic" ? "block" : "none";
 
-    if (info.is_image && res.image_proxies?.length) {
+    const setStageNote = (text) => {
+      stage.innerHTML = "";
+      const d = document.createElement("div");
+      d.className = "stage-empty-note";
+      d.textContent = text;
+      stage.appendChild(d);
+    };
+    const showStageImage = (src, fallbackText) => {
+      stage.innerHTML = "";
       const img = document.createElement("img");
-      img.src = res.image_proxies[0];
+      img.src = src;
+      img.onerror = () => setStageNote(fallbackText || "封面暂时无法加载（可直接在线预览或下载）");
       stage.appendChild(img);
+    };
+
+    if (info.is_image && res.image_proxies?.length) {
+      showStageImage(res.image_proxies[0], "图片加载失败");
       if (res.image_proxies.length > 1) {
         thumbs.style.display = "flex";
         res.image_proxies.forEach((pu, idx) => {
@@ -736,7 +758,7 @@
           t.className = "gallery-thumb" + (idx === 0 ? " active" : "");
           t.src = pu;
           t.onclick = () => {
-            img.src = pu;
+            showStageImage(pu, "图片加载失败");
             thumbs.querySelectorAll(".gallery-thumb").forEach(x => x.classList.toggle("active", x === t));
           };
           thumbs.appendChild(t);
@@ -763,10 +785,27 @@
         }
       };
     } else if (res.cover_proxy) {
-      const img = document.createElement("img");
-      img.src = res.cover_proxy;
-      stage.appendChild(img);
+      showStageImage(res.cover_proxy, isJm ? "暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）" : "封面加载失败");
+    } else if (isJm && (info.cover_url || "").startsWith("jmcover://")) {
+      setStageNote("正在拉取本子封面…");
+      const reqId = info.aweme_id;
+      rpc("preview.jm_cover", { cover_url: info.cover_url }).then(r => {
+        if (!state.currentInfo || state.currentInfo.aweme_id !== reqId || state.jmSessionId) return;
+        if (r?.cover_proxy) {
+          showStageImage(r.cover_proxy, "暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）");
+        } else {
+          setStageNote("暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）");
+        }
+      }).catch(() => {
+        if (state.currentInfo?.aweme_id === reqId && !state.jmSessionId) {
+          setStageNote("暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）");
+        }
+      });
+    } else {
+      setStageNote("暂无可视化预览（可直接下载）");
     }
+    const copyUrlBtn = document.getElementById("btnCopyUrl");
+    if (copyUrlBtn) copyUrlBtn.textContent = isJm ? "复制车号" : "复制直链";
   }
 
   // 禁漫在线逐话逐页预览
@@ -932,9 +971,11 @@
   };
   document.getElementById("btnCopyUrl").onclick = async () => {
     if (!state.currentInfo?.play_url) return toast("当前作品没有直链");
-    suppressSelfCopy(state.currentInfo.play_url);
-    await navigator.clipboard.writeText(state.currentInfo.play_url);
-    toast("已复制直链地址");
+    const isJm = state.currentInfo.source === "jmcomic";
+    const copyVal = (isJm && state.currentInfo.aweme_id) ? `JM${state.currentInfo.aweme_id}` : state.currentInfo.play_url;
+    suppressSelfCopy(copyVal);
+    await navigator.clipboard.writeText(copyVal);
+    toast(isJm ? `已复制禁漫车号：${copyVal}` : "已复制直链地址");
   };
   document.getElementById("btnAuthorBatch").onclick = () => {
     if (!state.currentInfo?.sec_uid) return;
@@ -1149,7 +1190,7 @@
       ops.appendChild(b);
       return b;
     };
-    if (["等待中", "下载中"].includes(t.status)) {
+    if (["等待中", "下载中", "合并中"].includes(t.status)) {
       const btnCancel = addOp("取消", async () => {
         btnCancel.disabled = true;
         btnCancel.textContent = "取消中…";
@@ -1173,23 +1214,28 @@
       }
       addOp("打开目录", () => rpc("system.open", { target: t.save_path, select: true }));
       addOp("删源文件", async () => {
-        const ok = await openConfirm("删除磁盘源文件", `确定删除本地文件及关联封面吗？（此操作不可撤销）\n${t.save_path}`, "删除源文件");
+        const confirmDesc = (isJm || isImgGallery)
+          ? `确定彻底删除本地文件夹及全部图片，并同步清理书架记录吗？（此操作不可撤销）\n${t.save_path}`
+          : `确定删除本地文件及关联封面吗？（此操作不可撤销）\n${t.save_path}`;
+        const ok = await openConfirm("删除磁盘源文件", confirmDesc, "删除源文件");
         if (!ok) return;
         try {
+          if (isJm || isImgGallery) releaseMangaReaderIfOpen(t.save_path);
           await rpc("download.delete_file", { task_id: t.task_id, path: t.save_path });
           state.removedTaskIds.add(t.task_id);
           state.tasks = state.tasks.filter(x => x.task_id !== t.task_id);
           renderTasks();
-          toast("已从磁盘删除源文件");
+          toast((isJm || isImgGallery) ? "已从磁盘删除本子目录及关联记录" : "已从磁盘删除源文件");
         } catch (e) { toast(e.message); }
       }, "btn-danger");
     }
-    addOp("移除", () => {
+    const btnRemove = addOp("移除", () => {
       state.removedTaskIds.add(t.task_id);
       state.tasks = state.tasks.filter(x => x.task_id !== t.task_id);
       renderTasks();
       rpc("download.remove", { task_id: t.task_id }).catch(() => {});
     });
+    btnRemove.title = "仅从下载任务列表移除记录（不删除已下载源文件）";
   }
 
   function patchTaskRow(row, t) {
@@ -1600,8 +1646,40 @@
     return true;
   }
 
-  let pendingDeleteVideo = null;
-  async function execDeleteVideo(item, deleteDisk) {
+  let pendingDeleteTarget = null;
+  function releaseMangaReaderIfOpen(targetFolder) {
+    if (!state.mangaFolder) return false;
+    const norm = s => String(s || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    if (targetFolder && norm(state.mangaFolder) !== norm(targetFolder)) return false;
+    const stripBox = document.getElementById("mangaStripBox");
+    if (stripBox) { stripBox.innerHTML = ""; stripBox._loadedFolder = ""; }
+    if (mangaPageImg) mangaPageImg.removeAttribute("src");
+    if (mangaPanel) mangaPanel.style.display = "none";
+    state.mangaPages = [];
+    state.mangaFolder = "";
+    return true;
+  }
+
+  async function execDeleteLibraryItem(target, deleteDisk) {
+    if (!target) return;
+    if (target.kind === "manga") {
+      if (deleteDisk && releaseMangaReaderIfOpen(target.book.folder)) {
+        await new Promise(r => setTimeout(r, 60));
+      }
+      try {
+        const r = await rpc("library.manga.remove", { folder: target.book.folder, delete_disk: deleteDisk });
+        document.getElementById("deleteVideoModal").classList.remove("open");
+        pendingDeleteTarget = null;
+        await loadMangaLibrary();
+        if (deleteDisk) {
+          toast(r.deleted_disk ? "已永久删除漫画源文件及书架记录" : "已从书架移除记录");
+        } else {
+          toast("已从书架移除记录（原图目录保留）");
+        }
+      } catch (e) { toast(e.message); }
+      return;
+    }
+    const item = target.item;
     if (!item) return;
     if (deleteDisk && releaseLocalPlayerIfPlaying(item.entry.path)) {
       await new Promise(r => setTimeout(r, 80));
@@ -1617,7 +1695,7 @@
         } else throw err;
       }
       document.getElementById("deleteVideoModal").classList.remove("open");
-      pendingDeleteVideo = null;
+      pendingDeleteTarget = null;
       await loadVideoLibrary();
       if (deleteDisk) {
         if (r.cover_warnings?.length) toast(`已删除视频文件，部分封面未删：${r.cover_warnings[0]}`);
@@ -1627,18 +1705,31 @@
   }
 
   function openDeleteVideoPrompt(item) {
-    if (!item.exists) { execDeleteVideo(item, false); return; }
-    pendingDeleteVideo = item;
+    if (!item.exists) { execDeleteLibraryItem({ kind: "video", item }, false); return; }
+    pendingDeleteTarget = { kind: "video", item };
     const fname = folderNameOf(item.entry.path) || item.entry.title || "视频";
     const sizeTxt = item.file_size ? `大小 ${fmtBytes(item.file_size)}` : "源文件在磁盘中";
     const covTxt = item.extra_cover_count ? ` · 将同时清理 ${item.extra_cover_count} 个关联封面` : "";
+    const titleEl = document.getElementById("delVidTitle");
+    if (titleEl) titleEl.textContent = "删除视频";
     document.getElementById("delVidName").textContent = fname;
     document.getElementById("delVidMeta").textContent = `${sizeTxt}${covTxt} · 删除源文件后不可撤销，请选择处理方式：`;
     document.getElementById("deleteVideoModal").classList.add("open");
   }
-  document.getElementById("btnDelVidCancel").onclick = () => { pendingDeleteVideo = null; document.getElementById("deleteVideoModal").classList.remove("open"); };
-  document.getElementById("btnDelVidRecordOnly").onclick = () => execDeleteVideo(pendingDeleteVideo, false);
-  document.getElementById("btnDelVidWithDisk").onclick = () => execDeleteVideo(pendingDeleteVideo, true);
+
+  function openDeleteMangaPrompt(book, exists) {
+    if (exists === false) { execDeleteLibraryItem({ kind: "manga", book }, false); return; }
+    pendingDeleteTarget = { kind: "manga", book };
+    const titleEl = document.getElementById("delVidTitle");
+    if (titleEl) titleEl.textContent = "移除漫画 / 本子";
+    document.getElementById("delVidName").textContent = book.title || folderNameOf(book.folder) || "漫画";
+    document.getElementById("delVidMeta").textContent = `共 ${book.page_count || "?"} 页 · 目录 ${book.folder} · 删除源文件将清理整个文件夹且不可撤销：`;
+    document.getElementById("deleteVideoModal").classList.add("open");
+  }
+
+  document.getElementById("btnDelVidCancel").onclick = () => { pendingDeleteTarget = null; document.getElementById("deleteVideoModal").classList.remove("open"); };
+  document.getElementById("btnDelVidRecordOnly").onclick = () => execDeleteLibraryItem(pendingDeleteTarget, false);
+  document.getElementById("btnDelVidWithDisk").onclick = () => execDeleteLibraryItem(pendingDeleteTarget, true);
   document.getElementById("btnClosePlayer").onclick = () => releaseLocalPlayerIfPlaying("");
 
   // ==================== 5. 漫画书架 & 全功能阅读器 ====================
@@ -1775,7 +1866,7 @@
         filterAndSortManga();
       };
       card.querySelector(".btn-dir").onclick = () => rpc("system.open", { target: book.folder });
-      card.querySelector(".btn-del").onclick = () => rpc("library.manga.remove", { folder: book.folder }).then(() => { toast("已从书架移出（保留原图）"); loadMangaLibrary(); });
+      card.querySelector(".btn-del").onclick = () => openDeleteMangaPrompt(book, exists);
       grid.appendChild(card);
     });
   }
@@ -1785,7 +1876,7 @@
       const res = await rpc("library.manga.load");
       state.mangaBooks = res.books || [];
       if (res.preferences) state.mangaPrefs = { ...state.mangaPrefs, ...res.preferences };
-      document.getElementById("mangaLibStatus").textContent = `书架共 ${state.mangaBooks.length} 本漫画 · 仅移出记录不删原图`;
+      document.getElementById("mangaLibStatus").textContent = `书架共 ${state.mangaBooks.length} 本漫画 · 移出时可选保留原图或删除源文件`;
       filterAndSortManga();
     } catch (e) { toast(e.message); }
   }

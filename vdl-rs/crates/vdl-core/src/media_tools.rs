@@ -82,14 +82,29 @@ pub fn run_ffmpeg(ffmpeg: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-/// DASH 音视频无损合并：`-c copy -movflags +faststart`。
+/// DASH / 双源音视频无损合并：明确映射 `0:v:0` + `1:a:0` 并执行 `-c copy -movflags +faststart`。
 pub fn mux_video_audio(ffmpeg: &Path, video: &Path, audio: &Path, output: &Path) -> Result<(), String> {
     let v = video.to_string_lossy();
     let a = audio.to_string_lossy();
     let o = output.to_string_lossy();
     run_ffmpeg(
         ffmpeg,
-        &["-y", "-i", &v, "-i", &a, "-c", "copy", "-movflags", "+faststart", &o],
+        &[
+            "-y",
+            "-i",
+            &v,
+            "-i",
+            &a,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            &o,
+        ],
     )
 }
 

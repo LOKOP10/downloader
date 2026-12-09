@@ -195,6 +195,20 @@ for raw in sys.stdin:
                 "page_count": total_pages,
                 "chapter_title": sess.chapter_title(chapter),
             }
+        elif cmd == "jm_fetch_cover":
+            from app.core.jmcomic_bridge import fetch_cover_bytes
+            album_id = "".join(ch for ch in str(p.get("album_id", "")) if ch.isdigit())
+            cache_dir = p.get("cache_dir") or tempfile.gettempdir()
+            os.makedirs(cache_dir, exist_ok=True)
+            out_path = os.path.join(cache_dir, f"jm_cover_{album_id}.jpg") if album_id else ""
+            if out_path and (not os.path.isfile(out_path) or os.path.getsize(out_path) == 0):
+                raw_bytes = fetch_cover_bytes(album_id, cookie=p.get("jm_cookie", ""))
+                if raw_bytes:
+                    tmp_path = out_path + ".tmp"
+                    with open(tmp_path, "wb") as f:
+                        f.write(raw_bytes)
+                    os.replace(tmp_path, out_path)
+            res = {"path": out_path if out_path and os.path.isfile(out_path) and os.path.getsize(out_path) > 0 else ""}
         elif cmd == "download_jmcomic":
             from app.core.jmcomic_bridge import download_jmcomic
             spec = p.get("spec") or ""

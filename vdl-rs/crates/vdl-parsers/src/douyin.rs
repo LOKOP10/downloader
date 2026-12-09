@@ -172,6 +172,105 @@ pub fn extract_page_json(html: &str) -> Option<Value> {
     None
 }
 
+fn parse_extra_json(val: &Value) -> Option<Value> {
+    if val.is_object() {
+        Some(val.clone())
+    } else if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            serde_json::from_str::<Value>(trimmed).ok()
+        }
+    } else {
+        None
+    }
+}
+
+/// 从抖音 `bit_rate[]` 项提取 `(是否纯视频DASH, 音频等级, 音频码率 bps)`。
+/// 音频等级：`0=未知/无音频`，`1=HE-AAC/低码率`，`2=>=96kbps未知profile`，`3=AAC-LC/无损`。
+fn extract_bit_rate_audio_profile(br: &Value) -> (bool, u8, u64) {
+    let ve = br.get("video_extra").and_then(parse_extra_json);
+    let ae = br.get("audio_extra").and_then(parse_extra_json);
+    let pick_str = |key: &str| -> String {
+        ae.as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .or_else(|| ve.as_ref().and_then(|v| v.get(key)).and_then(|v| v.as_str()))
+            .or_else(|| br.get(key).and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let fmt = pick_str("format");
+    if fmt == "dash" {
+        return (true, 0, 0);
+    }
+    let abr = ae
+        .as_ref()
+        .and_then(|v| v.get("audio_bitrate"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+        .or_else(|| {
+            ve.as_ref()
+                .and_then(|v| v.get("audio_bitrate"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+        })
+        .unwrap_or(0);
+    let prof = pick_str("audio_profile");
+    let gear = pick_str("audio_gear_name");
+    let tier = if prof.contains("he") || gear.contains("he") {
+        1
+    } else if prof.contains("lc")
+        || prof.contains("flac")
+        || prof.contains("lossless")
+        || gear.contains("lc")
+    {
+        3
+    } else if abr >= 96_000 {
+        2
+    } else if abr > 0 {
+        1
+    } else {
+        0
+    };
+    (false, tier, abr)
+}
+
+fn should_upgrade_audio(target: (u8, u64), best: (u8, u64)) -> bool {
+    let (t_tier, t_abr) = target;
+    let (b_tier, b_abr) = best;
+    if t_tier == 0 || (b_tier < 2 && b_abr < 96_000) {
+        return false;
+    }
+    (t_tier == 1 && (b_tier > 1 || b_abr >= t_abr.saturating_add(24_000)))
+        || (b_tier > t_tier && b_abr >= t_abr.saturating_add(24_000))
+        || (b_abr >= t_abr.saturating_add(48_000))
+}
+
+fn extract_dash_audio_candidates(video: &Value) -> Vec<String> {
+    let Some(arr) = video.get("bit_rate_audio").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut best_rate = 0u64;
+    let mut best_urls = Vec::new();
+    for item in arr {
+        let meta = &item["audio_meta"];
+        let rate = meta["bitrate"].as_u64().unwrap_or(0);
+        let ul = &meta["url_list"];
+        let mut cands = Vec::new();
+        for key in ["main_url", "backup_url", "fallback_url"] {
+            if let Some(u) = ul.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                cands.push(u.to_string());
+            }
+        }
+        if !cands.is_empty() && (best_urls.is_empty() || rate > best_rate) {
+            best_rate = rate;
+            best_urls = cands;
+        }
+    }
+    best_urls
+}
+
 fn build_video_info(item: &Value, fallback_id: &str) -> Result<VideoInfo, String> {
     let aweme_id = item["aweme_id"]
         .as_str()
@@ -273,10 +372,23 @@ fn build_video_info(item: &Value, fallback_id: &str) -> Result<VideoInfo, String
 
     let mut quality_options: Vec<(String, String)> = Vec::new();
     let mut quality_sizes: HashMap<String, u64> = HashMap::new();
+    let mut audio_map: HashMap<String, String> = HashMap::new();
+    let mut audio_upgrade_map: HashMap<String, String> = HashMap::new();
     let mut url_backups: HashMap<String, Vec<String>> = HashMap::new();
+    let mut audio_backups: HashMap<String, Vec<String>> = HashMap::new();
 
     if let Some(bit_rates) = item["video"]["bit_rate"].as_array() {
-        let mut entries = Vec::new();
+        struct ParsedEntry {
+            sort_key: (u64, u64, u64, u64),
+            lbl: String,
+            primary: String,
+            dsz: u64,
+            urls: Vec<String>,
+            is_dash_only: bool,
+            audio_tier: u8,
+            audio_br: u64,
+        }
+        let mut entries: Vec<ParsedEntry> = Vec::new();
         for br in bit_rates {
             let urls: Vec<String> = br["play_addr"]["url_list"]
                 .as_array()
@@ -317,20 +429,64 @@ fn build_video_info(item: &Value, fallback_id: &str) -> Result<VideoInfo, String
                     .filter(|&x| x > 0)
                     .or_else(|| br["play_addr"]["data_size"].as_u64())
                     .unwrap_or(0);
-                entries.push(((w.max(h), w.min(h), fps, rate), lbl, primary, dsz, urls));
+                let (is_dash_only, audio_tier, audio_br) = extract_bit_rate_audio_profile(br);
+                entries.push(ParsedEntry {
+                    sort_key: (w.max(h), w.min(h), fps, rate),
+                    lbl,
+                    primary,
+                    dsz,
+                    urls,
+                    is_dash_only,
+                    audio_tier,
+                    audio_br,
+                });
             }
         }
-        entries.sort_by_key(|e| std::cmp::Reverse(e.0));
+        entries.sort_by_key(|e| std::cmp::Reverse(e.sort_key));
         let mut seen = HashSet::new();
-        for (_, lbl, primary, dsz, urls) in entries {
-            if seen.insert(primary.clone()) {
-                if dsz > 0 {
-                    quality_sizes.insert(primary.clone(), dsz);
+        let mut deduped: Vec<ParsedEntry> = Vec::new();
+        for e in entries {
+            if seen.insert(e.primary.clone()) {
+                if e.dsz > 0 {
+                    quality_sizes.insert(e.primary.clone(), e.dsz);
                 }
-                if urls.len() > 1 {
-                    url_backups.insert(primary.clone(), urls[1..].to_vec());
+                if e.urls.len() > 1 {
+                    url_backups.insert(e.primary.clone(), e.urls[1..].to_vec());
                 }
-                quality_options.push((lbl, primary));
+                quality_options.push((e.lbl.clone(), e.primary.clone()));
+                deduped.push(e);
+            }
+        }
+
+        let best_mp4_audio = deduped
+            .iter()
+            .filter(|e| !e.is_dash_only && (e.audio_tier >= 2 || e.audio_br >= 96_000))
+            .max_by_key(|e| {
+                (
+                    e.audio_tier,
+                    e.audio_br,
+                    std::cmp::Reverse(if e.dsz > 0 { e.dsz } else { u64::MAX }),
+                )
+            })
+            .map(|e| (e.primary.clone(), e.audio_tier, e.audio_br));
+
+        let dash_fallback_audio = extract_dash_audio_candidates(&item["video"]);
+        for e in &deduped {
+            if e.is_dash_only {
+                if let Some((ref au, _, _)) = best_mp4_audio {
+                    audio_map.insert(e.primary.clone(), au.clone());
+                } else if let Some(first_a) = dash_fallback_audio.first() {
+                    audio_map.insert(e.primary.clone(), first_a.clone());
+                    if dash_fallback_audio.len() > 1 {
+                        audio_backups.insert(first_a.clone(), dash_fallback_audio[1..].to_vec());
+                    }
+                }
+            } else if let Some((ref best_u, best_tier, best_abr)) = best_mp4_audio {
+                if best_u != &e.primary
+                    && should_upgrade_audio((e.audio_tier, e.audio_br), (best_tier, best_abr))
+                {
+                    audio_upgrade_map.insert(e.primary.clone(), best_u.clone());
+                }
             }
         }
     }
@@ -375,7 +531,10 @@ fn build_video_info(item: &Value, fallback_id: &str) -> Result<VideoInfo, String
         quality,
         quality_options,
         quality_sizes,
+        audio_map,
+        audio_upgrade_map,
         url_backups,
+        audio_backups,
         music_title,
         source: "douyin".into(),
         duration,
@@ -524,5 +683,57 @@ mod tests {
         });
         let found = find_douyin_item(&json, 0).unwrap();
         assert_eq!(found["aweme_id"], "12345");
+    }
+
+    #[test]
+    fn douyin_populates_audio_upgrade_map_only_when_better_aac_lc_exists() {
+        let item = serde_json::json!({
+            "aweme_id": "771279",
+            "desc": "audio test",
+            "video": {
+                "bit_rate": [
+                    {
+                        "gear_name": "adapt_lowest_4_1",
+                        "bit_rate": 2417555,
+                        "FPS": 30,
+                        "data_size": 5613564,
+                        "audio_extra": r#"{"audio_profile":"aac_he_v2","audio_bitrate":47367,"audio_gear_name":"64k_aac_he_v2","format":"mp4"}"#,
+                        "play_addr": { "width": 2160, "height": 2160, "url_list": ["https://ex/2160_main.mp4", "https://ex/2160_bak.mp4"] }
+                    },
+                    {
+                        "gear_name": "normal_720_0",
+                        "bit_rate": 1853495,
+                        "FPS": 30,
+                        "data_size": 4303816,
+                        "audio_extra": r#"{"audio_profile":"aac_lc","audio_bitrate":128424,"audio_gear_name":"128k_aac_lc","format":"mp4"}"#,
+                        "play_addr": { "width": 720, "height": 720, "url_list": ["https://ex/720_main.mp4", "https://ex/720_bak.mp4"] }
+                    },
+                    {
+                        "gear_name": "normal_540_0",
+                        "bit_rate": 1951627,
+                        "FPS": 30,
+                        "data_size": 4531680,
+                        "audio_extra": r#"{"audio_bitrate":128424,"audio_gear_name":"128k_unknown","format":"mp4"}"#,
+                        "play_addr": { "width": 576, "height": 576, "url_list": ["https://ex/540_main.mp4"] }
+                    },
+                    {
+                        "gear_name": "adapt_lowest_4_1",
+                        "bit_rate": 2360000,
+                        "FPS": 30,
+                        "data_size": 5400000,
+                        "video_extra": r#"{"format":"dash"}"#,
+                        "play_addr": { "width": 2160, "height": 2160, "url_list": ["https://ex/2160_dash.mp4"] }
+                    }
+                ]
+            }
+        });
+        let info = build_video_info(&item, "771279").unwrap();
+        assert_eq!(info.audio_upgrade_map.get("https://ex/2160_main.mp4").map(String::as_str), Some("https://ex/720_main.mp4"));
+        assert!(!info.audio_upgrade_map.contains_key("https://ex/720_main.mp4"));
+        assert!(!info.audio_upgrade_map.contains_key("https://ex/540_main.mp4"));
+        // 纯视频 DASH 档应通过 audio_map 绑定伴音，而不进入 audio_upgrade_map
+        assert_eq!(info.audio_map.get("https://ex/2160_dash.mp4").map(String::as_str), Some("https://ex/720_main.mp4"));
+        assert!(!info.audio_upgrade_map.contains_key("https://ex/2160_dash.mp4"));
+        assert_eq!(info.backups_of("https://ex/720_main.mp4"), vec!["https://ex/720_bak.mp4"]);
     }
 }

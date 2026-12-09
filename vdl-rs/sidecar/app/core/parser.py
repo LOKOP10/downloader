@@ -402,20 +402,23 @@ class DouyinParser:
             info.cover_url = covers[0] if covers else (info.image_urls[0] if info.image_urls else "")
         else:
             # 从 bit_rate 列表按码率从高到低生成候选地址（首个为最高画质）
-            options, sizes_raw = self._quality_options(video)
+            options, sizes, url_backups, audio_upgrade_map, audio_map, audio_backups = \
+                self._extract_bit_rate_bundle(video)
             if not options:
                 play_addr = video.get("play_addr") or {}
-                url_list = play_addr.get("url_list") or []
-                options = [("最高画质", url_list[0])] if url_list else []
-            options = [(label, u.replace("playwm", "play"))
-                       for label, u in options if u]
+                url_list = [u.replace("playwm", "play")
+                            for u in (play_addr.get("url_list") or []) if u]
+                if url_list:
+                    options = [("最高画质", url_list[0])]
+                    if len(url_list) > 1:
+                        url_backups[url_list[0]] = url_list[1:]
             info.quality_options = options
             info.play_url_candidates = [u for _, u in options]
-            # data_size 是按原始地址记录的，替换 playwm→play 后要同步改键
-            info.quality_sizes = {
-                u.replace("playwm", "play"): sz
-                for u, sz in sizes_raw.items() if u and sz
-            }
+            info.quality_sizes = sizes
+            info.url_backups = url_backups
+            info.audio_upgrade_map = audio_upgrade_map
+            info.audio_map = audio_map
+            info.audio_backups = audio_backups
             info.play_url = options[0][1] if options else ""
             info.quality = options[0][0] if options else ""
             info.raw_play_url = info.play_url
@@ -428,19 +431,78 @@ class DouyinParser:
         return info
 
     @staticmethod
-    def _quality_options(video: dict) -> Tuple[List[Tuple[str, str]], dict]:
-        """从 video.bit_rate 生成按「分辨率 → 帧率 → 码率」降序的 [(画质标签, 地址)] 与 {地址: 字节数}
+    def _parse_extra_json(val) -> dict:
+        if isinstance(val, dict):
+            return val
+        if isinstance(val, str) and val.strip():
+            try:
+                parsed = json.loads(val)
+                return parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                return {}
+        return {}
 
-        抖音的 bit_rate 项自带 data_size（精确字节），直接用于下拉展示。
+    @classmethod
+    def _audio_profile_of_entry(cls, entry: dict) -> Tuple[bool, int, int]:
+        """返回 `(是否纯视频dash, 音频等级, audio_bitrate_bps)`。"""
+        ve = cls._parse_extra_json(entry.get("video_extra"))
+        ae = cls._parse_extra_json(entry.get("audio_extra"))
+        fmt = str(ae.get("format") or ve.get("format") or entry.get("format") or "").strip().lower()
+        if fmt == "dash":
+            return True, 0, 0
+        try:
+            abr = int(float(ae.get("audio_bitrate") or ve.get("audio_bitrate") or 0))
+        except (TypeError, ValueError):
+            abr = 0
+        prof = str(ae.get("audio_profile") or ve.get("audio_profile") or "").strip().lower()
+        gear = str(ae.get("audio_gear_name") or ve.get("audio_gear_name") or "").strip().lower()
+        if "he" in prof or "he" in gear:
+            tier = 1
+        elif "lc" in prof or "flac" in prof or "lossless" in prof or "lc" in gear:
+            tier = 3
+        elif abr >= 96000:
+            tier = 2
+        elif abr > 0:
+            tier = 1
+        else:
+            tier = 0
+        return False, tier, abr
 
-        ⚠️ **不能只按 bit_rate 排序**：抖音对同一分辨率会给多条码流，其中
-        60fps 那条的码率反而更低 —— 实测本作品 1920×1080 有
-        `normal_1080_0`（30fps · 3041kbps）和 `adapt_lowest_1080_1`
-        （60fps · 1700kbps）两条。只按码率排会默认下到 30fps 那条，
-        用户就会觉得"帧率有点低"。所以主序是分辨率，其次帧率，最后码率。
-        """
+    @staticmethod
+    def _should_upgrade_audio(target: Tuple[int, int], best: Tuple[int, int]) -> bool:
+        t_tier, t_abr = target
+        b_tier, b_abr = best
+        if t_tier == 0 or (b_tier < 2 and b_abr < 96000):
+            return False
+        return (
+            (t_tier == 1 and (b_tier > 1 or b_abr >= t_abr + 24000))
+            or (b_tier > t_tier and b_abr >= t_abr + 24000)
+            or (b_abr >= t_abr + 48000)
+        )
+
+    @staticmethod
+    def _extract_dash_audio_candidates(video: dict) -> List[str]:
+        best_rate, best_urls = -1, []
+        for item in video.get("bit_rate_audio") or []:
+            if not isinstance(item, dict):
+                continue
+            meta = item.get("audio_meta") or {}
+            try:
+                rate = int(meta.get("bitrate") or 0)
+            except (TypeError, ValueError):
+                rate = 0
+            ul = meta.get("url_list") or {}
+            cands = [ul.get(k) for k in ("main_url", "backup_url", "fallback_url") if ul.get(k)]
+            if cands and rate > best_rate:
+                best_rate, best_urls = rate, cands
+        return best_urls
+
+    @classmethod
+    def _extract_bit_rate_bundle(cls, video: dict):
+        """解析 `video.bit_rate` 并生成选项、体积、多源备份与高音质自动升级映射。"""
         entries = []
         sizes = {}
+        url_backups = {}
         for entry in video.get("bit_rate") or []:
             if not isinstance(entry, dict):
                 continue
@@ -453,44 +515,92 @@ class DouyinParser:
             except (TypeError, ValueError):
                 fps = 0
             play_addr = entry.get("play_addr") or {}
-            urls = play_addr.get("url_list") or []
-            if urls:
-                width = int(play_addr.get("width") or 0)
-                height = int(play_addr.get("height") or 0)
-                gear = (entry.get("gear_name") or "").replace("_", " ").strip()
-                if height and width:
-                    label = f"{width}×{height}"
-                elif height:
-                    label = f"{height}p"
-                elif gear:
-                    label = gear
-                else:
-                    label = f"{rate // 1000}kbps"
-                if rate:
-                    label += f" · {rate // 1000}kbps"
-                if fps:
-                    label += f" · {fps}fps"
-                entries.append((max(width, height), min(width, height),
-                                fps, rate, label, urls[0]))
-                try:
-                    dsz = int(entry.get("data_size") or 0)
-                except (TypeError, ValueError):
-                    dsz = 0
-                if not dsz:
-                    # 部分来源只有 play_addr.data_size
-                    try:
-                        dsz = int(play_addr.get("data_size") or 0)
-                    except (TypeError, ValueError):
-                        dsz = 0
-                if dsz:
-                    sizes[urls[0]] = dsz
+            raw_urls = play_addr.get("url_list") or []
+            urls = [u.replace("playwm", "play") for u in raw_urls if u]
+            if not urls:
+                continue
+            primary = urls[0]
+            width = int(play_addr.get("width") or 0)
+            height = int(play_addr.get("height") or 0)
+            gear = (entry.get("gear_name") or "").replace("_", " ").strip()
+            if height and width:
+                label = f"{width}×{height}"
+            elif height:
+                label = f"{height}p"
+            elif gear:
+                label = gear
+            else:
+                label = f"{rate // 1000}kbps"
+            if rate:
+                label += f" · {rate // 1000}kbps"
+            if fps:
+                label += f" · {fps}fps"
+            try:
+                dsz = int(entry.get("data_size") or play_addr.get("data_size") or 0)
+            except (TypeError, ValueError):
+                dsz = 0
+            is_dash_only, audio_tier, audio_br = cls._audio_profile_of_entry(entry)
+            entries.append((
+                max(width, height), min(width, height), fps, rate,
+                label, primary, urls[1:], dsz, is_dash_only, audio_tier, audio_br,
+            ))
+
         # 主序分辨率、次帧率、末码率（都是越大越好）
         entries.sort(key=lambda it: it[:4], reverse=True)
-        options, seen = [], set()
-        for _, _, _, _, label, url in entries:
+        options, seen, deduped = [], set(), []
+        for item in entries:
+            _, _, _, _, label, url, backups, dsz, is_dash_only, audio_tier, audio_br = item
             if url not in seen:
                 seen.add(url)
                 options.append((label, url))
+                if dsz:
+                    sizes[url] = dsz
+                if backups:
+                    url_backups[url] = backups
+                deduped.append((url, dsz, is_dash_only, audio_tier, audio_br))
+
+        audio_upgrade_map = {}
+        audio_map = {}
+        audio_backups = {}
+        mp4_audio_cands = [
+            it for it in deduped
+            if not it[2] and (it[3] >= 2 or it[4] >= 96000)
+        ]
+        best_mp4 = None
+        if mp4_audio_cands:
+            best_mp4 = max(
+                mp4_audio_cands,
+                key=lambda it: (it[3], it[4], -(it[1] if it[1] > 0 else 10**12)),
+            )
+        dash_fallback_audio = cls._extract_dash_audio_candidates(video)
+
+        for url, _, is_dash_only, audio_tier, audio_br in deduped:
+            if is_dash_only:
+                if best_mp4:
+                    audio_map[url] = best_mp4[0]
+                elif dash_fallback_audio:
+                    audio_map[url] = dash_fallback_audio[0]
+                    if len(dash_fallback_audio) > 1:
+                        audio_backups[dash_fallback_audio[0]] = dash_fallback_audio[1:]
+            elif best_mp4 and best_mp4[0] != url:
+                if cls._should_upgrade_audio((audio_tier, audio_br), (best_mp4[3], best_mp4[4])):
+                    audio_upgrade_map[url] = best_mp4[0]
+
+        return options, sizes, url_backups, audio_upgrade_map, audio_map, audio_backups
+
+    @classmethod
+    def _quality_options(cls, video: dict) -> Tuple[List[Tuple[str, str]], dict]:
+        """从 video.bit_rate 生成按「分辨率 → 帧率 → 码率」降序的 [(画质标签, 地址)] 与 {地址: 字节数}
+
+        抖音的 bit_rate 项自带 data_size（精确字节），直接用于下拉展示。
+
+        ⚠️ **不能只按 bit_rate 排序**：抖音对同一分辨率会给多条码流，其中
+        60fps 那条的码率反而更低 —— 实测本作品 1920×1080 有
+        `normal_1080_0`（30fps · 3041kbps）和 `adapt_lowest_1080_1`
+        （60fps · 1700kbps）两条。只按码率排会默认下到 30fps 那条，
+        用户就会觉得"帧率有点低"。所以主序是分辨率，其次帧率，最后码率。
+        """
+        options, sizes, _, _, _, _ = cls._extract_bit_rate_bundle(video)
         return options, sizes
 
     # ------------------------------------------------------------------ #

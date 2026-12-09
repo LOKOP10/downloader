@@ -1302,6 +1302,23 @@ input[type="checkbox"]:checked::after {
   cursor: pointer;
   display: block;
 }
+#mangaGrid {
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+}
+#mangaGrid .media-thumb-wrap {
+  aspect-ratio: 3 / 4;
+}
+#mangaGrid .media-thumb {
+  object-fit: contain;
+  background: var(--bg-recessed);
+}
+.stage-empty-note {
+  padding: 20px;
+  text-align: center;
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
 .media-thumb-empty {
   width: 100%;
   height: 100%;

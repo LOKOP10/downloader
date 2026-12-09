@@ -23,6 +23,8 @@ class VideoInfo:
     # 键与 quality_options 里的地址一一对应；拿不到大小的档位可以不进这个表
     quality_sizes: Dict[str, int] = field(default_factory=dict)
     audio_map: Dict[str, str] = field(default_factory=dict)  # 视频地址 → 配套音频地址（DASH 需合并）
+    # 可选更高音质伴随源（如抖音 720p 128k AAC-LC）：仅下载高画质重封装时选用，不影响单流预览
+    audio_upgrade_map: Dict[str, str] = field(default_factory=dict)
     # 同一路流的其他可用地址（CDN 多源）。B站 playurl 的 baseUrl 挂在 PCDN 节点
     # （cn-jsnj-fx-*）上，时好时坏；接口同时给的 backupUrl 才是稳定镜像。只认 baseUrl
     # 时主地址一挂整单就卡在 0%（2026-09-22「琵琶曲」卡死就是这么来的）。

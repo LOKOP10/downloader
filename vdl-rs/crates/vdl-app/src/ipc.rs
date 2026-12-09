@@ -17,9 +17,9 @@ use vdl_core::http_pool::{read_profile_cookie_cache, HttpPool};
 use vdl_core::library::{
     check_manga_books, check_videos_health, collect_video_extras, cover_cache_file,
     discover_books, find_downloaded_cover, import_yiejian_json, is_video_file_entry,
-    load_json_or_default, norm_path_key, remove_video_entry, save_json_atomic,
-    scan_pages, scan_videos, MangaBook, MangaLibraryDoc, VideoEntry,
-    VideoLibraryDoc,
+    load_json_or_default, norm_path_key, remove_manga_entry, remove_video_entry,
+    safe_remove_manga_dir, save_json_atomic, scan_pages, scan_videos, MangaBook,
+    MangaLibraryDoc, VideoEntry, VideoLibraryDoc,
 };
 use vdl_core::media_proxy::MediaProxyServer;
 use vdl_core::media_tools::{
@@ -293,7 +293,9 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             let plat = platform_of(&info.play_url, &info.source);
             let cookie = plat.map(|p| ctx.cookie_for(p)).unwrap_or("");
             let (preview_urls, recommended_preview) = build_preview_options_json(&state, &info, cookie, 0);
-            let cover_proxy = if !info.cover_url.is_empty() {
+            let cover_proxy = if let Some(cached) = cached_jm_cover_if_exists(&state.rt_paths.app_base_dir, &info.cover_url) {
+                state.media_proxy.register_local_file(cached)
+            } else if !info.cover_url.is_empty() && !info.cover_url.starts_with("jmcover://") {
                 state
                     .media_proxy
                     .register(vec![info.cover_url.clone()], cookie, "image/jpeg")
@@ -346,6 +348,23 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             )
             .await?;
             Ok(out)
+        }
+
+        "preview.jm_cover" => {
+            let raw = params["cover_url"]
+                .as_str()
+                .or_else(|| params["album_id"].as_str())
+                .unwrap_or("");
+            let normalized = if raw.starts_with("jmcover://") {
+                raw.to_string()
+            } else {
+                format!("jmcover://{raw}")
+            };
+            let cover_proxy = match ensure_jm_cover_cached(&state, &normalized).await? {
+                Some(p) => state.media_proxy.register_local_file(p),
+                None => String::new(),
+            };
+            Ok(json!({ "cover_proxy": cover_proxy }))
         }
 
         "preview.jm_page" => {
@@ -414,8 +433,8 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                 } else {
                     format!("jmcomic://{kind}/{jm_id}")
                 };
-                let folder_name = build_stem(&info, &cfg.naming_rule);
-                let save_dir = unique_path(&target_dir.join(&folder_name));
+                let folder_name = build_jmcomic_folder_name(&info, &jm_id);
+                let save_dir = unique_dir_path(&target_dir.join(&folder_name));
                 let save_dir_str = save_dir.to_string_lossy().into_owned();
                 let ext_task = state.downloader.insert_external_task(
                     &info.safe_title(48),
@@ -518,7 +537,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                                 gif_path: Some(gif_path),
                                 plans: vec![DownloadCandidate {
                                     video_urls: lu,
-                                    audio_urls: vec![],
+                                    ..Default::default()
                                 }],
                             });
                             tasks.push(t);
@@ -536,7 +555,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                         gif_path: None,
                         plans: vec![DownloadCandidate {
                             video_urls: vec![iu.clone()],
-                            audio_urls: vec![],
+                            ..Default::default()
                         }],
                     });
                     tasks.push(t);
@@ -560,22 +579,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                 return Err("该作品没有可下载的视频流".into());
             }
 
-            let plans: Vec<DownloadCandidate> = ordered_opts
-                .iter()
-                .map(|(_, u)| {
-                    let mut v_urls = vec![u.clone()];
-                    v_urls.extend(info.backups_of(u));
-                    let mut a_urls = Vec::new();
-                    if let Some(au) = info.audio_map.get(u) {
-                        a_urls.push(au.clone());
-                        a_urls.extend(info.audio_backups_of(au));
-                    }
-                    DownloadCandidate {
-                        video_urls: v_urls,
-                        audio_urls: a_urls,
-                    }
-                })
-                .collect();
+            let plans = build_download_candidates(&ordered_opts, &info);
 
             let stem = build_stem(&info, &cfg.naming_rule);
             let save_path = unique_path(&target_dir.join(format!("{stem}.mp4")));
@@ -614,7 +618,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                     gif_path: None,
                     plans: vec![DownloadCandidate {
                         video_urls: vec![info.cover_url.clone()],
-                        audio_urls: vec![],
+                        ..Default::default()
                     }],
                 });
             }
@@ -629,8 +633,20 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             }
             let cfg = state.config.snapshot();
             let base_dir = PathBuf::from(&cfg.download_path);
-            let stem = build_stem(&info, &cfg.naming_rule);
+            let stem = if info.source.eq_ignore_ascii_case("jmcomic") {
+                build_jmcomic_folder_name(&info, &info.aweme_id)
+            } else {
+                build_stem(&info, &cfg.naming_rule)
+            };
             let save_path = unique_path(&base_dir.join(format!("{stem}_cover.jpg")));
+            let dl_url = if info.cover_url.starts_with("jmcover://") {
+                let cached = ensure_jm_cover_cached(&state, &info.cover_url)
+                    .await?
+                    .ok_or_else(|| "未能获取禁漫封面图".to_string())?;
+                state.media_proxy.register_local_file(cached)
+            } else {
+                info.cover_url.clone()
+            };
             let task = state.downloader.enqueue(EnqueueRequest {
                 name: format!("{} · 封面", info.safe_title(38)),
                 quality: "封面图".into(),
@@ -640,8 +656,8 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                 convert_to_gif: false,
                 gif_path: None,
                 plans: vec![DownloadCandidate {
-                    video_urls: vec![info.cover_url.clone()],
-                    audio_urls: vec![],
+                    video_urls: vec![dl_url],
+                    ..Default::default()
                 }],
             });
             Ok(json!({ "task": task }))
@@ -777,7 +793,19 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
         "download.delete_file" => {
             let tid = params["task_id"].as_str().unwrap_or("");
             let path = PathBuf::from(params["path"].as_str().unwrap_or(""));
+            let dl_root = PathBuf::from(&state.config.snapshot().download_path);
             state.downloader.remove_task(tid);
+            if path.is_dir() {
+                safe_remove_manga_dir(&path, Some(&dl_root))?;
+                let _ = remove_manga_entry(
+                    &state.manga_lib_path(),
+                    None,
+                    &path.to_string_lossy(),
+                    false,
+                );
+                applog::info("download", format!("已从磁盘删除任务目录及书架关联: {}", path.display()));
+                return Ok(json!({ "deleted": true }));
+            }
             if path.is_file() {
                 fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))?;
             }
@@ -1105,12 +1133,19 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
 
         "library.manga.remove" => {
             let folder = params["folder"].as_str().unwrap_or("");
-            let lib_path = state.manga_lib_path();
-            let mut doc: MangaLibraryDoc = load_json_or_default(&lib_path);
-            doc.books.retain(|b| b.folder != folder);
-            doc.revision += 1;
-            save_json_atomic(&lib_path, &doc).map_err(|e| e.to_string())?;
-            Ok(json!({ "ok": true }))
+            let delete_disk = params["delete_disk"].as_bool().unwrap_or(false);
+            let dl_root = PathBuf::from(&state.config.snapshot().download_path);
+            let out = remove_manga_entry(
+                &state.manga_lib_path(),
+                Some(&dl_root),
+                folder,
+                delete_disk,
+            )?;
+            applog::info(
+                "library.manga",
+                format!("移出漫画书架 (delete_disk={delete_disk}): {folder}"),
+            );
+            Ok(json!({ "ok": true, "deleted_disk": out.deleted_disk }))
         }
 
         "library.manga.pages" => {
@@ -1511,6 +1546,47 @@ fn pick_files_windows(_filter: &str) -> Vec<String> {
     Vec::new()
 }
 
+pub(crate) fn build_download_candidates(
+    ordered_opts: &[(String, String)],
+    info: &VideoInfo,
+) -> Vec<DownloadCandidate> {
+    let collect_with_backups = |primary: &str| {
+        let mut out = vec![primary.to_string()];
+        for bu in info.audio_backups_of(primary).into_iter().chain(info.backups_of(primary)) {
+            if !out.contains(&bu) {
+                out.push(bu);
+            }
+        }
+        out
+    };
+    ordered_opts
+        .iter()
+        .map(|(_, u)| {
+            let mut v_urls = vec![u.clone()];
+            v_urls.extend(info.backups_of(u));
+            let a_urls = info
+                .audio_map
+                .get(u)
+                .map(|au| collect_with_backups(au))
+                .unwrap_or_default();
+            let audio_upgrade_urls = if a_urls.is_empty() {
+                info.audio_upgrade_map
+                    .get(u)
+                    .filter(|up| up.as_str() != u.as_str())
+                    .map(|up| collect_with_backups(up))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            DownloadCandidate {
+                video_urls: v_urls,
+                audio_urls: a_urls,
+                audio_upgrade_urls,
+            }
+        })
+        .collect()
+}
+
 fn build_preview_options_json(
     state: &AppState,
     info: &VideoInfo,
@@ -1525,6 +1601,11 @@ fn build_preview_options_json(
         let audio_proxy = if let Some(au) = info.audio_map.get(u) {
             let mut a_cands = vec![au.clone()];
             a_cands.extend(info.audio_backups_of(au));
+            for bu in info.backups_of(au) {
+                if !a_cands.contains(&bu) {
+                    a_cands.push(bu);
+                }
+            }
             state.media_proxy.register(a_cands, cookie, "audio/mp4")
         } else {
             String::new()
@@ -2011,6 +2092,88 @@ pub(crate) fn resolve_download_dir(
     }
 }
 
+fn extract_jm_cover_album_id(raw_cover: &str) -> Option<String> {
+    let tail = raw_cover.trim().strip_prefix("jmcover://")?;
+    let digits: String = tail.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+fn cached_jm_cover_if_exists(base_dir: &Path, raw_cover: &str) -> Option<PathBuf> {
+    let album_id = extract_jm_cover_album_id(raw_cover)?;
+    let p = base_dir
+        .join("_preview_cache")
+        .join(format!("jm_cover_{album_id}.jpg"));
+    if p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+async fn ensure_jm_cover_cached(state: &AppState, raw_cover: &str) -> Result<Option<PathBuf>, String> {
+    if let Some(hit) = cached_jm_cover_if_exists(&state.rt_paths.app_base_dir, raw_cover) {
+        return Ok(Some(hit));
+    }
+    let Some(album_id) = extract_jm_cover_album_id(raw_cover) else {
+        return Ok(None);
+    };
+    let cfg = state.config.snapshot();
+    let cache_dir = state.rt_paths.app_base_dir.join("_preview_cache");
+    let out = call_sidecar(
+        &state.rt_paths.app_base_dir,
+        "jm_fetch_cover",
+        json!({
+            "album_id": album_id,
+            "cache_dir": cache_dir.to_string_lossy(),
+            "jm_cookie": cfg.jm_cookie,
+            "proxy_mode": cfg.proxy_mode,
+            "proxy_value": cfg.proxy_value,
+        }),
+        30,
+    )
+    .await?;
+    let path_str = out["path"].as_str().unwrap_or("");
+    if path_str.is_empty() {
+        return Ok(None);
+    }
+    let p = PathBuf::from(path_str);
+    Ok((p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 0)).then_some(p))
+}
+
+pub(crate) fn build_jmcomic_folder_name(info: &VideoInfo, jm_id: &str) -> String {
+    let cleaned = sanitize_filename_part(info.title.trim(), 120)
+        .trim_matches([' ', '.'])
+        .to_string();
+    if cleaned.trim_matches('_').is_empty() {
+        format!("JM{}", jm_id.trim())
+    } else {
+        cleaned
+    }
+}
+
+pub(crate) fn unique_dir_path(cand: &Path) -> PathBuf {
+    if !cand.exists() {
+        return cand.to_path_buf();
+    }
+    let parent = cand.parent().unwrap_or(Path::new("."));
+    let name = cand
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("album");
+    for i in 1..1000 {
+        let next = parent.join(format!("{name}_{i}"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    cand.to_path_buf()
+}
+
 fn build_stem(info: &VideoInfo, rule: &str) -> String {
     build_stem_at(info, rule, Local::now())
 }
@@ -2156,5 +2319,135 @@ mod tests {
         // 已被消费后同一内容再次主动复制不应永久拦截
         assert!(!state.consume_clipboard_suppressed(url, &link.dedup_key));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_delete_file_removes_manga_directory_and_shelf_entry() {
+        let mut rt_paths = vdl_core::paths::discover_runtime_paths();
+        let dir = std::env::temp_dir().join(format!("vdl_ipc_del_manga_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let dl_root = dir.join("dl");
+        let book_dir = dl_root.join("20261209_115848");
+        fs::create_dir_all(book_dir.join("001")).unwrap();
+        fs::write(book_dir.join("001").join("001.jpg"), b"page1").unwrap();
+        rt_paths.app_base_dir = dir.clone();
+        rt_paths.config_path = dir.join("cfg.json");
+
+        let cfg = ConfigStore::load_or_default(rt_paths.config_path.clone());
+        cfg.update(|c| c.download_path = dl_root.to_string_lossy().into_owned()).unwrap();
+
+        let proxy = ProxyManager::new(ProxyMode::Off, "");
+        let pool = HttpPool::new(proxy.clone());
+        let downloader = DownloadManager::new(pool.clone(), dir.clone(), 1, false, 1);
+        let ext_task = downloader.insert_external_task("董卓 上+下", "禁漫本子", "jmcomic://album/350234");
+        downloader.finish_external_task(&ext_task.task_id, Some(&book_dir.to_string_lossy()), None);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let media_proxy = rt.block_on(MediaProxyServer::start(pool.clone())).unwrap();
+        let (event_tx, _) = tokio::sync::broadcast::channel(8);
+        let state = Arc::new(AppState {
+            config: cfg,
+            rt_paths,
+            proxy,
+            pool,
+            downloader,
+            media_proxy,
+            boot_ms: 1.0,
+            event_tx,
+            tool_cancels: Arc::new(Mutex::new(HashMap::new())),
+            suppressed_clipboard: Arc::new(Mutex::new(Vec::new())),
+        });
+
+        let lib_path = state.manga_lib_path();
+        let doc = MangaLibraryDoc {
+            revision: 1,
+            books: vec![MangaBook {
+                folder: book_dir.to_string_lossy().into_owned(),
+                title: "董卓 上+下".into(),
+                page_count: 1,
+                ..Default::default()
+            }],
+            preferences: Default::default(),
+        };
+        save_json_atomic(&lib_path, &doc).unwrap();
+
+        let resp = rt.block_on(dispatch_ipc(
+            state.clone(),
+            IpcRequest {
+                id: 1,
+                cmd: "download.delete_file".into(),
+                params: json!({
+                    "task_id": ext_task.task_id,
+                    "path": book_dir.to_string_lossy(),
+                }),
+            },
+        ));
+        assert!(resp.ok, "delete_file failed: {:?}", resp.error);
+        assert!(!book_dir.exists(), "本子目录应已被删除");
+        assert!(state.downloader.all_tasks().is_empty());
+        let after_lib: MangaLibraryDoc = load_json_or_default(&lib_path);
+        assert!(after_lib.books.is_empty(), "书架中的关联本子记录也应已移出");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jmcomic_folder_name_uses_title_directly_without_timestamp() {
+        let info = VideoInfo {
+            aweme_id: "1224178".into(),
+            title: "[spongbog] mika nagisa ntr (Patreon) [AI Generated] [Chinese]".into(),
+            source: "jmcomic".into(),
+            ..Default::default()
+        };
+        let folder = build_jmcomic_folder_name(&info, "1224178");
+        assert_eq!(folder, "[spongbog] mika nagisa ntr (Patreon) [AI Generated] [Chinese]");
+
+        // 含点号与重名文件夹不误加 .mp4 扩展名
+        let dir = std::env::temp_dir().join(format!("vdl_jm_dir_uniq_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let first = dir.join("Vol.1");
+        fs::create_dir_all(&first).unwrap();
+        let next = unique_dir_path(&first);
+        assert_eq!(next.file_name().and_then(|s| s.to_str()), Some("Vol.1_1"));
+
+        // 空标题兜底 JM 车号
+        let empty = VideoInfo {
+            aweme_id: "1224178".into(),
+            title: "///".into(),
+            source: "jmcomic".into(),
+            ..Default::default()
+        };
+        assert_eq!(build_jmcomic_folder_name(&empty, "1224178"), "JM1224178");
+
+        // 命中本地 jmcover 缓存文件
+        let cache_dir = dir.join("_preview_cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let cover_file = cache_dir.join("jm_cover_1224178.jpg");
+        fs::write(&cover_file, b"jpeg_bytes").unwrap();
+        assert_eq!(
+            cached_jm_cover_if_exists(&dir, "jmcover://1224178"),
+            Some(cover_file)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_candidates_include_audio_upgrade_and_backups() {
+        let mut info = VideoInfo {
+            source: "douyin".into(),
+            ..Default::default()
+        };
+        info.quality_options = vec![
+            ("2160×2160".into(), "https://ex/2160.mp4".into()),
+            ("720×720".into(), "https://ex/720.mp4".into()),
+        ];
+        info.url_backups.insert("https://ex/2160.mp4".into(), vec!["https://ex/2160_b.mp4".into()]);
+        info.url_backups.insert("https://ex/720.mp4".into(), vec!["https://ex/720_b.mp4".into()]);
+        info.audio_upgrade_map.insert("https://ex/2160.mp4".into(), "https://ex/720.mp4".into());
+
+        let plans = build_download_candidates(&info.quality_options, &info);
+        assert_eq!(plans[0].video_urls, vec!["https://ex/2160.mp4", "https://ex/2160_b.mp4"]);
+        assert!(plans[0].audio_urls.is_empty());
+        assert_eq!(plans[0].audio_upgrade_urls, vec!["https://ex/720.mp4", "https://ex/720_b.mp4"]);
+        assert!(plans[1].audio_upgrade_urls.is_empty());
     }
 }

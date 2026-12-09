@@ -46,6 +46,8 @@ pub struct VideoInfo {
     #[serde(default)]
     pub audio_map: HashMap<String, String>,
     #[serde(default)]
+    pub audio_upgrade_map: HashMap<String, String>,
+    #[serde(default)]
     pub url_backups: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub audio_backups: HashMap<String, Vec<String>>,
