@@ -11,7 +11,7 @@
   <img src="https://img.shields.io/badge/Android-Flutter_3.47-02569B?style=flat-square&logo=flutter" alt="Flutter 3.47" />
   <img src="https://img.shields.io/badge/Platforms-9_Sites-0E8A58?style=flat-square" alt="9 Platforms" />
   <img src="https://img.shields.io/badge/Version-v2.1.1-141820?style=flat-square" alt="v2.1.1" />
-  <img src="https://img.shields.io/badge/License-MIT-3B4F66?style=flat-square" alt="MIT License" />
+  <img src="https://img.shields.io/badge/License-GPL--3.0-3B4F66?style=flat-square" alt="GPL-3.0 License" />
 </p>
 
 ---
@@ -125,7 +125,7 @@ flutter test
 
 ## 开源许可与第三方代码
 
-本项目主体代码依据 [MIT License](LICENSE) 开源发布。
+本项目主体代码依据 [GNU 通用公共许可证第 3 版（GPL-3.0）](LICENSE) 开源发布：可自由使用、修改、再分发，但分发修改版时必须同样以 GPL-3.0 公开完整源代码并保留原作者署名。
 
 | 位置 | 来源 | 许可证 | 用途 |
 | :--- | :--- | :--- | :--- |
