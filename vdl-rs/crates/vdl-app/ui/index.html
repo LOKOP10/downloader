@@ -857,9 +857,30 @@
               <button class="btn btn-sm" id="btnReprobeProxy">探活</button>
             </div>
           </div>
-          <div class="setting-row">
-            <div><div class="setting-label">合并组件 (ffmpeg)</div><div class="setting-desc" id="ffmpegPathDesc">检测中...</div></div>
-            <button class="btn btn-sm" id="btnDownloadFfmpeg">下载 / 更新 FFmpeg</button>
+          <div class="setting-row setting-row-col">
+            <div class="setting-row-top">
+              <div><div class="setting-label">合并组件 (ffmpeg)</div><div class="setting-desc" id="ffmpegPathDesc">检测中...</div></div>
+              <div class="row">
+                <button class="btn btn-sm" id="btnToggleFfmpegLog">查看日志</button>
+                <button class="btn btn-sm" id="btnDownloadFfmpeg">下载 / 更新 FFmpeg</button>
+                <button class="btn btn-sm btn-danger" id="btnCancelFfmpeg" style="display:none">取消</button>
+              </div>
+            </div>
+            <div class="ffmpeg-progress-wrap" id="ffmpegProgressWrap" style="display:none">
+              <div class="progress-track"><div class="progress-fill" id="ffmpegProgressFill"></div></div>
+              <div class="setting-desc ffmpeg-progress-text" id="ffmpegProgressText">准备连接镜像...</div>
+            </div>
+            <div class="panel console-drawer ffmpeg-log-drawer" id="ffmpegLogDrawer" style="display:none">
+              <div class="panel-head">
+                <span class="panel-title">FFMPEG.LOG // 运行日志 <span class="panel-code">实时同步 app.log</span></span>
+                <div class="row">
+                  <label class="switch-row" style="font-size:11.5px;cursor:pointer"><input type="checkbox" id="chkFfmpegLogOnly" checked /><span>仅看 FFmpeg</span></label>
+                  <button class="btn btn-sm" id="btnCopyFfmpegLogs">复制</button>
+                  <button class="btn btn-sm" id="btnOpenFfmpegLogFile">打开 app.log</button>
+                </div>
+              </div>
+              <div class="log-box ffmpeg-log-box" id="ffmpegLogBox"></div>
+            </div>
           </div>
         </div>
 
@@ -925,11 +946,14 @@
         <div class="panel">
           <div class="panel-head"><span class="panel-title">ABOUT // 设备铭牌与运行日志</span><span class="panel-code">DIAGNOSTICS</span></div>
           <div class="setting-row">
-            <div><div class="setting-label" id="aboutVersionLabel">视频下载器 v2.1.0</div><div class="setting-desc">多站点链接解析、去水印、批量抓拍、本地视频库与漫画书架（Rust 原生桌面端）</div></div>
+            <div><div class="setting-label" id="aboutVersionLabel">视频下载器 v2.1.1</div><div class="setting-desc">多站点链接解析、去水印、批量抓拍、本地视频库与漫画书架（Rust 原生桌面端）</div></div>
           </div>
           <div class="setting-row">
             <div><div class="setting-label">运行日志</div><div class="setting-desc" id="aboutLogDesc">日志文件位置</div></div>
-            <button class="btn btn-sm" id="btnOpenAboutLogDir">打开文件夹</button>
+            <div class="row">
+              <button class="btn btn-sm" id="btnOpenAboutLogFile">打开日志文件</button>
+              <button class="btn btn-sm" id="btnOpenAboutLogDir">打开文件夹</button>
+            </div>
           </div>
         </div>
       </section>
@@ -942,7 +966,7 @@
       <span class="led-dot live" id="statusLed"></span>
       <span id="statusLeft">就绪</span>
     </div>
-    <span id="statusRight" class="status-link" title="点击打开下载保存目录">v2.1.0</span>
+    <span id="statusRight" class="status-link" title="点击打开下载保存目录">v2.1.1</span>
   </footer>
 </div>
 

@@ -67,11 +67,17 @@ def _make_ctx(p):
         yt_profile_dir=p.get("yt_profile_dir", ""),
     )
 
+_LAST_PROXY_CFG = None
+
 def _apply_proxy(p):
+    global _LAST_PROXY_CFG
     mode = p.get("proxy_mode")
     val = p.get("proxy_value", "")
     if mode:
-        core_proxy.configure(mode, val)
+        cfg = (mode, val)
+        if cfg != _LAST_PROXY_CFG:
+            core_proxy.configure(mode, val)
+            _LAST_PROXY_CFG = cfg
         core_proxy.install()
 
 for raw in sys.stdin:
@@ -92,29 +98,8 @@ for raw in sys.stdin:
         elif cmd == "parse_share":
             ctx = _make_ctx(p)
             inp_text = p.get("input", "")
-            try:
-                info = parse_share(inp_text, ctx)
-                res = dataclasses.asdict(info)
-            except Exception as yt_err:
-                if "youtube.com" in inp_text.lower() or "youtu.be" in inp_text.lower():
-                    from yt_dlp import YoutubeDL
-                    from app.core.youtube import build_video_info, _node_path
-                    from app.core.sites import extract_url
-                    yt_url = extract_url(inp_text)
-                    opts = {
-                        "quiet": True, "no_warnings": True, "noprogress": True,
-                        "skip_download": True, "noplaylist": True,
-                        "ignore_no_formats_error": True,
-                        "socket_timeout": 15,
-                    }
-                    node = _node_path()
-                    if node:
-                        opts["js_runtimes"] = {"node": {"path": node}}
-                    with YoutubeDL(opts) as ydl:
-                        data = ydl.extract_info(yt_url, download=False)
-                    res = dataclasses.asdict(build_video_info(data))
-                else:
-                    raise yt_err
+            info = parse_share(inp_text, ctx)
+            res = dataclasses.asdict(info)
         elif cmd == "resolve_user":
             parser = DouyinParser(p.get("cookie", ""), profile_dir=p.get("dy_profile_dir", ""))
             sec_uid, resolved = parser.resolve_user(p.get("input", ""))
@@ -478,6 +463,19 @@ pub async fn call_sidecar(
     }
 }
 
+pub async fn warmup_worker(
+    hint: &Path,
+    proxy_mode: &str,
+    proxy_value: &str,
+) -> Result<(), String> {
+    let params = json!({
+        "proxy_mode": proxy_mode,
+        "proxy_value": proxy_value,
+    });
+    let _ = call_sidecar(hint, "ping", params, 15).await?;
+    Ok(())
+}
+
 pub async fn parse_via_python_sidecar(
     base_dir: &Path,
     input_text: &str,
@@ -596,5 +594,21 @@ where
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RESIDENT_BRIDGE_PY;
+
+    #[test]
+    fn resident_bridge_preserves_youtube_parse_errors_without_bare_fallback() {
+        let parse_block = RESIDENT_BRIDGE_PY
+            .split("elif cmd == \"parse_share\":")
+            .nth(1)
+            .and_then(|s| s.split("elif cmd == \"resolve_user\":").next())
+            .expect("parse_share handler missing in RESIDENT_BRIDGE_PY");
+        assert!(parse_block.contains("info = parse_share(inp_text, ctx)"));
+        assert!(!parse_block.contains("except Exception as yt_err:"));
     }
 }

@@ -10,7 +10,9 @@ use vdl_core::http_pool::HttpPool;
 use vdl_core::media_proxy::MediaProxyServer;
 use vdl_core::models::{DownloadedIndex, TaskStatus, VideoInfo};
 use vdl_core::proxy::{ProxyManager, ProxyMode};
-use vdl_core::transport::{download_to_file, probe_total, TransportError, SEGMENT_MIN_SIZE};
+use vdl_core::transport::{
+    download_to_file, probe_total, temp_mux_path, TransportError, SEGMENT_MIN_SIZE,
+};
 
 #[tokio::test]
 async fn segmented_download_reassembles_exact_bytes() {
@@ -651,5 +653,538 @@ async fn audio_upgrade_muxes_higher_quality_audio_with_real_ffmpeg() {
         let abr: u64 = a_stream["bit_rate"].as_str().unwrap_or("0").parse().unwrap_or(0);
         assert!(abr > 100_000, "音轨码率应已替换为 companion 的高码率 (>100kbps), 实际={abr}");
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn download_ffmpeg_falls_back_from_503_to_segmented_zip_and_cleans_temp() {
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_ff_dl_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let src_dir = dir.join("src_pkg").join("bin");
+    let tools_dir = dir.join("tools");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let fake_ff: Vec<u8> = b"MZ_FAKE_FFMPEG_BINARY_OK".to_vec();
+    let fake_fp: Vec<u8> = b"MZ_FAKE_FFPROBE_BINARY_OK".to_vec();
+    fs::write(src_dir.join("ffmpeg.exe"), &fake_ff).unwrap();
+    fs::write(src_dir.join("ffprobe.exe"), &fake_fp).unwrap();
+    // 放入 xorshift32 高熵不可压缩填充数据使 zip > SEGMENT_MIN_SIZE (2MB)，触发真实并发分段下载
+    let mut state: u32 = 0x1234_5678;
+    let mut pad = vec![0u8; (SEGMENT_MIN_SIZE as usize) + 512 * 1024];
+    for b in &mut pad {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        *b = (state >> 16) as u8;
+    }
+    fs::write(dir.join("src_pkg").join("pad.bin"), &pad).unwrap();
+
+    let zip_src = dir.join("bundle.zip");
+    let tar_out = std::process::Command::new("tar.exe")
+        .args([
+            "-a",
+            "-cf",
+            zip_src.to_str().unwrap(),
+            "-C",
+            dir.join("src_pkg").to_str().unwrap(),
+            "bin",
+            "pad.bin",
+        ])
+        .output()
+        .expect("tar.exe should create test zip");
+    assert!(
+        tar_out.status.success(),
+        "tar.exe 打包测试 zip 失败: {}",
+        String::from_utf8_lossy(&tar_out.stderr)
+    );
+    let zip_bytes = Arc::new(fs::read(&zip_src).unwrap());
+    assert!(zip_bytes.len() as u64 >= SEGMENT_MIN_SIZE);
+
+    // 镜像 1：返回 503 HTML
+    let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_port = bad_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = bad_listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 12\r\nConnection: close\r\n\r\n<h1>503</h1>")
+                    .await;
+            });
+        }
+    });
+
+    // 镜像 2：支持 Range 206，且首条分段请求主动掐断以验证分段续传回退
+    let good_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good_port = good_listener.local_addr().unwrap().port();
+    let zip_arc = zip_bytes.clone();
+    let dropped_once = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = good_listener.accept().await {
+            let data = zip_arc.clone();
+            let dropped = dropped_once.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("");
+                if let Some(spec) = range_line.split_once("bytes=").map(|x| x.1.trim()) {
+                    if let Some((s_str, e_str)) = spec.split_once('-') {
+                        let start: usize = s_str.parse().unwrap_or(0);
+                        let end: usize = e_str.parse().unwrap_or(data.len() - 1).min(data.len() - 1);
+                        let slice = &data[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nConnection: close\r\n\r\n",
+                            slice.len(),
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        if start > 0 && !dropped.swap(true, Ordering::SeqCst) {
+                            let half = (slice.len() / 2).max(1);
+                            let _ = sock.write_all(&slice[..half]).await;
+                            return; // 中途断开，验证 transport 分段断点重连
+                        }
+                        let _ = sock.write_all(slice).await;
+                        return;
+                    }
+                }
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&data).await;
+            });
+        }
+    });
+
+    // 预埋残留损坏 zip 与 .part，验证清理逻辑
+    fs::create_dir_all(&tools_dir).unwrap();
+    fs::write(tools_dir.join("_ffmpeg_download.zip"), b"corrupt").unwrap();
+    fs::write(tools_dir.join("_ffmpeg_download.zip.part"), b"partial").unwrap();
+
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let u1 = format!("http://127.0.0.1:{bad_port}/ffmpeg-release-essentials.zip");
+    let u2 = format!("http://127.0.0.1:{good_port}/ffmpeg-master-latest-win64-gpl.zip");
+    let progress_events = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64, String)>::new()));
+    let ev_c = progress_events.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let installed = vdl_core::media_tools::download_ffmpeg_from_mirrors_with_progress(
+        &pool,
+        &tools_dir,
+        &[&u1, &u2],
+        Some(cancel.clone()),
+        move |done, total, _bps, msg| {
+            ev_c.lock().unwrap().push((done, total, msg.to_string()));
+        },
+    )
+    .await
+    .expect("镜像 503 后应切换到镜像 2 并发下载并解压成功");
+
+    assert!(!cancel.load(Ordering::Relaxed), "未触发外部取消时 cancel 应保持 false");
+    assert_eq!(installed, tools_dir.join("ffmpeg.exe"));
+    assert_eq!(fs::read(tools_dir.join("ffmpeg.exe")).unwrap(), fake_ff);
+    assert_eq!(fs::read(tools_dir.join("ffprobe.exe")).unwrap(), fake_fp);
+    assert!(!tools_dir.join("_ffmpeg_download.zip").exists());
+    assert!(!tools_dir.join("_ffmpeg_download.zip.part").exists());
+    assert!(!tools_dir.join("_extract_tmp").exists());
+
+    let evs = progress_events.lock().unwrap();
+    assert!(!evs.is_empty(), "应向前端推送实时进度事件");
+    assert!(
+        evs.iter().any(|(d, t, _)| *t > 0 && *d == *t),
+        "应推送达到 100% (done == total) 的下载进度"
+    );
+    assert!(
+        evs.iter().any(|(_, _, m)| m.contains("解压")),
+        "应推送解压阶段状态文案: {evs:?}"
+    );
+    let (_, log_lines) = vdl_core::applog::logs_since(0);
+    assert!(
+        log_lines.iter().any(|l| l.text.contains("[ffmpeg]") && l.text.contains("安装完成")),
+        "运行日志应可查到 [ffmpeg] 安装过程与结果"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn segmented_failure_never_poisons_caller_cancel_flag() {
+    // 复现此前镜像 1 分段失败将共享 cancel 置 true 导致镜像 2 瞬间误报「下载已取消」的缺陷
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let total_len = (SEGMENT_MIN_SIZE as usize) + 256 * 1024;
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("");
+                if range_line.contains("bytes=0-0") {
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/{total_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(b"x").await;
+                    return;
+                }
+                // 分段体直接返回 503 触发分段失败
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_cancel_poison_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("fail.bin");
+
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let url = format!("http://127.0.0.1:{}/pkg.zip", addr.port());
+    let caller_cancel = Arc::new(AtomicBool::new(false));
+    let err = download_to_file(&pool, &url, "", &out, 4, true, caller_cancel.clone(), |_, _, _| {})
+        .await
+        .unwrap_err();
+    assert!(!matches!(err, TransportError::Cancelled), "不应返回 Cancelled: {err}");
+    assert!(
+        !caller_cancel.load(Ordering::Relaxed),
+        "stream_segmented 内部中止子协程绝不能污染调用方的 cancel 标志"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn download_ffmpeg_reports_all_mirror_errors_clearly_when_all_fail() {
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_ff_err_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let tools_dir = dir.join("tools");
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p1 = l1.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l1.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    // 镜像 2 声明 1MB 但发 10 字节直接断流，稳定触发 reqwest error decoding response body
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p2 = l2.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l2.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\nPK\x03\x04broken")
+                    .await;
+            });
+        }
+    });
+
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let u1 = format!("http://127.0.0.1:{p1}/m1.zip");
+    let u2 = format!("http://127.0.0.1:{p2}/m2.zip");
+    let err = vdl_core::media_tools::download_ffmpeg_from_mirrors(&pool, &tools_dir, &[&u1, &u2])
+        .await
+        .unwrap_err();
+
+    assert!(err.contains("HTTP 503"), "应包含第 1 源 503 状态: {err}");
+    assert!(err.contains("127.0.0.1"), "应列出镜像来源: {err}");
+    assert!(!tools_dir.join("_ffmpeg_download.zip").exists());
+    assert!(!tools_dir.join("_ffmpeg_download.zip.part").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn segmented_cancel_leaves_zero_part_residue() {
+    let total_len = (SEGMENT_MIN_SIZE as usize) + 512 * 1024;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range_line = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .unwrap_or("");
+                if range_line.contains("bytes=0-0") {
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 0-0/{total_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(b"x").await;
+                    return;
+                }
+                if let Some(spec) = range_line.split_once("bytes=").map(|x| x.1.trim()) {
+                    if let Some((s_str, e_str)) = spec.split_once('-') {
+                        let start: usize = s_str.parse().unwrap_or(0);
+                        let end: usize = e_str.parse().unwrap_or(total_len - 1).min(total_len - 1);
+                        let slice_len = end - start + 1;
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {slice_len}\r\nContent-Range: bytes {start}-{end}/{total_len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&vec![0x5a; 8192.min(slice_len)]).await;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_seg_cancel_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("seg_cancel.mp4");
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let url = format!("http://127.0.0.1:{}/video.mp4", addr.port());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = cancel.clone();
+
+    let res = download_to_file(&pool, &url, "", &out, 4, true, cancel, move |got, _, _| {
+        if got > 0 {
+            cancel_cb.store(true, Ordering::Relaxed);
+        }
+    })
+    .await;
+
+    assert!(matches!(res, Err(TransportError::Cancelled)), "期望 Cancelled，实际: {res:?}");
+    assert!(!out.exists(), "取消后不应残留目标文件");
+    assert!(!dir.join("seg_cancel.mp4.part").exists(), "取消后不应残留 .part 文件");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn single_stream_cancel_leaves_zero_part_residue() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\nConnection: close\r\n\r\n";
+                if sock.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                for _ in 0..100 {
+                    if sock.write_all(&vec![0xab; 16 * 1024]).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_single_cancel_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("single_cancel.mp4");
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let url = format!("http://127.0.0.1:{}/single.mp4", addr.port());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = cancel.clone();
+
+    let res = download_to_file(&pool, &url, "", &out, 1, false, cancel, move |got, _, _| {
+        if got > 0 {
+            cancel_cb.store(true, Ordering::Relaxed);
+        }
+    })
+    .await;
+
+    assert!(matches!(res, Err(TransportError::Cancelled)), "期望 Cancelled，实际: {res:?}");
+    assert!(!out.exists());
+    assert!(!dir.join("single_cancel.mp4.part").exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dash_cancel_during_audio_download_leaves_zero_residue() {
+    let audio_started = Arc::new(tokio::sync::Notify::new());
+    let audio_started_srv = audio_started.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let notify = audio_started_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/video.mp4" {
+                    let body = b"FAKE_DASH_VIDEO_STREAM";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                } else {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&[0xcd; 2048]).await;
+                    notify.notify_one();
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_dash_cancel_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("tools")).unwrap();
+    // 保证即便在无真实 ffmpeg 的隔离环境下 has_audio 分支仍必定进入音轨下载阶段
+    fs::write(dir.join("tools").join("ffmpeg.exe"), b"stub").unwrap();
+
+    let save_path = dir.join("dash_cancel.mp4");
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let dm = DownloadManager::new(pool, dir.clone(), 2, false, 1);
+    let mut rx = dm.subscribe();
+    let task = dm.enqueue(EnqueueRequest {
+        name: "dash_cancel_test".into(),
+        quality: "1080p".into(),
+        save_path: save_path.clone(),
+        cookie: String::new(),
+        cover_url: String::new(),
+        convert_to_gif: false,
+        gif_path: None,
+        plans: vec![DownloadCandidate {
+            video_urls: vec![format!("http://127.0.0.1:{}/video.mp4", addr.port())],
+            audio_urls: vec![format!("http://127.0.0.1:{}/audio.m4a", addr.port())],
+            audio_upgrade_urls: vec![],
+        }],
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), audio_started.notified())
+        .await
+        .expect("应已进入伴随音频轨下载");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    dm.cancel(&task.task_id);
+
+    let deadline = tokio::time::sleep(Duration::from_secs(5));
+    tokio::pin!(deadline);
+    let mut cancelled = false;
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            ev = rx.recv() => {
+                if let Ok(t) = ev {
+                    if t.task_id == task.task_id && matches!(t.status, TaskStatus::Cancelled) {
+                        cancelled = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(cancelled, "DASH 伴音阶段取消后任务应变为 Cancelled");
+    let wait_clean = Instant::now();
+    while wait_clean.elapsed() < Duration::from_secs(2) {
+        let any_left = save_path.exists()
+            || dir.join("dash_cancel.mp4.part").exists()
+            || dir.join("dash_cancel.mp4.vpart").exists()
+            || dir.join("dash_cancel.mp4.vpart.part").exists()
+            || dir.join("dash_cancel.mp4.apart").exists()
+            || dir.join("dash_cancel.mp4.apart.part").exists()
+            || temp_mux_path(&save_path).exists();
+        if !any_left {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(!save_path.exists());
+    assert!(!dir.join("dash_cancel.mp4.part").exists());
+    assert!(!dir.join("dash_cancel.mp4.vpart").exists());
+    assert!(!dir.join("dash_cancel.mp4.vpart.part").exists());
+    assert!(!dir.join("dash_cancel.mp4.apart").exists());
+    assert!(!dir.join("dash_cancel.mp4.apart.part").exists());
+    assert!(!temp_mux_path(&save_path).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn download_ffmpeg_cancel_mid_stream_leaves_zero_residue() {
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_ff_cancel_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let tools_dir = dir.join("tools");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b).await;
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 4194304\r\nConnection: close\r\n\r\n";
+                if s.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                for _ in 0..100 {
+                    if s.write_all(&vec![0x50; 32 * 1024]).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            });
+        }
+    });
+
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let url = format!("http://127.0.0.1:{port}/ffmpeg-master-latest-win64-gpl.zip");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = cancel.clone();
+    let err = vdl_core::media_tools::download_ffmpeg_from_mirrors_with_progress(
+        &pool,
+        &tools_dir,
+        &[&url],
+        Some(cancel),
+        move |done, _, _, _| {
+            if done > 0 {
+                cancel_cb.store(true, Ordering::Relaxed);
+            }
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(err, "下载已取消");
+    assert!(!tools_dir.join("_ffmpeg_download.zip").exists());
+    assert!(!tools_dir.join("_ffmpeg_download.zip.part").exists());
+    assert!(!tools_dir.join("_extract_tmp").exists());
+    assert!(!tools_dir.join("ffmpeg.exe").exists());
     let _ = fs::remove_dir_all(&dir);
 }

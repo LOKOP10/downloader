@@ -2979,7 +2979,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vdl-app"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "chrono",
  "serde",
@@ -2994,7 +2994,7 @@ dependencies = [
 
 [[package]]
 name = "vdl-cli"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "serde_json",
  "tokio",
@@ -3004,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "vdl-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "vdl-parsers"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "md-5",
  "regex",

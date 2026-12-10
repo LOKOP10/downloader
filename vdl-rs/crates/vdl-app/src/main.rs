@@ -34,6 +34,46 @@ fn load_window_icon() -> Option<Icon> {
     Icon::from_rgba(APP_ICON_RGBA_64.to_vec(), 64, 64).ok()
 }
 
+/// 读取编译器经 Win32 `RCDATA`（ID = `101`）内嵌进 `vdl-app.exe` 的 FFmpeg 归档切片。
+#[cfg(windows)]
+fn embedded_ffmpeg_zip_bytes() -> Option<&'static [u8]> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        FindResourceW, GetModuleHandleW, LoadResource, LockResource, SizeofResource,
+    };
+
+    const RT_RCDATA_ID: *const u16 = 10usize as *const u16;
+    const EMBEDDED_FFMPEG_RES_ID: *const u16 = 101usize as *const u16;
+
+    unsafe {
+        let hmod = GetModuleHandleW(std::ptr::null());
+        if hmod.is_null() {
+            return None;
+        }
+        let hrsrc = FindResourceW(hmod, EMBEDDED_FFMPEG_RES_ID, RT_RCDATA_ID);
+        if hrsrc.is_null() {
+            return None;
+        }
+        let len = SizeofResource(hmod, hrsrc);
+        if len == 0 {
+            return None;
+        }
+        let hres = LoadResource(hmod, hrsrc);
+        if hres.is_null() {
+            return None;
+        }
+        let ptr = LockResource(hres);
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr as *const u8, len as usize))
+    }
+}
+
+#[cfg(not(windows))]
+fn embedded_ffmpeg_zip_bytes() -> Option<&'static [u8]> {
+    None
+}
+
 fn spawn_clipboard_watcher(state: Arc<AppState>, rt_handle: &tokio::runtime::Handle) {
     rt_handle.spawn(async move {
         let mut last_seq = vdl_core::clipboard::clipboard_sequence_number();
@@ -304,6 +344,14 @@ fn main() -> wry::Result<()> {
     let (event_tx, mut event_rx) = tokio::sync::broadcast::channel::<serde_json::Value>(256);
 
     if smoke_test {
+        if let Some(zip_bytes) = embedded_ffmpeg_zip_bytes() {
+            if let Err(e) = vdl_core::media_tools::ensure_ffmpeg_from_zip_bytes(
+                &rt_paths.tools_dir,
+                zip_bytes,
+            ) {
+                applog::warn("ffmpeg", format!("启动自动释出内置 FFmpeg 失败: {e}"));
+            }
+        }
         let state = Arc::new(AppState {
             config: cfg_store,
             rt_paths,
@@ -342,12 +390,18 @@ fn main() -> wry::Result<()> {
     });
 
     spawn_clipboard_watcher(state.clone(), rt.handle());
+    let warmup_dir = state.rt_paths.app_base_dir.clone();
+    let warmup_pmode = snap.proxy_mode.clone();
+    let warmup_pval = snap.proxy_value.clone();
+    rt.spawn(async move {
+        let _ = vdl_parsers::sidecar::warmup_worker(&warmup_dir, &warmup_pmode, &warmup_pval).await;
+    });
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy_loop = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("视频下载器 v2.1")
+        .with_title("视频下载器 v2.1.1")
         .with_window_icon(load_window_icon())
         .with_inner_size(LogicalSize::new(1180.0, 780.0))
         .with_min_inner_size(LogicalSize::new(880.0, 580.0))
@@ -390,6 +444,28 @@ fn main() -> wry::Result<()> {
             let _ = proxy_ev_push.send_event(UserEvent::EvalScript(script));
         }
     });
+
+    // 首次启动时在后台线程自动释出内嵌 FFmpeg/FFprobe（已有文件不覆盖），不阻塞主窗显现
+    if let Some(zip_bytes) = embedded_ffmpeg_zip_bytes() {
+        let tools_dir = state.rt_paths.tools_dir.clone();
+        let base_dir = state.rt_paths.app_base_dir.clone();
+        let state_ff = state.clone();
+        rt.handle().spawn_blocking(move || {
+            match vdl_core::media_tools::ensure_ffmpeg_from_zip_bytes(&tools_dir, zip_bytes) {
+                Ok(Some(installed_ff)) => {
+                    let ff = vdl_core::media_tools::find_ffmpeg(&base_dir).unwrap_or(installed_ff);
+                    state_ff.push_event(
+                        "ffmpeg_ready",
+                        json!({ "ffmpeg_path": ff.to_string_lossy() }),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    applog::warn("ffmpeg", format!("启动自动释出内置 FFmpeg 失败: {e}"));
+                }
+            }
+        });
+    }
 
     let rt_handle = rt.handle().clone();
     let ipc_proxy = proxy_loop.clone();
@@ -635,5 +711,13 @@ mod tests {
     fn embedded_window_icon_rgba_loads_cleanly() {
         assert_eq!(APP_ICON_RGBA_64.len(), 64 * 64 * 4);
         assert!(load_window_icon().is_some());
+    }
+
+    #[cfg(vdl_embedded_ffmpeg)]
+    #[test]
+    fn embedded_ffmpeg_rcdata_resource_is_valid_zip() {
+        let bytes = embedded_ffmpeg_zip_bytes().expect("启用 vdl_embedded_ffmpeg 时应可读取 RCDATA 101");
+        assert!(bytes.len() > 10_000_000, "内置 FFmpeg 压缩包体积过小: {}", bytes.len());
+        assert_eq!(&bytes[..4], b"PK\x03\x04", "内嵌 RCDATA 应以 ZIP PK 魔数开头");
     }
 }

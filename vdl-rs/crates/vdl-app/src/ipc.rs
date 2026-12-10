@@ -23,9 +23,10 @@ use vdl_core::library::{
 };
 use vdl_core::media_proxy::MediaProxyServer;
 use vdl_core::media_tools::{
-    convert_media_ffmpeg, download_ffmpeg_bundle, export_raw_frames_range, export_video_frames,
-    extract_cover_frame, find_ffmpeg, find_ffprobe, mp4_to_gif, mp4_to_gif_advanced,
-    parse_time_sec, probe_video, Mp4ToGifOptions, RawFramesOptions,
+    convert_media_ffmpeg, download_ffmpeg_bundle, download_ffmpeg_bundle_with_progress,
+    export_raw_frames_range, export_video_frames, extract_cover_frame, find_ffmpeg, find_ffprobe,
+    mp4_to_gif, mp4_to_gif_advanced, parse_time_sec, probe_video, Mp4ToGifOptions,
+    RawFramesOptions,
 };
 use vdl_core::models::{
     parse_preview_meta, sanitize_filename_part, scan_downloaded_ids, select_preview_option,
@@ -33,6 +34,7 @@ use vdl_core::models::{
 };
 use vdl_core::paths::RuntimePaths;
 use vdl_core::proxy::{ProxyManager, ProxyMode};
+use vdl_core::transport::cleanup_temp_artifacts;
 use vdl_parsers::other_sites::try_parse_jm;
 use vdl_parsers::sidecar::{call_sidecar, call_sidecar_streaming, find_sidecar_python};
 use vdl_parsers::{extract_sniffable_link, parse_share, SiteContext};
@@ -434,8 +436,16 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                     format!("jmcomic://{kind}/{jm_id}")
                 };
                 let folder_name = build_jmcomic_folder_name(&info, &jm_id);
-                let save_dir = unique_dir_path(&target_dir.join(&folder_name));
-                let save_dir_str = save_dir.to_string_lossy().into_owned();
+                let staging_dir = target_dir.join(format!(
+                    ".jm_tmp_{}_{}",
+                    folder_name,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                ));
+                let _ = fs::remove_dir_all(&staging_dir);
+                let staging_str = staging_dir.to_string_lossy().into_owned();
                 let ext_task = state.downloader.insert_external_task(
                     &info.safe_title(48),
                     "禁漫本子",
@@ -451,6 +461,15 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                 let cancel_tok = state.downloader.external_cancel_token(&tid);
 
                 tokio::spawn(async move {
+                    struct StagingCleanup(PathBuf, bool);
+                    impl Drop for StagingCleanup {
+                        fn drop(&mut self) {
+                            if !self.1 {
+                                let _ = fs::remove_dir_all(&self.0);
+                            }
+                        }
+                    }
+                    let mut guard = StagingCleanup(staging_dir.clone(), false);
                     let dl = st.downloader.clone();
                     let tid_p = tid.clone();
                     let out_res = call_sidecar_streaming(
@@ -458,35 +477,47 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                         "download_jmcomic",
                         json!({
                             "spec": spec,
-                            "save_dir": save_dir_str,
+                            "save_dir": staging_str,
                             "jm_cookie": jm_cookie,
                             "proxy_mode": proxy_mode,
                             "proxy_value": proxy_value,
                         }),
-                        cancel_tok,
+                        cancel_tok.clone(),
                         move |done, total, _| {
                             dl.update_external_progress(&tid_p, done, total);
                         },
                     )
                     .await;
+                    let cancelled = cancel_tok.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+                    if cancelled {
+                        drop(guard);
+                        applog::warn("jmcomic", format!("禁漫下载已取消并清理暂存目录 ({tid})"));
+                        st.downloader.finish_external_task(&tid, None, Some("已取消"));
+                        return;
+                    }
                     match out_res {
-                        Ok(out_val) => {
-                            let folder = out_val["folder"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(&save_dir_str)
-                                .to_string();
+                        Ok(_) => {
+                            let final_dir = unique_dir_path(&target_dir.join(&folder_name));
+                            if let Err(e) = fs::rename(&staging_dir, &final_dir) {
+                                drop(guard);
+                                let msg = format!("提交禁漫目录失败: {e}");
+                                applog::error("jmcomic", format!("{msg} ({tid})"));
+                                st.downloader.finish_external_task(&tid, None, Some(&msg));
+                                return;
+                            }
+                            guard.1 = true;
+                            let folder = final_dir.to_string_lossy().into_owned();
                             let lib_path = st.manga_lib_path();
                             let mut doc: MangaLibraryDoc = load_json_or_default(&lib_path);
-                            let folder_key = norm_path_key(Path::new(&folder));
+                            let folder_key = norm_path_key(&final_dir);
                             if !doc.books.iter().any(|b| norm_path_key(Path::new(&b.folder)) == folder_key) {
-                                let pages = scan_pages(Path::new(&folder)).map(|v| v.len()).unwrap_or(0);
+                                let pages = scan_pages(&final_dir).map(|v| v.len()).unwrap_or(0);
                                 doc.books.insert(
                                     0,
                                     MangaBook {
                                         folder: folder.clone(),
                                         title: if title_snap.trim().is_empty() {
-                                            Path::new(&folder)
+                                            final_dir
                                                 .file_name()
                                                 .and_then(|s| s.to_str())
                                                 .unwrap_or("禁漫本子")
@@ -505,6 +536,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                             st.downloader.finish_external_task(&tid, Some(&folder), None);
                         }
                         Err(e) => {
+                            drop(guard);
                             applog::error("jmcomic", format!("禁漫下载失败 ({tid}): {e}"));
                             st.downloader.finish_external_task(&tid, None, Some(&e));
                         }
@@ -809,10 +841,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             if path.is_file() {
                 fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))?;
             }
-            for suffix in [".part", ".vpart", ".apart"] {
-                let p = PathBuf::from(format!("{}{suffix}", path.display()));
-                let _ = fs::remove_file(p);
-            }
+            cleanup_temp_artifacts(&path);
             if let Some(cover) = find_downloaded_cover(&path) {
                 let _ = fs::remove_file(cover);
             }
@@ -1762,6 +1791,33 @@ async fn run_async_tool_job(
     params: Value,
     cancel: Arc<AtomicBool>,
 ) -> Result<Value, String> {
+    if tool == "download_ffmpeg" {
+        let st_p = state.clone();
+        let jid_p = job_id.to_string();
+        let path = download_ffmpeg_bundle_with_progress(
+            &state.pool,
+            &state.rt_paths.tools_dir,
+            Some(cancel),
+            move |done, total, bps, msg| {
+                st_p.push_event(
+                    "tool_progress",
+                    json!({
+                        "job_id": jid_p,
+                        "done": done,
+                        "total": total,
+                        "bps": bps,
+                        "message": msg,
+                    }),
+                );
+            },
+        )
+        .await?;
+        let ffprobe = find_ffprobe(&state.rt_paths.app_base_dir);
+        return Ok(json!({
+            "ffmpeg_path": path.to_string_lossy(),
+            "ffprobe_path": ffprobe.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        }));
+    }
     let ffmpeg = find_ffmpeg(&state.rt_paths.app_base_dir)
         .ok_or_else(|| "未检测到 ffmpeg.exe，请在设置页点击下载合并组件".to_string())?;
     let default_out_dir = PathBuf::from(&state.config.snapshot().download_path);

@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use url::Url;
-use vdl_core::domain::{DEFAULT_USER_AGENT, MOBILE_USER_AGENT};
+use vdl_core::domain::MOBILE_USER_AGENT;
 use vdl_core::http_pool::HttpPool;
 use vdl_core::models::{clean_cookie, VideoInfo};
 
@@ -546,28 +546,100 @@ fn build_video_info(item: &Value, fallback_id: &str) -> Result<VideoInfo, String
     })
 }
 
+fn cookie_has_ttwid(cookie: &str) -> bool {
+    cookie.split(';').any(|kv| {
+        kv.trim()
+            .split_once('=')
+            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("ttwid") && !v.trim().is_empty())
+    })
+}
+
+async fn resolve_douyin_target(
+    pool: &HttpPool,
+    url: &str,
+    auth_cookie: Option<&str>,
+) -> (String, String) {
+    if parse_douyin_ids(url).is_some() {
+        return (url.to_string(), String::new());
+    }
+    let Ok(nr_client) = pool.no_redirect_client_for(url) else {
+        return (url.to_string(), String::new());
+    };
+    let mut cur = url.to_string();
+    for _ in 0..6 {
+        let mut req = nr_client
+            .get(&cur)
+            .header("User-Agent", MOBILE_USER_AGENT)
+            .header("Referer", "https://www.douyin.com/")
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .timeout(Duration::from_secs(10));
+        if let Some(ck) = auth_cookie {
+            req = req.header("Cookie", ck);
+        }
+        let Ok(resp) = req.send().await else {
+            break;
+        };
+        if resp.status().is_redirection() {
+            if let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Ok(base) = Url::parse(&cur) {
+                    if let Ok(joined) = base.join(loc) {
+                        cur = joined.to_string();
+                        if parse_douyin_ids(&cur).is_some() {
+                            return (cur, String::new());
+                        }
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        let final_url = resp.url().to_string();
+        let html = resp.text().await.unwrap_or_default();
+        return (final_url, html);
+    }
+    (cur, String::new())
+}
+
+async fn fetch_share_page_item(
+    client: &reqwest::Client,
+    kind: &str,
+    aweme_id: &str,
+    auth_cookie: Option<&str>,
+) -> Option<VideoInfo> {
+    let share_url = format!(
+        "https://www.iesdouyin.com/share/{kind}/{aweme_id}/?from=web_code_link&from_ssr=1"
+    );
+    let mut sreq = client
+        .get(&share_url)
+        .header("User-Agent", MOBILE_USER_AGENT)
+        .header("Referer", "https://www.douyin.com/")
+        .timeout(Duration::from_secs(10));
+    if let Some(ck) = auth_cookie {
+        sreq = sreq.header("Cookie", ck);
+    }
+    let resp = sreq.send().await.ok()?;
+    let html = resp.text().await.ok()?;
+    let data = extract_page_json(&html)?;
+    let item = find_douyin_item(&data, 0)?;
+    build_video_info(item, aweme_id).ok()
+}
+
 pub async fn parse_douyin_fast(pool: &HttpPool, url: &str, cookie: &str) -> Result<VideoInfo, String> {
     let client = pool.client_for(url).map_err(|e| e.to_string())?;
     let ck = clean_cookie(cookie);
+    // 手动 Cookie 头会覆盖 reqwest CookieJar 中刚拿到的 ttwid；仅当用户显式携带 ttwid 时才附带，
+    // 否则交由会话 CookieStore 自动收集并回传 ttwid，防止 iesdouyin 分享页回传空壳页触发无效重试。
+    let auth_cookie = cookie_has_ttwid(&ck).then_some(ck.as_str());
 
-    // 第 1 步：跟随短链跳转（完整保留 Cookie 罐与查询参数如 from=web_code_link&from_ssr=1）
-    let mut direct_html = String::new();
-    let mut final_url = url.to_string();
-    let mut req = client
-        .get(url)
-        .header("User-Agent", MOBILE_USER_AGENT)
-        .header("Referer", "https://www.douyin.com/")
-        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-        .timeout(Duration::from_secs(15));
-    if !ck.is_empty() {
-        req = req.header("Cookie", &ck);
-    }
-    if let Ok(resp) = req.send().await {
-        final_url = resp.url().to_string();
-        if let Ok(text) = resp.text().await {
-            direct_html = text;
-        }
-    }
+    // 第 1 步：已知 ID 时免跳转；短链仅追踪 Location 响应头，拿到作品 ID 即停
+    let (final_url, direct_html) = resolve_douyin_target(pool, url, auth_cookie).await;
 
     let Some((kind, aweme_id)) = parse_douyin_ids(&final_url) else {
         return Err(format!("未能识别抖音作品 ID: {final_url}"));
@@ -576,7 +648,7 @@ pub async fn parse_douyin_fast(pool: &HttpPool, url: &str, cookie: &str) -> Resu
         return Err("检测到用户主页链接，请在「批量抓拍」页面解析作者作品".into());
     }
 
-    // 第 2 步：先检查跳转落地页本身是否已有完整作品 JSON（实测很多短链第一次跳转页直接含 _ROUTER_DATA）
+    // 第 2 步：若未走 Location 跳转且直出正文已含完整作品 JSON，直接解析返回
     if !direct_html.is_empty() {
         if let Some(data) = extract_page_json(&direct_html) {
             if let Some(item) = find_douyin_item(&data, 0) {
@@ -587,78 +659,15 @@ pub async fn parse_douyin_fast(pool: &HttpPool, url: &str, cookie: &str) -> Resu
         }
     }
 
-    // 第 3 步：按顺序尝试分享页（带 ttwid Cookie 重试 2 轮 × video/note）
-    let page_order = if kind == "note" { ["note", "video"] } else { ["video", "note"] };
-    for attempt in 0..2 {
-        for p in page_order {
-            let share_url = format!("https://www.iesdouyin.com/share/{p}/{aweme_id}/?from=web_code_link&from_ssr=1");
-            let mut sreq = client
-                .get(&share_url)
-                .header("User-Agent", MOBILE_USER_AGENT)
-                .header("Referer", "https://www.douyin.com/")
-                .timeout(Duration::from_secs(12));
-            if !ck.is_empty() {
-                sreq = sreq.header("Cookie", &ck);
-            }
-            if let Ok(resp) = sreq.send().await {
-                if let Ok(html) = resp.text().await {
-                    if let Some(data) = extract_page_json(&html) {
-                        if let Some(item) = find_douyin_item(&data, 0) {
-                            if let Ok(info) = build_video_info(item, &aweme_id) {
-                                return Ok(info);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+    // 第 3 步：优先请求已判明的 kind 分享页（最多重试 1 次供 CookieJar 落盘 ttwid），失败再试对应另一类型 1 次
+    let other_kind = if kind == "note" { "video" } else { "note" };
+    for target_kind in [kind, kind, other_kind] {
+        if let Some(info) = fetch_share_page_item(&client, target_kind, &aweme_id, auth_cookie).await {
+            return Ok(info);
         }
     }
 
-    // 第 4 步：iesdouyin iteminfo JSON 兜底
-    let iteminfo_url = format!("https://www.iesdouyin.com/web/api/v2/aweme/iteminfo/?item_ids={aweme_id}");
-    if let Ok(resp) = client
-        .get(&iteminfo_url)
-        .header("User-Agent", MOBILE_USER_AGENT)
-        .header("Referer", "https://www.iesdouyin.com/")
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-    {
-        if let Ok(val) = resp.json::<Value>().await {
-            if let Some(item) = val["item_list"].as_array().and_then(|a| a.first()) {
-                if let Ok(info) = build_video_info(item, &aweme_id) {
-                    return Ok(info);
-                }
-            }
-        }
-    }
-
-    // 第 5 步：iesdouyin detail 接口兜底
-    let detail_url = format!(
-        "https://www.iesdouyin.com/aweme/v1/aweme/detail/?aweme_id={aweme_id}&aid=1128&version_name=23.5.0&device_platform=android&os_version=2333"
-    );
-    let mut dreq = client
-        .get(&detail_url)
-        .header("User-Agent", DEFAULT_USER_AGENT)
-        .header("Referer", "https://www.douyin.com/")
-        .timeout(Duration::from_secs(10));
-    if !ck.is_empty() {
-        dreq = dreq.header("Cookie", &ck);
-    }
-    if let Ok(resp) = dreq.send().await {
-        if let Ok(val) = resp.json::<Value>().await {
-            if let Some(item) = val.get("aweme_detail") {
-                if let Ok(info) = build_video_info(item, &aweme_id) {
-                    return Ok(info);
-                }
-            }
-        }
-    }
-
-    Err("抖音分享页与匿名 API 均未返回作品数据（可能命中风控）".into())
+    Err("抖音分享页未返回作品数据（可能命中风控）".into())
 }
 
 #[cfg(test)]
@@ -735,5 +744,14 @@ mod tests {
         assert_eq!(info.audio_map.get("https://ex/2160_dash.mp4").map(String::as_str), Some("https://ex/720_main.mp4"));
         assert!(!info.audio_upgrade_map.contains_key("https://ex/2160_dash.mp4"));
         assert_eq!(info.backups_of("https://ex/720_main.mp4"), vec!["https://ex/720_bak.mp4"]);
+    }
+
+    #[test]
+    fn cookie_has_ttwid_detects_non_empty_ttwid_only() {
+        assert!(!cookie_has_ttwid(""));
+        assert!(!cookie_has_ttwid("sessionid=abc123; msToken=xyz"));
+        assert!(!cookie_has_ttwid("sessionid=abc123; ttwid=; other=1"));
+        assert!(cookie_has_ttwid("sessionid=abc123; ttwid=1%7Cabc; other=1"));
+        assert!(cookie_has_ttwid("TTWID=val"));
     }
 }

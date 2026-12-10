@@ -73,7 +73,7 @@
   let seq = 1;
   const pending = new Map();
   const state = {
-    version: "2.1.0",
+    version: "2.1.1",
     config: {},
     resolvedTheme: "dark",
     systemTheme: "dark",
@@ -112,6 +112,7 @@
     clipSniffPayload: null,
     clipSniffTimer: null,
     logSeq: 0,
+    logEntries: [],
     logTimer: null,
     logPath: "",
     logDir: "",
@@ -120,7 +121,7 @@
     proxyDesc: "",
     webpQueue: [],
     gifQueue: [],
-    activeJobs: { webp: "", gif: "", frames: "" },
+    activeJobs: { webp: "", gif: "", frames: "", ffmpeg: "" },
     frmMeta: { duration_ms: 0, fps: 30, in_ms: 0, out_ms: 0, view_in: 0, view_out: 0, activeHandle: "out", pos_ms: 0, dragging: null, stopAtOut: false },
     fpState: { files: [], fps: 24, idx: 0, timer: null, outDir: "" }
   };
@@ -150,8 +151,19 @@
       onToolDoneEvent(msg);
     } else if (msg.type === "clipboard_link") {
       onClipboardLinkEvent(msg);
+    } else if (msg.type === "ffmpeg_ready") {
+      onFfmpegReadyEvent(msg);
     }
   };
+
+  function onFfmpegReadyEvent(msg) {
+    const p = String(msg?.ffmpeg_path || "").trim();
+    if (!p) return;
+    state.ffmpegPath = p;
+    const desc = document.getElementById("ffmpegPathDesc");
+    if (desc) desc.textContent = `已就绪：${p}`;
+    updateRailTelemetry();
+  }
 
   function suppressSelfCopy(text, dedupKey = "") {
     const raw = String(text || "").trim();
@@ -537,6 +549,27 @@
     return { body: cleaned || text, tags };
   }
 
+  /**
+   * 消除原生 <video controls> 点击画面约 300ms 的双击判别延迟，同时屏蔽画面双击放大全屏：
+   * 底部控制栏按钮在 Chromium Shadow DOM 内独立消费点击事件，
+   * 冒泡到 video 的 click/dblclick 仅来自画面区域，preventDefault() 可阻断延时等待与双击全屏。
+   */
+  function bindInstantNativeVideoToggle(videoEl) {
+    if (!videoEl || videoEl.dataset.instantClickBound === "1") return;
+    videoEl.dataset.instantClickBound = "1";
+    videoEl.addEventListener("click", (e) => {
+      if (e.button !== 0 || e.defaultPrevented) return;
+      if (!videoEl.currentSrc && !videoEl.src) return;
+      e.preventDefault();
+      if (videoEl.paused) videoEl.play().catch(() => {});
+      else videoEl.pause();
+    });
+    videoEl.addEventListener("dblclick", (e) => {
+      if (!videoEl.currentSrc && !videoEl.src) return;
+      e.preventDefault();
+    });
+  }
+
   function bindDashAudioSync(videoEl, audioUrl) {
     const audioEl = document.getElementById("previewAudio");
     stopHomePreviewAudio();
@@ -769,6 +802,7 @@
       video.controls = true;
       video.preload = "metadata";
       video.loop = !!state.videoLoop;
+      bindInstantNativeVideoToggle(video);
       stage.appendChild(video);
       document.getElementById("btnPreviewLoop").style.display = "inline-block";
       applyVideoLoopUi();
@@ -1325,6 +1359,55 @@
 
   let _logPolling = false;
   let _lastRenderedSeq = 0;
+
+  function isLogDrawerOpen(id) {
+    const el = document.getElementById(id);
+    return !!(el && el.style.display !== "none");
+  }
+
+  function createLogLineEl(item) {
+    const line = document.createElement("div");
+    line.textContent = item.text;
+    if (item.level === "ERROR") line.style.color = "var(--danger)";
+    else if (item.level === "WARNING") line.style.color = "var(--warning)";
+    return line;
+  }
+
+  function matchFfmpegFilter(item) {
+    const only = document.getElementById("chkFfmpegLogOnly");
+    if (!only || !only.checked) return true;
+    return String(item.text || "").toLowerCase().includes("[ffmpeg]");
+  }
+
+  function appendLogItemsToBox(boxId, items, filterFn) {
+    const box = document.getElementById(boxId);
+    if (!box || !items.length) return;
+    let added = false;
+    items.forEach(item => {
+      if (filterFn && !filterFn(item)) return;
+      box.appendChild(createLogLineEl(item));
+      added = true;
+    });
+    if (added) box.scrollTop = box.scrollHeight;
+  }
+
+  function rebuildLogBox(boxId, filterFn) {
+    const box = document.getElementById(boxId);
+    if (!box) return;
+    box.innerHTML = "";
+    appendLogItemsToBox(boxId, state.logEntries, filterFn);
+  }
+
+  function syncLogPollingTimer() {
+    const needPoll = isLogDrawerOpen("logDrawer") || isLogDrawerOpen("ffmpegLogDrawer") || !!state.activeJobs.ffmpeg;
+    if (needPoll && !state.logTimer) {
+      state.logTimer = setInterval(pollLogs, 700);
+    } else if (!needPoll && state.logTimer) {
+      clearInterval(state.logTimer);
+      state.logTimer = null;
+    }
+  }
+
   async function pollLogs() {
     if (_logPolling) return;
     _logPolling = true;
@@ -1332,21 +1415,39 @@
       const r = await rpc("logs.since", { seq: state.logSeq });
       state.logSeq = r.seq || state.logSeq;
       if (r.lines?.length) {
-        const box = document.getElementById("logBox");
+        const fresh = [];
         r.lines.forEach(item => {
           if (item.seq <= _lastRenderedSeq) return;
           _lastRenderedSeq = item.seq;
-          const line = document.createElement("div");
-          line.textContent = item.text;
-          if (item.level === "ERROR") line.style.color = "var(--danger)";
-          else if (item.level === "WARNING") line.style.color = "var(--warning)";
-          box.appendChild(line);
+          state.logEntries.push(item);
+          fresh.push(item);
         });
-        box.scrollTop = box.scrollHeight;
+        if (state.logEntries.length > 500) {
+          state.logEntries.splice(0, state.logEntries.length - 500);
+        }
+        if (fresh.length) {
+          appendLogItemsToBox("logBox", fresh, null);
+          appendLogItemsToBox("ffmpegLogBox", fresh, matchFfmpegFilter);
+        }
       }
     } catch {}
     finally { _logPolling = false; }
   }
+
+  async function copyLogTextFrom(boxId) {
+    const box = document.getElementById(boxId);
+    const txt = box ? box.innerText.trim() : "";
+    if (!txt) return toast("当前暂无可复制的日志");
+    suppressSelfCopy(txt);
+    await navigator.clipboard.writeText(txt);
+    toast("日志已复制");
+  }
+
+  function openAppLogFile() {
+    if (state.logPath) rpc("system.open", { target: state.logPath, open_file: true });
+    else toast("日志文件尚不存在");
+  }
+
   document.getElementById("btnToggleLog").onclick = async () => {
     const btn = document.getElementById("btnToggleLog");
     const dr = document.getElementById("logDrawer");
@@ -1354,30 +1455,21 @@
     dr.style.display = open ? "block" : "none";
     btn.classList.toggle("btn-primary", open);
     if (open) {
+      rebuildLogBox("logBox", null);
       await pollLogs();
       dr.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      if (!state.logTimer) state.logTimer = setInterval(pollLogs, 700);
-    } else {
-      clearInterval(state.logTimer);
-      state.logTimer = null;
     }
+    syncLogPollingTimer();
   };
   document.getElementById("btnClearLogs").onclick = async () => {
     await rpc("logs.clear");
+    state.logEntries = [];
     document.getElementById("logBox").innerHTML = "";
+    document.getElementById("ffmpegLogBox").innerHTML = "";
     toast("已清空当前显示日志（历史记录仍保存在 app.log）");
   };
-  document.getElementById("btnCopyLogs").onclick = async () => {
-    const txt = document.getElementById("logBox").innerText.trim();
-    if (!txt) return toast("当前暂无可复制的日志");
-    suppressSelfCopy(txt);
-    await navigator.clipboard.writeText(txt);
-    toast("日志已复制");
-  };
-  document.getElementById("btnOpenLogFile").onclick = () => {
-    if (state.logPath) rpc("system.open", { target: state.logPath, open_file: true });
-    else toast("日志文件尚不存在");
-  };
+  document.getElementById("btnCopyLogs").onclick = () => copyLogTextFrom("logBox");
+  document.getElementById("btnOpenLogFile").onclick = openAppLogFile;
 
   // ==================== 4. 本地视频库 & 全功能播放器 ====================
   const vidEl = document.getElementById("localVideoPlayer");
@@ -2209,6 +2301,7 @@
     st.innerHTML = "";
     if (isVideo) {
       const v = document.createElement("video"); v.controls = true; v.autoplay = true; v.src = url;
+      bindInstantNativeVideoToggle(v);
       st.appendChild(v);
     } else {
       const im = document.createElement("img"); im.src = url;
@@ -2243,6 +2336,7 @@
 
   // ---- C: 导出原始帧（真实视频 + Canvas RangeSlider + FrameSequencePlayer） ----
   const frmVid = document.getElementById("frmSrcVideo");
+  bindInstantNativeVideoToggle(frmVid);
   const sliderCanvas = document.getElementById("rangeSliderCanvas");
   const RS_PAD = 14;
 
@@ -2592,6 +2686,12 @@
     } else if (ev.job_id === state.activeJobs.frames) {
       document.getElementById("frmProgressFill").style.width = `${pct}%`;
       document.getElementById("frmProgressText").textContent = ev.message || "导帧中...";
+    } else if (ev.job_id === state.activeJobs.ffmpeg) {
+      const wrap = document.getElementById("ffmpegProgressWrap");
+      wrap.style.display = "block";
+      wrap.className = "ffmpeg-progress-wrap is-run";
+      document.getElementById("ffmpegProgressFill").style.width = `${ev.total > 0 ? pct : 12}%`;
+      document.getElementById("ffmpegProgressText").textContent = ev.message || "下载中...";
     }
   }
 
@@ -2637,6 +2737,31 @@
         document.getElementById("btnFrmOpenOut").style.display = "inline-block";
         document.getElementById("btnFrmReopenPlayer").style.display = "inline-block";
         openFrameSequencePlayer(ev.data);
+      }
+    } else if (ev.tool === "download_ffmpeg") {
+      state.activeJobs.ffmpeg = "";
+      document.getElementById("btnDownloadFfmpeg").disabled = false;
+      document.getElementById("btnCancelFfmpeg").style.display = "none";
+      const wrap = document.getElementById("ffmpegProgressWrap");
+      const fill = document.getElementById("ffmpegProgressFill");
+      const txt = document.getElementById("ffmpegProgressText");
+      pollLogs();
+      syncLogPollingTimer();
+      if (!ev.ok) {
+        wrap.style.display = "block";
+        wrap.className = "ffmpeg-progress-wrap is-err";
+        txt.textContent = ev.error || "下载失败";
+        document.getElementById("ffmpegPathDesc").textContent = ev.error || "下载失败";
+        toast(ev.error || "下载失败");
+      } else {
+        wrap.style.display = "block";
+        wrap.className = "ffmpeg-progress-wrap is-done";
+        fill.style.width = "100%";
+        state.ffmpegPath = ev.data?.ffmpeg_path || state.ffmpegPath;
+        document.getElementById("ffmpegPathDesc").textContent = `已就绪：${state.ffmpegPath}`;
+        txt.textContent = "FFmpeg 安装完成（可点击「查看日志」查看镜像速率与耗时记录）";
+        updateRailTelemetry();
+        toast("FFmpeg 安装完成");
       }
     }
   }
@@ -2817,20 +2942,59 @@
     updateRailTelemetry();
     toast("代理探活完成");
   };
-  document.getElementById("btnDownloadFfmpeg").onclick = async (e) => {
-    e.target.disabled = true;
-    document.getElementById("ffmpegPathDesc").textContent = "正在下载并解压 ffmpeg 组件...";
+  document.getElementById("btnDownloadFfmpeg").onclick = async () => {
+    const dlBtn = document.getElementById("btnDownloadFfmpeg");
+    const cancelBtn = document.getElementById("btnCancelFfmpeg");
+    const wrap = document.getElementById("ffmpegProgressWrap");
+    const fill = document.getElementById("ffmpegProgressFill");
+    const txt = document.getElementById("ffmpegProgressText");
+    dlBtn.disabled = true;
+    cancelBtn.style.display = "inline-flex";
+    wrap.style.display = "block";
+    wrap.className = "ffmpeg-progress-wrap is-run";
+    fill.style.width = "8%";
+    txt.textContent = "正在启动下载任务...";
+    document.getElementById("ffmpegPathDesc").textContent = "正在后台下载并解压 ffmpeg 组件...";
     try {
-      const r = await rpc("settings.download_ffmpeg");
-      state.ffmpegPath = r.ffmpeg_path || state.ffmpegPath;
-      document.getElementById("ffmpegPathDesc").textContent = `已就绪：${r.ffmpeg_path}`;
-      updateRailTelemetry();
-      toast("FFmpeg 安装完成");
+      const r = await rpc("tools.start", { tool: "download_ffmpeg" });
+      state.activeJobs.ffmpeg = r.job_id;
+      await pollLogs();
+      syncLogPollingTimer();
     } catch (err) {
+      state.activeJobs.ffmpeg = "";
+      dlBtn.disabled = false;
+      cancelBtn.style.display = "none";
+      wrap.className = "ffmpeg-progress-wrap is-err";
+      txt.textContent = err.message;
       document.getElementById("ffmpegPathDesc").textContent = err.message;
       toast(err.message);
-    } finally { e.target.disabled = false; }
+      syncLogPollingTimer();
+    }
   };
+  document.getElementById("btnCancelFfmpeg").onclick = async () => {
+    if (!state.activeJobs.ffmpeg) return;
+    document.getElementById("ffmpegProgressText").textContent = "正在取消下载...";
+    await rpc("tools.cancel", { job_id: state.activeJobs.ffmpeg });
+  };
+  document.getElementById("btnToggleFfmpegLog").onclick = async () => {
+    const btn = document.getElementById("btnToggleFfmpegLog");
+    const dr = document.getElementById("ffmpegLogDrawer");
+    const open = dr.style.display === "none";
+    dr.style.display = open ? "block" : "none";
+    btn.classList.toggle("btn-primary", open);
+    if (open) {
+      rebuildLogBox("ffmpegLogBox", matchFfmpegFilter);
+      await pollLogs();
+      dr.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    syncLogPollingTimer();
+  };
+  document.getElementById("chkFfmpegLogOnly").onchange = () => {
+    rebuildLogBox("ffmpegLogBox", matchFfmpegFilter);
+  };
+  document.getElementById("btnCopyFfmpegLogs").onclick = () => copyLogTextFrom("ffmpegLogBox");
+  document.getElementById("btnOpenFfmpegLogFile").onclick = openAppLogFile;
+  document.getElementById("btnOpenAboutLogFile").onclick = openAppLogFile;
   document.querySelectorAll(".btn-open-tool").forEach(btn => {
     btn.onclick = () => { switchPage("tools"); switchToolTab(btn.dataset.tool); };
   });
@@ -2843,7 +3007,7 @@
   // ==================== 启动初始化 ====================
   initAccentSwatches();
   rpc("app.init").then(data => {
-    state.version = data.version || "2.1.0";
+    state.version = data.version || "2.1.1";
     state.config = data.config || {};
     state.systemTheme = data.system_theme || "dark";
     state.resolvedTheme = data.resolved_theme || "dark";

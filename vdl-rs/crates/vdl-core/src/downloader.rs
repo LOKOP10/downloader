@@ -1,8 +1,10 @@
 //! 异步任务调度管理器（多并发队列 + 候选源降级 + DASH 合并 + 实时进度广播 + 剪贴板）。
 use crate::http_pool::HttpPool;
-use crate::media_tools::{find_ffmpeg, mp4_to_gif, mux_video_audio};
+use crate::media_tools::{find_ffmpeg, mp4_to_gif_advanced, mux_video_audio, Mp4ToGifOptions};
 use crate::models::{DownloadTaskInfo, TaskStatus};
-use crate::transport::{download_to_file, prepare_target_path, TransportError};
+use crate::transport::{
+    cleanup_temp_artifacts, download_to_file, prepare_target_path, temp_mux_path, TransportError,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -502,18 +504,19 @@ impl DownloadManager {
                                 t.status = TaskStatus::Merging;
                                 t.speed = 0.0;
                             });
-                            let v_src = video_dest.clone();
-                            let a_src = audio_dest.clone();
-                            let dst = clean_target.clone();
-                            let mux_res = tokio::task::spawn_blocking(move || {
-                                let r = mux_video_audio(&ffmpeg, &v_src, &a_src, &dst);
-                                let _ = fs::remove_file(&v_src);
-                                let _ = fs::remove_file(&a_src);
-                                r
-                            })
+                            if let Err(e) = mux_atomic(
+                                ffmpeg,
+                                video_dest.clone(),
+                                audio_dest.clone(),
+                                clean_target.clone(),
+                                true,
+                                cancel.clone(),
+                            )
                             .await
-                            .map_err(|e| format!("合并线程异常: {e}"))?;
-                            mux_res?;
+                            {
+                                cleanup_temp_artifacts(&clean_target);
+                                return Err(e);
+                            }
                             let final_sz = fs::metadata(&clean_target)
                                 .map(|m| m.len())
                                 .unwrap_or(v_bytes);
@@ -523,6 +526,7 @@ impl DownloadManager {
                         if let Some(ffmpeg) = upgrade_ffmpeg.clone() {
                             if cancel.load(Ordering::Relaxed) {
                                 let _ = fs::remove_file(&video_dest);
+                                cleanup_temp_artifacts(&clean_target);
                                 return Err("下载已取消".into());
                             }
                             self.mutate_task_for_gen(task_id, run_gen, |t| {
@@ -543,21 +547,20 @@ impl DownloadManager {
                                 .await
                             {
                                 Ok(()) => {
-                                    let v_src = video_dest.clone();
-                                    let a_src = audio_dest.clone();
-                                    let dst = clean_target.clone();
-                                    let mux_res = tokio::task::spawn_blocking(move || {
-                                        let r = mux_video_audio(&ffmpeg, &v_src, &a_src, &dst);
-                                        let _ = fs::remove_file(&a_src);
-                                        r
-                                    })
-                                    .await
-                                    .map_err(|e| format!("合并线程异常: {e}"))
-                                    .and_then(|inner| inner);
+                                    let mux_res = mux_atomic(
+                                        ffmpeg,
+                                        video_dest.clone(),
+                                        audio_dest.clone(),
+                                        clean_target.clone(),
+                                        false,
+                                        cancel.clone(),
+                                    )
+                                    .await;
 
                                     match mux_res {
                                         Ok(()) => {
                                             let _ = fs::remove_file(&video_dest);
+                                            cleanup_temp_artifacts(&clean_target);
                                             let final_sz = fs::metadata(&clean_target)
                                                 .map(|m| m.len())
                                                 .unwrap_or(v_bytes);
@@ -569,13 +572,24 @@ impl DownloadManager {
                                             );
                                             return Ok(final_sz);
                                         }
+                                        Err(_) if cancel.load(Ordering::Relaxed) => {
+                                            let _ = fs::remove_file(&video_dest);
+                                            cleanup_temp_artifacts(&clean_target);
+                                            return Err("下载已取消".into());
+                                        }
                                         Err(e) => {
+                                            if cancel.load(Ordering::Relaxed) {
+                                                let _ = fs::remove_file(&video_dest);
+                                                cleanup_temp_artifacts(&clean_target);
+                                                return Err("下载已取消".into());
+                                            }
                                             crate::applog::warn(
                                                 "download",
                                                 format!("高音质轨重封装失败 {task_id}（已保留原视频轨）: {e}"),
                                             );
                                             replace_file_from_temp(&video_dest, &clean_target)
                                                 .map_err(|ioe| format!("还原原视频失败: {ioe}"))?;
+                                            cleanup_temp_artifacts(&clean_target);
                                             return Ok(v_bytes);
                                         }
                                     }
@@ -583,30 +597,65 @@ impl DownloadManager {
                                 Err(TransportError::Cancelled) => {
                                     let _ = fs::remove_file(&video_dest);
                                     let _ = fs::remove_file(&audio_dest);
+                                    cleanup_temp_artifacts(&clean_target);
                                     return Err("下载已取消".into());
                                 }
                                 Err(e) => {
                                     let _ = fs::remove_file(&audio_dest);
+                                    if cancel.load(Ordering::Relaxed) {
+                                        let _ = fs::remove_file(&video_dest);
+                                        cleanup_temp_artifacts(&clean_target);
+                                        return Err("下载已取消".into());
+                                    }
                                     crate::applog::warn(
                                         "download",
                                         format!("高音质伴音拉取失败 {task_id}（已保留原视频轨）: {e}"),
                                     );
                                     replace_file_from_temp(&video_dest, &clean_target)
                                         .map_err(|ioe| format!("还原原视频失败: {ioe}"))?;
+                                    cleanup_temp_artifacts(&clean_target);
                                     return Ok(v_bytes);
                                 }
                             }
                         }
 
                         if req.convert_to_gif {
+                            if cancel.load(Ordering::Relaxed) {
+                                let _ = fs::remove_file(&clean_target);
+                                if let Some(ref gp) = req.gif_path {
+                                    let _ = fs::remove_file(gp);
+                                }
+                                cleanup_temp_artifacts(&clean_target);
+                                return Err("下载已取消".into());
+                            }
                             if let (Some(ffmpeg), Some(gif_p)) =
                                 (find_ffmpeg(&self.base_dir), req.gif_path.clone())
                             {
                                 let src = clean_target.clone();
+                                let gif_out = gif_p.clone();
+                                let cancel_c = cancel.clone();
+                                let opts = Mp4ToGifOptions {
+                                    width: Some(540),
+                                    overwrite: true,
+                                    ..Default::default()
+                                };
                                 let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = mp4_to_gif(&ffmpeg, &src, &gif_p, 0.0, 0.0, 15, 540);
+                                    let _ = mp4_to_gif_advanced(
+                                        &ffmpeg,
+                                        &src,
+                                        &gif_out,
+                                        &opts,
+                                        Some(&cancel_c),
+                                        |_, _, _| {},
+                                    );
                                 })
                                 .await;
+                                if cancel.load(Ordering::Relaxed) {
+                                    let _ = fs::remove_file(&clean_target);
+                                    let _ = fs::remove_file(&gif_p);
+                                    cleanup_temp_artifacts(&clean_target);
+                                    return Err("下载已取消".into());
+                                }
                             }
                         }
                         return Ok(v_bytes);
@@ -641,6 +690,52 @@ impl DownloadManager {
         }
         Err(last_err)
     }
+}
+
+async fn mux_atomic(
+    ffmpeg: PathBuf,
+    v_src: PathBuf,
+    a_src: PathBuf,
+    dst: PathBuf,
+    remove_video: bool,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mux_part = temp_mux_path(&dst);
+    tokio::task::spawn_blocking(move || {
+        struct MuxTempGuard {
+            v_src: PathBuf,
+            a_src: PathBuf,
+            mux_part: PathBuf,
+            remove_video: bool,
+        }
+        impl Drop for MuxTempGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.a_src);
+                let _ = fs::remove_file(&self.mux_part);
+                if self.remove_video {
+                    let _ = fs::remove_file(&self.v_src);
+                }
+            }
+        }
+        let guard = MuxTempGuard {
+            v_src,
+            a_src,
+            mux_part,
+            remove_video,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err("下载已取消".to_string());
+        }
+        mux_video_audio(&ffmpeg, &guard.v_src, &guard.a_src, &guard.mux_part)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("下载已取消".to_string());
+        }
+        replace_file_from_temp(&guard.mux_part, &dst)
+            .map_err(|e| format!("提交合并结果失败: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("合并线程异常: {e}"))?
 }
 
 fn replace_file_from_temp(src: &Path, dst: &Path) -> std::io::Result<()> {

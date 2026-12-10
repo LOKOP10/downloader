@@ -74,6 +74,21 @@ impl SiteContext {
         }
     }
 
+    pub fn has_douyin_direct_api_creds(&self) -> bool {
+        let has_uifid = self.cookie.split(';').any(|kv| {
+            kv.trim().split_once('=').is_some_and(|(k, v)| {
+                let low = k.trim().to_ascii_lowercase();
+                matches!(low.as_str(), "uifid" | "uifid_temp" | "uifidtemp")
+                    && !v.trim().is_empty()
+            })
+        });
+        has_uifid
+            || self
+                .dy_profile_dir
+                .join(".cookie_cache_douyin_com.json")
+                .is_file()
+    }
+
     pub fn to_sidecar_json(&self) -> serde_json::Value {
         serde_json::json!({
             "cookie": self.cookie,
@@ -260,6 +275,33 @@ pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Resu
     let platform = detect_platform(text)?;
     let url_opt = extract_first_url(text);
 
+    // 抖音已缓存 uifid/网页签名凭证时直接走 Sidecar dyapi（纯 HTTP/2 一次性返回全量清晰度与音质信息），
+    // 跳过无签名分享页预试与二次增强的冗余往返。
+    let mut sidecar_direct_err: Option<String> = None;
+    if platform == Platform::Douyin && ctx.has_douyin_direct_api_creds() {
+        match sidecar::parse_via_python_sidecar(&ctx.base_dir, text, ctx.to_sidecar_json()).await {
+            Ok(info) => {
+                vdl_core::applog::info(
+                    "parse",
+                    format!(
+                        "抖音签名直连解析成功 {}「{}」| 画质 {} 档",
+                        info.source,
+                        info.title.chars().take(40).collect::<String>(),
+                        info.quality_options.len()
+                    ),
+                );
+                return Ok(info);
+            }
+            Err(sc_err) => {
+                vdl_core::applog::warn(
+                    "parse",
+                    format!("抖音签名直连未命中（{sc_err}），切回原生快路径…"),
+                );
+                sidecar_direct_err = Some(sc_err);
+            }
+        }
+    }
+
     let fast_res = match platform {
         Platform::Bilibili => {
             let u = url_opt.as_deref().unwrap_or(text);
@@ -295,11 +337,12 @@ pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Resu
 
     match fast_res {
         Ok(info) => {
-            // 抖音兜底页偶尔只下发 1 条低画质单链；若有登录 Cookie 或 Edge 缓存则平滑调用 Sidecar dyapi 补全高画质
-            if platform == Platform::Douyin
+            // 若上面尚未尝试签名直连、且存在 uifid 缓存时才做单档增强，避免无缓存时阻塞启动浏览器
+            if sidecar_direct_err.is_none()
+                && platform == Platform::Douyin
                 && !info.is_image
                 && info.quality_options.len() <= 1
-                && (!ctx.cookie.trim().is_empty() || ctx.dy_profile_dir.is_dir())
+                && ctx.has_douyin_direct_api_creds()
             {
                 if let Ok(rich) = sidecar::parse_via_python_sidecar(
                     &ctx.base_dir,
@@ -334,6 +377,11 @@ pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Resu
             Ok(info)
         }
         Err(native_err) => {
+            if let Some(sc_err) = sidecar_direct_err {
+                let msg = format!("{native_err}（兜底提示：{sc_err}）");
+                vdl_core::applog::error("parse", &msg);
+                return Err(msg);
+            }
             vdl_core::applog::warn(
                 "parse",
                 format!("原生快路径未命中（{native_err}），切入 Sidecar 引擎解析…"),
@@ -402,5 +450,28 @@ mod tests {
         assert!(extract_sniffable_link("https://www.douyin.com/video.mp4?a=1").is_none());
         assert!(extract_sniffable_link("https://example.com/watch?v=1").is_none());
         assert!(extract_sniffable_link(&"a".repeat(2050)).is_none());
+    }
+
+    #[test]
+    fn douyin_direct_api_creds_checks_uifid_and_cookie_cache() {
+        let mut ctx = SiteContext::default();
+        assert!(!ctx.has_douyin_direct_api_creds());
+
+        ctx.cookie = "sessionid=only_session".into();
+        assert!(!ctx.has_douyin_direct_api_creds());
+
+        ctx.cookie = "sessionid=abc; UIFID_TEMP=v2_token".into();
+        assert!(ctx.has_douyin_direct_api_creds());
+
+        ctx.cookie.clear();
+        let tmp = std::env::temp_dir().join(format!("vdl_dy_creds_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        ctx.dy_profile_dir = tmp.clone();
+        assert!(!ctx.has_douyin_direct_api_creds());
+
+        std::fs::write(tmp.join(".cookie_cache_douyin_com.json"), "{}").unwrap();
+        assert!(ctx.has_douyin_direct_api_creds());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

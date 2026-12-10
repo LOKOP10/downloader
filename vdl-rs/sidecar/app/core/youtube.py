@@ -20,8 +20,9 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
+from .applog import get_logger
 from .models import VideoInfo
 from .parser import ParseError
 
@@ -297,20 +298,28 @@ _ERROR_HINTS = (
     ("this live event has ended", "这场直播已经结束"),
     ("premieres in", "该视频还没开播（首播预告）"),
     ("live event will begin", "该视频还没开播（直播预告）"),
+    ("addondisposecallback", "YouTube 签名解析失败，请更新 yt-dlp / yt-dlp-ejs 解析组件"),
+    ("signature solving failed", "YouTube 签名解析失败，请更新 yt-dlp / yt-dlp-ejs 解析组件"),
+    ("challenge solving failed", "YouTube JS 挑战求解失败，请更新 yt-dlp / yt-dlp-ejs 解析组件"),
+    ("error solving", "YouTube JS 挑战求解失败，请更新 yt-dlp / yt-dlp-ejs 解析组件"),
+    ("nsig", "YouTube 签名解析失败，请更新 yt-dlp / yt-dlp-ejs 解析组件"),
+    ("too many requests", "YouTube 请求过于频繁（429），请稍后或切换节点重试"),
     ("unable to download webpage", "无法访问 YouTube，请确认网络或代理已开启"),
     ("timed out", "访问 YouTube 超时，请确认网络或代理已开启"),
-    ("signature solving failed", "YouTube 签名解析失败，请更新 yt-dlp 解析组件"),
-    ("nsig", "YouTube 签名解析失败，请更新 yt-dlp 解析组件"),
 )
 
 
-def _friendly_error(exc: Exception) -> str:
-    text = str(exc)
-    low = text.lower().replace("\u2019", "'")
+def _friendly_error(exc: Exception,
+                    log_messages: Optional[Sequence[str]] = None) -> str:
+    raw = str(exc)
+    parts = [raw]
+    if log_messages:
+        parts.extend(str(m) for m in log_messages if m)
+    low = "\n".join(parts).lower().replace("\u2019", "'")
     for key, hint in _ERROR_HINTS:
         if key in low:
             return hint
-    return f"YouTube 解析失败：{text[:200]}"
+    return f"YouTube 解析失败：{raw[:200]}"
 
 
 def _prepare_cookie_file(cookie: str = "", profile_dir: str = "") -> Optional[str]:
@@ -409,7 +418,8 @@ def _install_player_js_disk_cache() -> None:
         YoutubeIE._load_player = _cached_load_player
 
 
-def _ydl_options(timeout: int, cookie_file: Optional[str] = None) -> dict:
+def _ydl_options(timeout: int, cookie_file: Optional[str] = None,
+                 logger: Optional[_QuietLogger] = None) -> dict:
     cache_dir = os.path.join(tempfile.gettempdir(), "douyin_dl_ytdlp_cache")
     # 带登录 Cookie 时优先 tv_samsung（实测免 SABR 截断直接给 4K60 DASH 直链），web 兜底
     yt_args: dict = {
@@ -431,7 +441,7 @@ def _ydl_options(timeout: int, cookie_file: Optional[str] = None) -> dict:
         "socket_timeout": max(5, int(timeout or 15)),
         "retries": 2,
         "extractor_retries": 2,
-        "logger": _QuietLogger(),
+        "logger": logger if logger is not None else _QuietLogger(),
     }
     if cookie_file:
         opts["cookiefile"] = cookie_file
@@ -456,6 +466,20 @@ def _reject_unsupported(url: str) -> None:
                          "请打开视频后复制它自己的链接")
 
 
+def _raise_with_diagnostics(exc: Exception, log_messages: Sequence[str],
+                            log_label: str, *, always_friendly: bool) -> None:
+    """结合 yt-dlp 收集到的警告日志判因，避免仅抛出笼统的格式不可用提示。"""
+    if log_messages:
+        hint = _friendly_error(exc, log_messages)
+        if always_friendly or not hint.startswith("YouTube 解析失败："):
+            get_logger("youtube").warning(
+                "%s: %s", log_label, " | ".join(log_messages[-5:]))
+            raise ParseError(hint) from exc
+    if always_friendly:
+        raise ParseError(_friendly_error(exc, log_messages)) from exc
+    raise exc
+
+
 def parse_youtube(url: str, cookie: str = "", profile_dir: str = "",
                   timeout: int = 30) -> VideoInfo:
     """解析一个 YouTube 视频链接（watch / youtu.be / shorts / live 均可）"""
@@ -468,11 +492,14 @@ def parse_youtube(url: str, cookie: str = "", profile_dir: str = "",
 
     _install_player_js_disk_cache()
     cookie_file = _prepare_cookie_file(cookie, profile_dir)
+    ydl_logger = _QuietLogger()
     try:
-        with YoutubeDL(_ydl_options(timeout, cookie_file=cookie_file)) as ydl:
+        opts = _ydl_options(timeout, cookie_file=cookie_file, logger=ydl_logger)
+        with YoutubeDL(opts) as ydl:
             data = ydl.extract_info(url, download=False)
     except DownloadError as e:
-        raise ParseError(_friendly_error(e)) from e
+        _raise_with_diagnostics(
+            e, ydl_logger.messages, "yt-dlp 解析异常日志", always_friendly=True)
     except Exception as e:  # noqa: BLE001 - yt-dlp 内部异常类型很杂
         raise ParseError(f"YouTube 解析失败：{e}") from e
     finally:
@@ -491,4 +518,8 @@ def parse_youtube(url: str, cookie: str = "", profile_dir: str = "",
         raise ParseError("暂不支持 YouTube 直播，请等直播结束或换成普通视频链接")
     if data.get("live_status") in ("is_upcoming", "is_live"):
         raise ParseError("该视频还没开播（直播预告），暂时无法解析")
-    return build_video_info(data)
+    try:
+        return build_video_info(data)
+    except ParseError as e:
+        _raise_with_diagnostics(
+            e, ydl_logger.messages, "yt-dlp 无可用格式日志", always_friendly=False)

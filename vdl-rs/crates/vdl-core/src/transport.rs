@@ -35,11 +35,39 @@ pub const TEMP_PATH_SUFFIXES: &[&str] = &[
     ".vpart",
     ".apart",
     ".mpart",
+    ".vpart.part",
+    ".apart.part",
+    ".mpart.part",
     ".part.meta",
     ".vpart.meta",
     ".apart.meta",
     ".mpart.meta",
 ];
+
+/// 为合并阶段的临时文件构造保留目标容器扩展名的路径（如 `foo.mp4` -> `foo.mp4.mpart.mp4`），
+/// 既可让 FFmpeg 依据扩展名准确识别容器封装格式，又可与正式成品清晰隔离并随清理逻辑一并清除。
+pub fn temp_mux_path(dst: &Path) -> PathBuf {
+    match dst
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(ext) => PathBuf::from(format!("{}.mpart.{ext}", dst.display())),
+        None => PathBuf::from(format!("{}.mpart", dst.display())),
+    }
+}
+
+/// 清理目标文件同前缀关联的全部下载/合并临时碎片。
+pub fn cleanup_temp_artifacts(target: &Path) {
+    let base = target.to_string_lossy();
+    for suffix in TEMP_PATH_SUFFIXES.iter().skip(1) {
+        let p = PathBuf::from(format!("{base}{suffix}"));
+        let _ = fs::remove_file(p);
+    }
+    let mux = temp_mux_path(target);
+    let _ = fs::remove_file(&mux);
+    let _ = fs::remove_file(PathBuf::from(format!("{}.part", mux.display())));
+}
 
 #[derive(Debug, Error)]
 pub enum TransportError {
@@ -78,6 +106,12 @@ pub fn prepare_target_path(save_path: &Path) -> Result<PathBuf, TransportError> 
                 probe.to_string_lossy().into_owned(),
             ));
         }
+    }
+    let mux_probe = temp_mux_path(&abs);
+    if mux_probe.is_dir() {
+        return Err(TransportError::PathOccupiedByDir(
+            mux_probe.to_string_lossy().into_owned(),
+        ));
     }
     Ok(abs)
 }
@@ -302,6 +336,22 @@ where
     let clean_target = prepare_target_path(target_path)?;
     let part_path = PathBuf::from(format!("{}.part", clean_target.display()));
 
+    struct PartFileGuard<'a> {
+        path: &'a Path,
+        keep: bool,
+    }
+    impl Drop for PartFileGuard<'_> {
+        fn drop(&mut self) {
+            if !self.keep {
+                let _ = fs::remove_file(self.path);
+            }
+        }
+    }
+    let mut part_guard = PartFileGuard {
+        path: &part_path,
+        keep: false,
+    };
+
     let conns = connections.clamp(1, 32);
     let probe = if segment_enabled && conns > 1 {
         match probe_total_with_cancel(pool, url, cookie, &cancel).await {
@@ -352,6 +402,7 @@ where
         let _ = fs::remove_file(&clean_target);
     }
     fs::rename(&part_path, &clean_target)?;
+    part_guard.keep = true;
     Ok(total_written)
 }
 
@@ -436,6 +487,9 @@ async fn stream_single_once(
             return Err(TransportError::Cancelled);
         }
         let chunk = chunk_res.map_err(|e| {
+            if cancel.load(Ordering::Relaxed) {
+                return TransportError::Cancelled;
+            }
             pool.health.report_bad(url);
             TransportError::Http(e)
         })?;
@@ -482,13 +536,16 @@ async fn stream_single(
         Ok((got, _)) => Ok(got),
         Err(TransportError::Cancelled) => Err(TransportError::Cancelled),
         Err(first_err) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(TransportError::Cancelled);
+            }
             // 非 HTTP 业务状态/风控错误时，自动切独立 HTTP/1.1 连接通道重试一次
             let is_non_retryable = matches!(
                 &first_err,
                 TransportError::InvalidContent(m)
                     if m.starts_with("HTTP ") || m.starts_with("疑似风控")
             ) || matches!(first_err, TransportError::Io(_));
-            if is_non_retryable || cancel.load(Ordering::Relaxed) {
+            if is_non_retryable {
                 return Err(first_err);
             }
             let h1_client = pool.http1_client_for(url)?;
@@ -587,6 +644,7 @@ async fn stream_segmented(
     let abandon_budget = Arc::new(AtomicUsize::new((connections * 2).max(8)));
     let started = Instant::now();
 
+    let worker_cancel = Arc::new(AtomicBool::new(false));
     let worker_count = connections.min(queue.lock().unwrap().len()).max(1);
     let mut set: JoinSet<Result<(), TransportError>> = JoinSet::new();
 
@@ -600,7 +658,7 @@ async fn stream_segmented(
         let best_bps_bits = best_bps_bits.clone();
         let last_progress_ms = last_progress_ms.clone();
         let abandon_budget = abandon_budget.clone();
-        let cancel = cancel.clone();
+        let cancel = worker_cancel.clone();
         let progress_cb = progress_cb.clone();
 
         set.spawn(async move {
@@ -746,25 +804,47 @@ async fn stream_segmented(
         });
     }
 
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                cancel.store(true, Ordering::Relaxed);
-                set.abort_all();
-                while set.join_next().await.is_some() {}
-                return Err(e);
+    let mut cancel_tick = tokio::time::interval(CANCEL_POLL_INTERVAL);
+    cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    cancel_tick.tick().await;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            worker_cancel.store(true, Ordering::Relaxed);
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+            drop(shared_file);
+            return Err(TransportError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            next = set.join_next() => {
+                let Some(res) = next else {
+                    break;
+                };
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        worker_cancel.store(true, Ordering::Relaxed);
+                        set.abort_all();
+                        while set.join_next().await.is_some() {}
+                        drop(shared_file);
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        worker_cancel.store(true, Ordering::Relaxed);
+                        set.abort_all();
+                        while set.join_next().await.is_some() {}
+                        drop(shared_file);
+                        return Err(TransportError::InvalidContent(format!("任务线程异常: {e}")));
+                    }
+                }
             }
-            Err(e) => {
-                cancel.store(true, Ordering::Relaxed);
-                set.abort_all();
-                while set.join_next().await.is_some() {}
-                return Err(TransportError::InvalidContent(format!("任务线程异常: {e}")));
-            }
+            _ = cancel_tick.tick() => {}
         }
     }
 
     shared_file.sync_all()?;
+    drop(shared_file);
     let final_got = done_bytes.load(Ordering::Relaxed);
     if final_got < total {
         return Err(TransportError::Incomplete {

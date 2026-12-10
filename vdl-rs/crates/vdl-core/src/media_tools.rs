@@ -854,104 +854,436 @@ pub fn probe_video(ffprobe: &Path, source: &Path) -> Result<VideoMeta, String> {
     })
 }
 
-/// 在线下载并解压 ffmpeg/ffprobe 到 `tools/`（对齐 Python `ffmpeg.py`）。
+const DEFAULT_FFMPEG_MIRRORS: &[&str] = &[
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+];
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && parts.last().is_none_or(|p| !p.contains(&msg)) {
+            parts.push(msg);
+        }
+        cur = src.source();
+    }
+    parts.join(" -> ")
+}
+
+fn mirror_label(url: &str) -> String {
+    let host = crate::domain::host_of(url);
+    if host.is_empty() {
+        url.to_string()
+    } else {
+        host
+    }
+}
+
+fn cleanup_download_artifacts(tools_dir: &Path, zip_path: &Path, extract_dir: &Path) {
+    let _ = std::fs::remove_file(zip_path);
+    let _ = std::fs::remove_file(format!("{}.part", zip_path.display()));
+    let _ = std::fs::remove_dir_all(extract_dir);
+    // 清理早期版本遗留的无后缀或临时替换产物
+    for stale in ["ffmpeg.exe.new", "ffprobe.exe.new"] {
+        let _ = std::fs::remove_file(tools_dir.join(stale));
+    }
+}
+
+fn install_binary_safely(src: &Path, dst: &Path) -> Result<(), String> {
+    let tmp = dst.with_extension("exe.new");
+    std::fs::copy(src, &tmp).map_err(|e| format!("写入临时文件 {} 失败: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        if let Err(copy_err) = std::fs::copy(&tmp, dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "替换 {} 失败（可能正被占用）: {e}; {copy_err}",
+                dst.display()
+            ));
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn embed_install_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn has_valid_binary(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+fn extract_ffmpeg_zip_selective_inner(
+    zip_path: &Path,
+    extract_dir: &Path,
+    tools_dir: &Path,
+    overwrite_existing: bool,
+) -> Result<(PathBuf, u64, u64), String> {
+    struct ExtractGuard(PathBuf);
+    impl Drop for ExtractGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _ = std::fs::remove_dir_all(extract_dir);
+    std::fs::create_dir_all(extract_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+    let _extract_guard = ExtractGuard(extract_dir.to_path_buf());
+
+    let out = new_hidden_cmd("tar.exe")
+        .args([
+            "-xf",
+            &zip_path.to_string_lossy(),
+            "-C",
+            &extract_dir.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| format!("启动 tar.exe 解压失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("解压压缩包失败（tar 退出码 {:?}）", out.status.code())
+        } else {
+            format!("解压压缩包失败: {detail}")
+        });
+    }
+
+    let mut found_ffmpeg: Option<PathBuf> = None;
+    let mut found_ffprobe: Option<PathBuf> = None;
+    let mut stack = vec![extract_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.eq_ignore_ascii_case("ffmpeg.exe") {
+                        found_ffmpeg = Some(p);
+                    } else if name.eq_ignore_ascii_case("ffprobe.exe") {
+                        found_ffprobe = Some(p);
+                    }
+                }
+            }
+        }
+    }
+
+    let final_ff = tools_dir.join("ffmpeg.exe");
+    let ff_size = if !overwrite_existing && has_valid_binary(&final_ff) {
+        std::fs::metadata(&final_ff).map(|m| m.len()).unwrap_or(0)
+    } else {
+        let src_ff = found_ffmpeg.ok_or_else(|| "压缩包内未发现 ffmpeg.exe".to_string())?;
+        let sz = std::fs::metadata(&src_ff).map(|m| m.len()).unwrap_or(0);
+        if sz == 0 {
+            return Err("解压出的 ffmpeg.exe 大小为 0 字节".into());
+        }
+        install_binary_safely(&src_ff, &final_ff)?;
+        sz
+    };
+
+    let final_fp = tools_dir.join("ffprobe.exe");
+    let fp_size = if !overwrite_existing && has_valid_binary(&final_fp) {
+        std::fs::metadata(&final_fp).map(|m| m.len()).unwrap_or(0)
+    } else if let Some(src_fp) = found_ffprobe {
+        let sz = std::fs::metadata(&src_fp).map(|m| m.len()).unwrap_or(0);
+        if sz > 0 {
+            install_binary_safely(&src_fp, &final_fp)?;
+            sz
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    Ok((final_ff, ff_size, fp_size))
+}
+
+fn extract_ffmpeg_zip(
+    zip_path: &Path,
+    extract_dir: &Path,
+    tools_dir: &Path,
+) -> Result<(PathBuf, u64, u64), String> {
+    let _guard = embed_install_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    extract_ffmpeg_zip_selective_inner(zip_path, extract_dir, tools_dir, true)
+}
+
+/// 若目标 `tools/` 目录缺少 `ffmpeg.exe` 或 `ffprobe.exe`（含 0 字节损坏文件），
+/// 从编译期内嵌 ZIP 归档中自动解包并仅补齐缺失项；已有有效二进制绝不覆盖。
+/// 返回 `Ok(Some(ffmpeg_path))` 表示本次执行了释出并就绪，`Ok(None)` 表示目标目录已完整无需写入。
+pub fn ensure_ffmpeg_from_zip_bytes(
+    tools_dir: &Path,
+    zip_bytes: &[u8],
+) -> Result<Option<PathBuf>, String> {
+    let _guard = embed_install_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let dst_ff = tools_dir.join("ffmpeg.exe");
+    let dst_fp = tools_dir.join("ffprobe.exe");
+    let has_ff = has_valid_binary(&dst_ff);
+    let has_fp = has_valid_binary(&dst_fp);
+    if has_ff && has_fp {
+        return Ok(None);
+    }
+    if zip_bytes.is_empty() {
+        return Err("内置 FFmpeg 归档为空".into());
+    }
+    std::fs::create_dir_all(tools_dir).map_err(|e| format!("创建 tools 目录失败: {e}"))?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_zip = tools_dir.join(format!("_ffmpeg_embedded_{stamp}.zip"));
+    let tmp_zip_part = tools_dir.join(format!("_ffmpeg_embedded_{stamp}.zip.part"));
+    let extract_dir = tools_dir.join(format!("_embed_extract_{stamp}"));
+
+    struct EmbedGuard(PathBuf, PathBuf, PathBuf, PathBuf);
+    impl Drop for EmbedGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.1);
+            let _ = std::fs::remove_file(&self.2);
+            let _ = std::fs::remove_dir_all(&self.3);
+            for stale in ["ffmpeg.exe.new", "ffprobe.exe.new"] {
+                let _ = std::fs::remove_file(self.0.join(stale));
+            }
+        }
+    }
+    let _cleanup = EmbedGuard(
+        tools_dir.to_path_buf(),
+        tmp_zip.clone(),
+        tmp_zip_part.clone(),
+        extract_dir.clone(),
+    );
+
+    crate::applog::info(
+        "ffmpeg",
+        format!(
+            "检测到本地 tools 缺少组件（ffmpeg={}, ffprobe={}），开始从内置归档自动释出至 {}",
+            has_ff,
+            has_fp,
+            tools_dir.display()
+        ),
+    );
+    let started = std::time::Instant::now();
+    std::fs::write(&tmp_zip_part, zip_bytes)
+        .map_err(|e| format!("写入内置 FFmpeg 缓存失败: {e}"))?;
+    std::fs::rename(&tmp_zip_part, &tmp_zip)
+        .map_err(|e| format!("提交内置 FFmpeg 缓存失败: {e}"))?;
+
+    let (final_ff, ff_size, fp_size) =
+        extract_ffmpeg_zip_selective_inner(&tmp_zip, &extract_dir, tools_dir, false)?;
+    let secs = started.elapsed().as_secs_f64();
+    crate::applog::info(
+        "ffmpeg",
+        format!(
+            "内置 FFmpeg 自动释出就绪（用时 {secs:.2}s）：ffmpeg.exe ({:.1} MB), ffprobe.exe ({:.1} MB) -> {}",
+            ff_size as f64 / (1024.0 * 1024.0),
+            fp_size as f64 / (1024.0 * 1024.0),
+            tools_dir.display()
+        ),
+    );
+    Ok(Some(final_ff))
+}
+
+fn connections_for_mirror(url: &str) -> usize {
+    // 源站 Apache（如 gyan.dev）高并发易限流超时；CDN 镜像可使用 4 并发
+    if url.to_ascii_lowercase().contains("gyan.dev") {
+        2
+    } else {
+        4
+    }
+}
+
+/// 在线并发分段下载并解压 ffmpeg/ffprobe 到 `tools/`（无进度回调兼容入口）。
 pub async fn download_ffmpeg_bundle(
     pool: &crate::http_pool::HttpPool,
     tools_dir: &Path,
 ) -> Result<PathBuf, String> {
-    use futures_util::StreamExt;
-    use std::io::Write;
+    download_ffmpeg_bundle_with_progress(pool, tools_dir, None, |_, _, _, _| {}).await
+}
+
+/// 在线并发分段下载并解压 ffmpeg/ffprobe（支持实时进度推送、取消及详细日志）。
+pub async fn download_ffmpeg_bundle_with_progress<F>(
+    pool: &crate::http_pool::HttpPool,
+    tools_dir: &Path,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(u64, u64, f64, &str) + Send + Sync + 'static,
+{
+    download_ffmpeg_from_mirrors_with_progress(pool, tools_dir, DEFAULT_FFMPEG_MIRRORS, cancel, on_progress)
+        .await
+}
+
+pub async fn download_ffmpeg_from_mirrors(
+    pool: &crate::http_pool::HttpPool,
+    tools_dir: &Path,
+    mirrors: &[&str],
+) -> Result<PathBuf, String> {
+    download_ffmpeg_from_mirrors_with_progress(pool, tools_dir, mirrors, None, |_, _, _, _| {}).await
+}
+
+pub async fn download_ffmpeg_from_mirrors_with_progress<F>(
+    pool: &crate::http_pool::HttpPool,
+    tools_dir: &Path,
+    mirrors: &[&str],
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(u64, u64, f64, &str) + Send + Sync + 'static,
+{
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Arc;
+
     std::fs::create_dir_all(tools_dir).map_err(|e| format!("创建 tools 目录失败: {e}"))?;
-    let mirrors = [
-        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-    ];
     let tmp_zip = tools_dir.join("_ffmpeg_download.zip");
-    let mut last_err = String::from("未知网络错误");
-    for url in mirrors {
-        let Ok(client) = pool.client_for(url) else {
-            continue;
-        };
-        crate::applog::info("ffmpeg", format!("开始下载合并组件：{url}"));
-        let Ok(resp) = client
-            .get(url)
-            .header("User-Agent", "Mozilla/5.0")
-            .timeout(std::time::Duration::from_secs(120))
-            .send()
-            .await
-        else {
-            last_err = format!("下载超时或无法连接: {url}");
-            continue;
-        };
-        if !resp.status().is_success() {
-            last_err = format!("HTTP {}", resp.status().as_u16());
-            continue;
+    let extract_dir = tools_dir.join("_extract_tmp");
+    cleanup_download_artifacts(tools_dir, &tmp_zip, &extract_dir);
+
+    let outer_cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+    let progress_cb = Arc::new(on_progress);
+    let mut errors: Vec<String> = Vec::new();
+    let total_mirrors = mirrors.len();
+
+    for (idx, &url) in mirrors.iter().enumerate() {
+        if outer_cancel.load(Ordering::Relaxed) {
+            crate::applog::warn("ffmpeg", "下载已由用户取消");
+            return Err("下载已取消".into());
         }
-        let Ok(mut file) = std::fs::File::create(&tmp_zip) else {
-            return Err("无法创建临时压缩包".into());
-        };
-        let mut stream = resp.bytes_stream();
-        let mut ok = true;
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(b) => {
-                    if file.write_all(&b).is_err() {
-                        ok = false;
-                        break;
+        cleanup_download_artifacts(tools_dir, &tmp_zip, &extract_dir);
+        let label = mirror_label(url);
+        let conns = connections_for_mirror(url);
+        let conn_msg = format!("正在连接镜像 {}/{total_mirrors}：{label}...", idx + 1);
+        progress_cb(0, 0, 0.0, &conn_msg);
+        crate::applog::info(
+            "ffmpeg",
+            format!("开始下载合并组件 ({}/{total_mirrors} · {label} · {conns}连接): {url}", idx + 1),
+        );
+
+        let last_ui_ms = Arc::new(AtomicU64::new(0));
+        let last_log_secs = Arc::new(AtomicU64::new(0));
+        let started = std::time::Instant::now();
+        let url_label = label.clone();
+        let ui_cb = progress_cb.clone();
+        let dl_res = crate::transport::download_to_file(
+            pool,
+            url,
+            "",
+            &tmp_zip,
+            conns,
+            true,
+            outer_cancel.clone(),
+            move |got, total, bps| {
+                let elapsed = started.elapsed();
+                let ms = elapsed.as_millis() as u64;
+                let prev_ms = last_ui_ms.load(Ordering::Relaxed);
+                let finished = total > 0 && got >= total;
+                if finished
+                    || ms.saturating_sub(prev_ms) >= 180
+                        && last_ui_ms
+                            .compare_exchange(prev_ms, ms, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                {
+                    let mb = got as f64 / (1024.0 * 1024.0);
+                    let speed_mb = bps / (1024.0 * 1024.0);
+                    let stage_msg = if total > 0 {
+                        let total_mb = total as f64 / (1024.0 * 1024.0);
+                        let pct = ((got.saturating_mul(100)) / total).min(100);
+                        format!("{url_label} · {pct}% · {mb:.1}/{total_mb:.1} MB · {speed_mb:.2} MB/s")
+                    } else {
+                        format!("{url_label} · {mb:.1} MB · {speed_mb:.2} MB/s")
+                    };
+                    ui_cb(got, total, bps, &stage_msg);
+                }
+
+                let secs = elapsed.as_secs();
+                let prev_sec = last_log_secs.load(Ordering::Relaxed);
+                if secs >= prev_sec + 2
+                    && last_log_secs
+                        .compare_exchange(prev_sec, secs, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    let mb = got as f64 / (1024.0 * 1024.0);
+                    let speed_mb = bps / (1024.0 * 1024.0);
+                    if total > 0 {
+                        let total_mb = total as f64 / (1024.0 * 1024.0);
+                        let pct = ((got.saturating_mul(100)) / total).min(100);
+                        crate::applog::info(
+                            "ffmpeg",
+                            format!("{url_label} 下载中: {pct}% ({mb:.1}/{total_mb:.1} MB · {speed_mb:.2} MB/s)"),
+                        );
+                    } else {
+                        crate::applog::info(
+                            "ffmpeg",
+                            format!("{url_label} 下载中: {mb:.1} MB ({speed_mb:.2} MB/s)"),
+                        );
                     }
                 }
-                Err(e) => {
-                    last_err = e.to_string();
-                    ok = false;
-                    break;
-                }
+            },
+        )
+        .await;
+
+        let step_res = match dl_res {
+            Ok(zip_bytes) => {
+                let dl_secs = started.elapsed().as_secs_f64();
+                let zip_mb = zip_bytes as f64 / (1024.0 * 1024.0);
+                crate::applog::info(
+                    "ffmpeg",
+                    format!("{label} 下载完成: {zip_mb:.1} MB（用时 {dl_secs:.1}s），开始解压校验..."),
+                );
+                progress_cb(
+                    zip_bytes,
+                    zip_bytes.max(1),
+                    0.0,
+                    &format!("{label} 下载完成（{zip_mb:.1} MB），正在解压并安装 ffmpeg.exe ..."),
+                );
+                extract_ffmpeg_zip(&tmp_zip, &extract_dir, tools_dir)
             }
-        }
-        let _ = file.flush();
-        if !ok {
-            continue;
-        }
-        // 使用 Windows 11 内置 tar.exe 解压出 bin/ffmpeg.exe 与 ffprobe.exe
-        let extract_dir = tools_dir.join("_extract_tmp");
-        let _ = std::fs::remove_dir_all(&extract_dir);
-        let _ = std::fs::create_dir_all(&extract_dir);
-        let status = new_hidden_cmd("tar.exe")
-            .args([
-                "-xf",
-                &tmp_zip.to_string_lossy(),
-                "-C",
-                &extract_dir.to_string_lossy(),
-            ])
-            .status();
-        let _ = std::fs::remove_file(&tmp_zip);
-        if status.is_ok_and(|s| s.success()) {
-            let mut stack = vec![extract_dir.clone()];
-            while let Some(dir) = stack.pop() {
-                if let Ok(rd) = std::fs::read_dir(&dir) {
-                    for ent in rd.flatten() {
-                        let p = ent.path();
-                        if p.is_dir() {
-                            stack.push(p);
-                        } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                            if name.eq_ignore_ascii_case("ffmpeg.exe")
-                                || name.eq_ignore_ascii_case("ffprobe.exe")
-                            {
-                                let _ = std::fs::copy(&p, tools_dir.join(name));
-                            }
-                        }
-                    }
-                }
+            Err(crate::transport::TransportError::Cancelled) if outer_cancel.load(Ordering::Relaxed) => {
+                cleanup_download_artifacts(tools_dir, &tmp_zip, &extract_dir);
+                crate::applog::warn("ffmpeg", "下载已由用户取消");
+                return Err("下载已取消".into());
             }
-            let _ = std::fs::remove_dir_all(&extract_dir);
-            let final_ff = tools_dir.join("ffmpeg.exe");
-            if final_ff.is_file() {
-                crate::applog::info("ffmpeg", format!("安装完成：{}", final_ff.display()));
+            Err(e) => Err(format_error_chain(&e)),
+        };
+        cleanup_download_artifacts(tools_dir, &tmp_zip, &extract_dir);
+
+        match step_res {
+            Ok((final_ff, ff_size, fp_size)) => {
+                let ff_mb = ff_size as f64 / (1024.0 * 1024.0);
+                let fp_note = if fp_size > 0 {
+                    format!("，ffprobe.exe ({:.1} MB)", fp_size as f64 / (1024.0 * 1024.0))
+                } else {
+                    String::new()
+                };
+                crate::applog::info(
+                    "ffmpeg",
+                    format!("安装完成：{} ({ff_mb:.1} MB){fp_note}", final_ff.display()),
+                );
                 return Ok(final_ff);
             }
+            Err(detail) => {
+                crate::applog::warn("ffmpeg", format!("镜像下载/安装失败 ({label}): {detail}"));
+                errors.push(format!("{label}: {detail}"));
+            }
         }
-        last_err = "压缩包内未发现 ffmpeg.exe".into();
     }
-    Err(format!("下载 ffmpeg 失败：{last_err}"))
+
+    let summary = if errors.is_empty() {
+        "未配置可用镜像".to_string()
+    } else {
+        errors.join("；")
+    };
+    crate::applog::error("ffmpeg", format!("下载 ffmpeg 失败：{summary}"));
+    Err(format!("下载 ffmpeg 失败：{summary}"))
 }
 
 #[cfg(test)]
@@ -999,6 +1331,72 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("帧率"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_ffmpeg_from_zip_bytes_extracts_missing_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!("vdl_embed_ff_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("src");
+        let tools_dir = dir.join("tools");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let bundled_ff = b"BUNDLED_FFMPEG_V1";
+        let bundled_fp = b"BUNDLED_FFPROBE_V1";
+        std::fs::write(src_dir.join("ffmpeg.exe"), bundled_ff).unwrap();
+        std::fs::write(src_dir.join("ffprobe.exe"), bundled_fp).unwrap();
+
+        let bundle_zip = dir.join("bundle.zip");
+        let out = new_hidden_cmd("tar.exe")
+            .args([
+                "-a",
+                "-cf",
+                bundle_zip.to_str().unwrap(),
+                "-C",
+                src_dir.to_str().unwrap(),
+                "ffmpeg.exe",
+                "ffprobe.exe",
+            ])
+            .output()
+            .expect("tar.exe 应能生成测试压缩包");
+        assert!(out.status.success(), "tar 打包失败: {:?}", out);
+        let zip_bytes = std::fs::read(&bundle_zip).unwrap();
+
+        // 1. 首次空目录自动释出两者
+        let first = ensure_ffmpeg_from_zip_bytes(&tools_dir, &zip_bytes).unwrap();
+        assert_eq!(first, Some(tools_dir.join("ffmpeg.exe")));
+        assert_eq!(std::fs::read(tools_dir.join("ffmpeg.exe")).unwrap(), bundled_ff);
+        assert_eq!(std::fs::read(tools_dir.join("ffprobe.exe")).unwrap(), bundled_fp);
+
+        // 确保无任何临时 zip / 解压目录残留
+        let left: Vec<_> = std::fs::read_dir(&tools_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 2, "tools 目录应只保留两个正式 exe: {left:?}");
+
+        // 2. 已完整存在时应直接跳过并返回 None
+        assert_eq!(ensure_ffmpeg_from_zip_bytes(&tools_dir, &zip_bytes).unwrap(), None);
+
+        // 3. 模拟用户手工/在线更新过 ffmpeg.exe，但仅缺少 ffprobe.exe：仅补齐缺失的 ffprobe.exe，绝不覆盖 ffmpeg.exe
+        let custom_ff = b"USER_UPDATED_FFMPEG_KEEP_ME";
+        std::fs::write(tools_dir.join("ffmpeg.exe"), custom_ff).unwrap();
+        std::fs::remove_file(tools_dir.join("ffprobe.exe")).unwrap();
+        assert!(ensure_ffmpeg_from_zip_bytes(&tools_dir, &zip_bytes).unwrap().is_some());
+        assert_eq!(
+            std::fs::read(tools_dir.join("ffmpeg.exe")).unwrap(),
+            custom_ff,
+            "已存在的 ffmpeg.exe 不应被内置旧版覆盖"
+        );
+        assert_eq!(std::fs::read(tools_dir.join("ffprobe.exe")).unwrap(), bundled_fp);
+
+        // 4. 若原有文件为 0 字节损坏残片，应自动覆盖修复
+        std::fs::write(tools_dir.join("ffmpeg.exe"), b"").unwrap();
+        assert!(ensure_ffmpeg_from_zip_bytes(&tools_dir, &zip_bytes).unwrap().is_some());
+        assert_eq!(std::fs::read(tools_dir.join("ffmpeg.exe")).unwrap(), bundled_ff);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

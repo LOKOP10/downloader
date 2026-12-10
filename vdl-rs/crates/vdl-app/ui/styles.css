@@ -1073,10 +1073,13 @@ input[type="checkbox"]:checked::after {
   transition: width 120ms linear;
 }
 .task-row.is-done { border-left-color: var(--success); }
-.task-row.is-done .progress-fill { background: var(--success); }
+.task-row.is-done .progress-fill,
+.ffmpeg-progress-wrap.is-done .progress-fill { background: var(--success); }
 .task-row.is-err { border-left-color: var(--danger); }
-.task-row.is-err .progress-fill { background: var(--danger); }
-.task-row.is-run .progress-fill {
+.task-row.is-err .progress-fill,
+.ffmpeg-progress-wrap.is-err .progress-fill { background: var(--danger); }
+.task-row.is-run .progress-fill,
+.ffmpeg-progress-wrap.is-run .progress-fill {
   background-image: repeating-linear-gradient(
     -45deg,
     rgba(255, 255, 255, 0.2) 0px,
@@ -1475,6 +1478,21 @@ input[type="checkbox"]:checked::after {
   border-bottom: 1px solid var(--border-subtle);
 }
 .setting-row:last-child { border-bottom: none; }
+.setting-row-col {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.setting-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.ffmpeg-progress-wrap { width: 100%; }
+.ffmpeg-progress-text { margin-top: 5px; word-break: break-all; }
+.ffmpeg-log-drawer { margin-top: 6px; padding: 10px 12px; }
+.ffmpeg-log-box { height: 156px; }
 .setting-label { font-size: 13px; font-weight: 600; color: var(--text-primary); }
 .setting-desc { font-size: 11.5px; color: var(--text-tertiary); margin-top: 2px; font-family: var(--font-mono); }
 
