@@ -1505,6 +1505,22 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             Ok(json!({}))
         }
 
+        "core.status" => {
+            vdl_parsers::sidecar::core_update_status(&state.rt_paths.app_base_dir).await
+        }
+        "core.check" => {
+            vdl_parsers::sidecar::core_update_check(&state.rt_paths.app_base_dir).await
+        }
+        "core.install" => {
+            let res = vdl_parsers::sidecar::core_update_install(&state.rt_paths.app_base_dir).await;
+            vdl_parsers::sidecar::restart_sidecar();
+            res
+        }
+        "core.rollback" => {
+            let res = vdl_parsers::sidecar::core_update_rollback(&state.rt_paths.app_base_dir).await;
+            vdl_parsers::sidecar::restart_sidecar();
+            res
+        }
         _ => Err(format!("未知 IPC 命令: {cmd}")),
     }
 }
@@ -2367,6 +2383,7 @@ mod tests {
             event_tx,
             tool_cancels: Arc::new(Mutex::new(HashMap::new())),
             suppressed_clipboard: Arc::new(Mutex::new(Vec::new())),
+            tg: Arc::new(tokio::sync::Mutex::new(None)),
         };
         let url = "https://v.douyin.com/rGSuBvJJtOk/";
         let link = extract_sniffable_link(url).unwrap();

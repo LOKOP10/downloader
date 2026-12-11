@@ -713,7 +713,7 @@
         chips.appendChild(s);
         return s;
       };
-      addChip(info.source.toUpperCase());
+      addChip(sourceLabel(info.source));
       addChip(isJm ? `禁漫本子 ${(info.extra?.pages || "?")}P` : (info.is_image ? `图集 ${info.image_urls.length}P` : "视频"));
       const durTxt = fmtDuration(info.duration);
       if (durTxt) addChip(durTxt);
@@ -2830,6 +2830,20 @@
     toast(`${editingCookieKey.toUpperCase()} Cookie 已更新`);
   };
 
+  /** 把 VideoInfo.source 转成界面标签：内置平台用固定码，未知来源取域名主干。 */
+  function sourceLabel(source) {
+    const s = String(source || "").trim().toLowerCase();
+    const known = {
+      douyin: "DY", bilibili: "BILI", x: "X", instagram: "IG",
+      xiaohongshu: "XHS", youtube: "YT", pornhub: "PH",
+      hanime1: "HN", jmcomic: "JM"
+    };
+    if (known[s]) return known[s];
+    const host = s.replace(/^https?:\/\//, "").split("/")[0].replace(/^www\./, "");
+    const main = (host.split(".")[0] || host).replace(/[^a-z0-9]/g, "");
+    return (main.slice(0, 10) || "WEB").toUpperCase();
+  }
+
   const PLAT_CODES = {
     douyin: "DY", bilibili: "BILI", x: "X", instagram: "IG",
     xiaohongshu: "XHS", youtube: "YT", jmcomic: "JM"
@@ -3006,7 +3020,87 @@
 
   // ==================== 启动初始化 ====================
   initAccentSwatches();
+  // ==================== 解析内核热更新 ====================
+  async function refreshCoreStatus() {
+    const el = document.getElementById("coreVerDesc");
+    if (!el) return;
+    try {
+      const s = await rpc("core.status");
+      const parts = (s.packages || []).map(p => `${p.name} ${p.installed || "未安装"}`);
+      el.textContent = `Python ${s.python} · ${parts.join(" · ")}${s.override_exists ? "（已启用覆盖版本）" : ""}`;
+    } catch (e) {
+      el.textContent = "读取失败：" + (e.message || e);
+    }
+  }
+
+  const coreTip = () => document.getElementById("coreStatusText");
+
+  document.getElementById("btnCoreCheck").onclick = async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    coreTip().textContent = "正在连接 PyPI 检查版本...";
+    try {
+      const r = await rpc("core.check");
+      const ups = (r.packages || []).filter(p => p.update_available);
+      const errs = (r.packages || []).filter(p => p.error);
+      if (ups.length) {
+        coreTip().textContent = "发现新版本：" + ups.map(p => `${p.name} ${p.installed || "未安装"} → ${p.latest}`).join("；");
+        document.getElementById("btnCoreInstall").style.display = "";
+      } else if (errs.length) {
+        coreTip().textContent = "检查失败：" + errs.map(p => `${p.name}：${p.error}`).join("；");
+        document.getElementById("btnCoreInstall").style.display = "none";
+      } else {
+        coreTip().textContent = "已是最新版本。";
+        document.getElementById("btnCoreInstall").style.display = "none";
+      }
+    } catch (e) {
+      coreTip().textContent = "检查失败：" + (e.message || e);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  document.getElementById("btnCoreInstall").onclick = async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    coreTip().textContent = "正在下载并校验解析内核...";
+    try {
+      const r = await rpc("core.install");
+      const ups = r.updated || [];
+      const errs = r.errors || [];
+      if (ups.length) {
+        coreTip().textContent = "更新完成：" + ups.map(p => `${p.name} ${p.from || "未安装"} → ${p.to}`).join("；") + "（解析内核已重启）";
+      } else if (errs.length) {
+        coreTip().textContent = "更新失败：" + errs.map(p => `${p.name}：${p.error}`).join("；");
+      } else {
+        coreTip().textContent = "已是最新，无需更新。";
+      }
+      document.getElementById("btnCoreInstall").style.display = "none";
+      refreshCoreStatus();
+    } catch (e) {
+      coreTip().textContent = "更新失败：" + (e.message || e);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  document.getElementById("btnCoreRollback").onclick = async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    coreTip().textContent = "正在恢复内置版本...";
+    try {
+      const r = await rpc("core.rollback");
+      coreTip().textContent = (r.removed || []).length ? `已恢复内置版本（删除 ${r.removed.length} 个覆盖包，解析内核已重启）` : "当前没有覆盖版本。";
+      refreshCoreStatus();
+    } catch (e) {
+      coreTip().textContent = "恢复失败：" + (e.message || e);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
   rpc("app.init").then(data => {
+    refreshCoreStatus();
     state.version = data.version || "2.1.1";
     state.config = data.config || {};
     state.systemTheme = data.system_theme || "dark";

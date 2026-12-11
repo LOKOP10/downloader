@@ -20,12 +20,33 @@ pub fn find_sidecar_python(_hint: &Path) -> Option<(PathBuf, PathBuf)> {
     }
 }
 
+/// 解析内核热更覆盖目录：与 config.json 同级，随应用数据一起迁移，删掉即回滚。
+pub fn core_override_dir() -> PathBuf {
+    let rt = discover_runtime_paths();
+    rt.config_path
+        .parent()
+        .map(|p| p.join("core_override"))
+        .unwrap_or_else(|| PathBuf::from("core_override"))
+}
+
 /// 驻留式 JSON-Lines Python Sidecar 脚本：启动一次常驻内存，逐行接收请求并返回结果。
 const RESIDENT_BRIDGE_PY: &str = r##"
 import dataclasses, hashlib, json, logging, os, sys, tempfile, traceback
 
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 sys.stdin.reconfigure(encoding="utf-8")
+
+# —— 解析内核热更新：把覆盖目录里的包插到 sys.path 最前，优先于内置版本 ——
+def _install_core_override():
+    base = (os.environ.get("VDL_CORE_OVERRIDE") or "").strip()
+    if not base or not os.path.isdir(base):
+        return
+    for entry in sorted(os.listdir(base)):
+        full = os.path.join(base, entry)
+        if os.path.isdir(full) and full not in sys.path:
+            sys.path.insert(0, full)
+
+_install_core_override()
 
 _PY_LOGS = []
 class _BufLogHandler(logging.Handler):
@@ -95,6 +116,18 @@ for raw in sys.stdin:
 
         if cmd == "ping":
             res = {"pong": True}
+        elif cmd == "core_update_status":
+            from app.core import core_update as _cu
+            res = _cu.status()
+        elif cmd == "core_update_check":
+            from app.core import core_update as _cu
+            res = _cu.check()
+        elif cmd == "core_update_install":
+            from app.core import core_update as _cu
+            res = _cu.install()
+        elif cmd == "core_update_rollback":
+            from app.core import core_update as _cu
+            res = _cu.rollback()
         elif cmd == "parse_share":
             ctx = _make_ctx(p)
             inp_text = p.get("input", "")
@@ -127,7 +160,7 @@ for raw in sys.stdin:
                         pass
                 res = {"items": infos, "next_cursor": 0, "has_more": False, "nickname": nick, "limited": limited}
             else:
-                raw_items, next_c, has_more, nick, limited = browser_bridge.fetch_user_posts(
+                raw_items, nick, limited, _expected = browser_bridge.fetch_user_posts(
                     sec_uid, profile_dir=prof or None, max_cursor=max_cursor
                 )
                 dp = DouyinParser(cookie, profile_dir=prof)
@@ -137,7 +170,7 @@ for raw in sys.stdin:
                         infos.append(dataclasses.asdict(dp._build_info(it)))
                     except Exception:
                         pass
-                res = {"items": infos, "next_cursor": next_c, "has_more": has_more, "nickname": nick, "limited": limited}
+                res = {"items": infos, "next_cursor": 0, "has_more": False, "nickname": nick, "limited": limited}
         elif cmd == "jm_preview_open":
             from app.core.jmcomic_bridge import JmPreview
             spec = p.get("spec", "")
@@ -374,6 +407,7 @@ async fn ensure_worker(hint: &Path) -> Result<(), String> {
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.current_dir(&proj_root)
         .env("PYTHONUTF8", "1")
+        .env("VDL_CORE_OVERRIDE", core_override_dir())
         .arg("-u")
         .arg("-c")
         .arg(RESIDENT_BRIDGE_PY)
@@ -463,6 +497,31 @@ pub async fn call_sidecar(
     }
 }
 
+/// 热更状态：当前生效版本与覆盖目录（不联网）。
+pub async fn core_update_status(hint: &Path) -> Result<Value, String> {
+    call_sidecar(hint, "core_update_status", json!({}), 20).await
+}
+
+/// 检查 PyPI 是否有新版解析内核（联网，只查不下载）。
+pub async fn core_update_check(hint: &Path) -> Result<Value, String> {
+    call_sidecar(hint, "core_update_check", json!({}), 90).await
+}
+
+/// 下载并安装新版解析内核；装完调用 `restart_sidecar` 让新版本生效。
+pub async fn core_update_install(hint: &Path) -> Result<Value, String> {
+    call_sidecar(hint, "core_update_install", json!({}), 240).await
+}
+
+/// 回滚到随版本发布的内置内核（删除覆盖目录内容）。
+pub async fn core_update_rollback(hint: &Path) -> Result<Value, String> {
+    call_sidecar(hint, "core_update_rollback", json!({}), 30).await
+}
+
+/// 重启常驻 Sidecar，让刚装上的覆盖版本生效（下次调用会自动重新拉起）。
+pub fn restart_sidecar() {
+    shutdown_worker_best_effort();
+}
+
 pub async fn warmup_worker(
     hint: &Path,
     proxy_mode: &str,
@@ -518,6 +577,7 @@ where
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.current_dir(&proj_root)
         .env("PYTHONUTF8", "1")
+        .env("VDL_CORE_OVERRIDE", core_override_dir())
         .arg("-u")
         .arg("-c")
         .arg(STREAM_JOB_PY)

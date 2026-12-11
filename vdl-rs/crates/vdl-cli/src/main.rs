@@ -10,6 +10,7 @@ use vdl_core::library::natural_cmp;
 use vdl_core::models::{clean_cookie_cow, fps_in_label, DownloadedIndex};
 use vdl_core::paths::{discover_runtime_paths, RuntimePaths};
 use vdl_core::proxy::{ProxyManager, ProxyMode};
+
 use vdl_core::transport::download_to_file;
 use vdl_parsers::{parse_share, SiteContext};
 
@@ -108,6 +109,24 @@ async fn main() {
                 }
             }
         }
+        "core" => {
+            let sub = args.get(2).map(String::as_str).unwrap_or("status");
+            let hint = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let res = match sub {
+                "status" => vdl_parsers::sidecar::core_update_status(&hint).await,
+                "check" => vdl_parsers::sidecar::core_update_check(&hint).await,
+                "install" => vdl_parsers::sidecar::core_update_install(&hint).await,
+                "rollback" => vdl_parsers::sidecar::core_update_rollback(&hint).await,
+                _ => Err("用法: vdl-cli core [status|check|install|rollback]".to_string()),
+            };
+            match res {
+                Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+                Err(e) => {
+                    eprintln!("失败: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "download" => {
             let Some(input) = args.get(2) else {
                 eprintln!("用法: vdl-cli download <url> [output_file]");
@@ -157,6 +176,7 @@ async fn main() {
             println!("用法:");
             println!("  vdl-cli parse <url_or_text>");
             println!("  vdl-cli download <url_or_text> [out_path]");
+            println!("  vdl-cli core [status|check|install|rollback]");
             println!("  vdl-cli bench");
         }
     }

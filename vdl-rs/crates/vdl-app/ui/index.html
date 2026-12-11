@@ -885,6 +885,24 @@
         </div>
 
         <div class="panel">
+          <div class="panel-head"><span class="panel-title">PARSER // 解析内核热更新</span><span class="panel-code">PYPI CHANNEL</span></div>
+          <div class="setting-row setting-row-col">
+            <div class="setting-row-top">
+              <div>
+                <div class="setting-label">解析内核版本</div>
+                <div class="setting-desc" id="coreVerDesc">检测中...</div>
+              </div>
+              <div class="row">
+                <button class="btn btn-sm" id="btnCoreCheck">检查更新</button>
+                <button class="btn btn-sm btn-primary" id="btnCoreInstall" style="display:none">下载并更新</button>
+                <button class="btn btn-sm btn-danger" id="btnCoreRollback">恢复内置版本</button>
+              </div>
+            </div>
+            <div class="setting-desc" id="coreStatusText">yt-dlp 走 PyPI 官方发布，更新后自动重启解析内核；Rust 原生解析器仍随版本发布。</div>
+          </div>
+        </div>
+
+        <div class="panel">
           <div class="panel-head"><span class="panel-title">LOCAL LAB // 工具快捷入口</span><span class="panel-code">离线媒体转换</span></div>
           <div class="tool-launch-grid">
             <div class="tool-launch-card">
@@ -913,6 +931,7 @@
             </div>
           </div>
         </div>
+
 
         <div class="panel">
           <div class="panel-head"><span class="panel-title">AUTH MATRIX // 7 大平台账号与 Cookie</span><span class="panel-code">SESSION VAULT</span></div>
