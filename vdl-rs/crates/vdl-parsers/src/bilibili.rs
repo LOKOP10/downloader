@@ -44,13 +44,20 @@ fn buvid_cache() -> &'static Arc<RwLock<Option<CachedBuvid>>> {
 /// CDN 排序权重（越小越优）：`upos-*` = 0，普通节点 = 1，PCDN/MCDN = 2。
 pub fn bili_cdn_rank(raw_url: &str) -> u8 {
     let host = host_of(raw_url);
-    let query = Url::parse(raw_url)
-        .ok()
+    let parsed = Url::parse(raw_url).ok();
+    let query = parsed
+        .as_ref()
         .and_then(|u| u.query().map(|q| q.to_ascii_lowercase()))
         .unwrap_or_default();
+    // 8082 / 4483 这类非标准端口是 PCDN 节点的标志，官方 CDN 一律 443。
+    let odd_port = parsed
+        .as_ref()
+        .and_then(|u| u.port())
+        .is_some_and(|p| p != 80 && p != 443);
     if host.contains(".mcdn.")
         || host.starts_with("cn-")
         || host.starts_with("mcdn-")
+        || odd_port
         || query.contains("os=bcache")
         || query.contains("os=mcdn")
     {
@@ -60,6 +67,32 @@ pub fn bili_cdn_rank(raw_url: &str) -> u8 {
     } else {
         1
     }
+}
+
+/// B 站官方 CDN 镜像域名。下载签名只绑定路径与查询参数、不绑定域名，
+/// 把 host 换成这些官方镜像即可凭空多出几个可下源；镜像排在最前，失败会回退到原始地址。
+const BILI_MIRRORS: [&str; 3] = [
+    "upos-sz-mirrorali.bilivideo.com",
+    "upos-sz-mirrorhw.bilivideo.com",
+    "upos-sz-mirrorcos.bilivideo.com",
+];
+
+/// 对 /upgcxcode/ 路径的流地址派生官方镜像候选；其他路径不派生（避免造出无效地址）。
+fn bili_mirror_urls(raw_url: &str) -> Vec<String> {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return Vec::new();
+    };
+    if !parsed.path().starts_with("/upgcxcode/") {
+        return Vec::new();
+    }
+    BILI_MIRRORS
+        .iter()
+        .filter_map(|h| {
+            let mut u = parsed.clone();
+            u.set_host(Some(h)).ok()?;
+            Some(u.to_string())
+        })
+        .collect()
 }
 
 pub fn bili_stream_urls(stream: &Value) -> Vec<String> {
@@ -85,7 +118,12 @@ pub fn bili_stream_urls(stream: &Value) -> Vec<String> {
     let mut uniq = Vec::new();
     for u in raw {
         if !uniq.contains(&u) {
-            uniq.push(u);
+            uniq.push(u.clone());
+        }
+        for m in bili_mirror_urls(&u) {
+            if !uniq.contains(&m) {
+                uniq.push(m);
+            }
         }
     }
     uniq.sort_by_key(|u| bili_cdn_rank(u));
@@ -531,7 +569,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cdn_ranking_prioritizes_upos_and_demotes_pcdn() {
+    fn cdn_ranking_prioritizes_official_and_demotes_pcdn() {
         let stream = serde_json::json!({
             "baseUrl": "https://cn-jsnj-fx-01-12.bilivideo.com/upgcxcode/a.m4s",
             "backupUrl": [
@@ -540,8 +578,41 @@ mod tests {
             ]
         });
         let ranked = bili_stream_urls(&stream);
-        assert_eq!(ranked[0], "https://upos-sz-mirrorcos.bilivideo.com/c.m4s");
-        assert_eq!(ranked[1], "https://cn-jsnj-fx-01-12.bilivideo.com/upgcxcode/a.m4s");
+        // /upgcxcode/ 地址会派生官方镜像；镜像与 backup 里的官方节点同为 rank 0，全部排在 PCDN 之前
+        assert_eq!(bili_cdn_rank(&ranked[0]), 0);
+        let pcdn_pos = ranked
+            .iter()
+            .position(|u| u.contains("mcdn.bilivideo.cn"))
+            .expect("PCDN 地址应保留在候选列表里");
+        assert!(pcdn_pos > 0);
+        // 原始 cn- 地址本身属 PCDN（rank 2），但它派生出的官方镜像（rank 0）排在最前
+        let official_pos = ranked
+            .iter()
+            .position(|u| u.contains("upos-sz-mirrorcos.bilivideo.com/c.m4s"))
+            .expect("backup 里的官方节点应保留");
+        assert!(official_pos < pcdn_pos);
+        assert!(ranked.iter().any(|u| u.contains("cn-jsnj-fx-01-12")));
+    }
+
+    #[test]
+    fn pcdn_rank_flags_nonstandard_ports() {
+        assert_eq!(bili_cdn_rank("https://xy123.mcdn.bilivideo.cn:8082/b.m4s"), 2);
+        assert_eq!(bili_cdn_rank("https://cn-jsnj-fx-01-12.bilivideo.com:4483/a.m4s"), 2);
+        assert_eq!(bili_cdn_rank("https://upos-sz-mirrorhwo1.bilivideo.com:443/upgcxcode/a.m4s"), 0);
+        assert_eq!(bili_cdn_rank("https://upos-sz-mirrorhwo1.bilivideo.com/upgcxcode/a.m4s"), 0);
+    }
+
+    #[test]
+    fn mirror_urls_derive_official_hosts_for_upgcxcode() {
+        let src = "https://upos-sz-mirrorhwo1.bilivideo.com/upgcxcode/12/34/a.m4s?e=1&deadline=2";
+        let mirrors = bili_mirror_urls(src);
+        assert_eq!(mirrors.len(), 3);
+        assert!(mirrors.iter().all(|m| m.contains("/upgcxcode/") && m.contains("e=1") && m.contains("deadline=2")));
+        assert!(mirrors.iter().any(|m| m.contains("upos-sz-mirrorali.bilivideo.com")));
+        assert!(mirrors.iter().any(|m| m.contains("upos-sz-mirrorhw.bilivideo.com")));
+        assert!(mirrors.iter().any(|m| m.contains("upos-sz-mirrorcos.bilivideo.com")));
+        // 非 /upgcxcode/ 路径不派生镜像
+        assert!(bili_mirror_urls("https://upos-sz-mirrorhwo1.bilivideo.com/other/a.m4s").is_empty());
     }
 
     #[test]

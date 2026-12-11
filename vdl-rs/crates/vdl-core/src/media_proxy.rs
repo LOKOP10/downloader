@@ -193,9 +193,12 @@ impl MediaProxyServer {
         }
 
         for cand in ordered {
+            let host = crate::domain::host_of(&cand);
             let mut connected_upstream = None;
+            let mut fail_reason: Option<String> = None;
             for attempt in 0..2 {
                 let Ok(client) = self.pool.client_for(&cand) else {
+                    fail_reason = Some("创建 HTTP 客户端失败".into());
                     break;
                 };
                 let mut headers = HttpPool::media_headers(&cand, &entry.cookie);
@@ -209,14 +212,23 @@ impl MediaProxyServer {
                 } else {
                     client.get(&cand).headers(headers.clone()).send()
                 };
-                let Ok(Ok(mut resp)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(12), req_fut).await
-                else {
-                    if attempt == 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                        continue;
+                let mut resp = match tokio::time::timeout(std::time::Duration::from_secs(6), req_fut)
+                    .await
+                {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
+                        fail_reason = Some(format!("连接异常: {e}"));
+                        if attempt == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                            continue;
+                        }
+                        break;
                     }
-                    break;
+                    Err(_) => {
+                        // 超时不重复重试同一挂起节点，立即切下一备选源
+                        fail_reason = Some("首包响应超时 (>6s)".into());
+                        break;
+                    }
                 };
 
                 if is_head
@@ -226,7 +238,7 @@ impl MediaProxyServer {
                     )
                 {
                     if let Ok(Ok(get_resp)) = tokio::time::timeout(
-                        std::time::Duration::from_secs(12),
+                        std::time::Duration::from_secs(6),
                         client.get(&cand).headers(headers).send(),
                     )
                     .await
@@ -237,10 +249,12 @@ impl MediaProxyServer {
 
                 let status = resp.status();
                 if status.as_u16() >= 500 && attempt == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    fail_reason = Some(format!("HTTP {}", status.as_u16()));
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                     continue;
                 }
                 if status.as_u16() >= 400 {
+                    fail_reason = Some(format!("HTTP {}", status.as_u16()));
                     break;
                 }
                 if let Some(ct) = resp
@@ -249,6 +263,7 @@ impl MediaProxyServer {
                     .and_then(|v| v.to_str().ok())
                 {
                     if ct.to_ascii_lowercase().contains("text/html") {
+                        fail_reason = Some(format!("异常响应类型 {ct}"));
                         break;
                     }
                 }
@@ -257,6 +272,13 @@ impl MediaProxyServer {
             }
 
             let Some(upstream) = connected_upstream else {
+                crate::applog::warn(
+                    "proxy",
+                    format!(
+                        "预览节点不可用 ({host})，切换备选源: {}",
+                        fail_reason.as_deref().unwrap_or("未知错误")
+                    ),
+                );
                 self.pool.health.report_bad(&cand);
                 continue;
             };
@@ -328,6 +350,7 @@ impl MediaProxyServer {
                 .unwrap();
         }
 
+        crate::applog::error("proxy", "预览所有候选上游均不可用，返回 502");
         empty_or_text(StatusCode::BAD_GATEWAY, "Upstream unavailable")
     }
 }

@@ -1188,3 +1188,128 @@ async fn download_ffmpeg_cancel_mid_stream_leaves_zero_residue() {
     assert!(!tools_dir.join("ffmpeg.exe").exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn cross_port_redirect_preserves_explicit_referer_without_403() {
+    // 复现 B 站 upos-* 302 跳转第三方边缘域名后，reqwest 默认 referer(true) 覆盖 Referer 引发 HTTP 403 的缺陷
+    let edge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let edge_port = edge_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = edge_listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 2048];
+                let Ok(n) = s.read(&mut b).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&b[..n]);
+                let referer = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("referer:"))
+                    .and_then(|l| l.split_once(':').map(|x| x.1.trim()))
+                    .unwrap_or("");
+                if !referer.starts_with("https://") || referer.contains("127.0.0.1") {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                let body = b"REDIRECT_REFERER_OK";
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+                let _ = s.write_all(body).await;
+            });
+        }
+    });
+
+    let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdn_port = cdn_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = cdn_listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 1024];
+                let _ = s.read(&mut b).await;
+                let hdr = format!(
+                    "HTTP/1.1 302 Moved Temporarily\r\nLocation: http://127.0.0.1:{edge_port}/stream.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(hdr.as_bytes()).await;
+            });
+        }
+    });
+
+    let origin_url = format!("http://127.0.0.1:{cdn_port}/upgcxcode/demo.m4s");
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+
+    // 1. 验证 MediaProxyServer 预览代理路径保留原始 Referer
+    let proxy_srv = MediaProxyServer::start(pool.isolated_fork()).await.unwrap();
+    let media_url = proxy_srv.register(vec![origin_url.clone()], "", "video/mp4");
+    let cli = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = cli.get(&media_url).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.text().await.unwrap(), "REDIRECT_REFERER_OK");
+
+    // 2. 验证 download_to_file 下载路径保留原始 Referer
+    let dir = std::env::temp_dir().join(format!("vdl_e2e_302_ref_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("ok.mp4");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let n = download_to_file(&pool, &origin_url, "", &out, 2, false, cancel, |_, _, _| {})
+        .await
+        .expect("跨源 302 重定向不应丢弃显式 Referer 导致 403");
+    assert_eq!(n, 19);
+    assert_eq!(fs::read(&out).unwrap(), b"REDIRECT_REFERER_OK");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn media_proxy_switches_promptly_after_upstream_timeout() {
+    let hung_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hung_port = hung_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = hung_listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b).await;
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            });
+        }
+    });
+
+    let ok_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ok_port = ok_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = ok_listener.accept().await {
+            tokio::spawn(async move {
+                let mut b = [0u8; 512];
+                let _ = s.read(&mut b).await;
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 14\r\nConnection: close\r\n\r\nFAST_BACKUP_OK";
+                let _ = s.write_all(hdr.as_bytes()).await;
+            });
+        }
+    });
+
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let proxy_srv = MediaProxyServer::start(pool).await.unwrap();
+    let media_url = proxy_srv.register(
+        vec![
+            format!("http://127.0.0.1:{hung_port}/hung.mp4"),
+            format!("http://127.0.0.1:{ok_port}/ok.mp4"),
+        ],
+        "",
+        "video/mp4",
+    );
+
+    let t0 = Instant::now();
+    let cli = reqwest::Client::builder().no_proxy().build().unwrap();
+    let resp = cli.get(&media_url).send().await.unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.text().await.unwrap(), "FAST_BACKUP_OK");
+    assert!(
+        elapsed < Duration::from_secs(9),
+        "挂起节点超时后应立即切换备选源，不应耗时 {elapsed:?}"
+    );
+}

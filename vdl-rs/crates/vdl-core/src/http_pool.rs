@@ -132,6 +132,7 @@ impl HttpPool {
         }
         let mut builder = Client::builder()
             .cookie_store(true)
+            .referer(false)
             .connect_timeout(Duration::from_secs(6))
             .pool_max_idle_per_host(16)
             .pool_idle_timeout(Duration::from_secs(90))
