@@ -496,6 +496,7 @@ def warmup_douyin_cookies(profile_dir: Optional[str], cookie: str = "") -> bool:
 def fetch_user_posts(sec_uid: str, cookie: str = "",
                      profile_dir: Optional[str] = None,
                      max_scrolls: int = 300,
+                     max_cursor: int = 0,
                      progress_cb: Optional[Callable[[int, int], None]] = None
                      ) -> Tuple[List[dict], str, bool, int]:
     """抓取用户主页公开作品。
@@ -548,10 +549,16 @@ def fetch_user_posts(sec_uid: str, cookie: str = "",
                 aweme_list = data.get("aweme_list") or []
                 for it in aweme_list:
                     aid = str(it.get("aweme_id", ""))
-                    if aid:
-                        items[aid] = it
-                        if not nickname:
-                            nickname = ((it.get("author") or {}).get("nickname")) or ""
+                    if not aid:
+                        continue
+                    # 只收目标作者本人的作品：登录后抖音可能把推荐流/自己的作品
+                    # 混进 POST 响应，不校验就会「抓成自己的主页」。
+                    a_sec = ((it.get("author") or {}).get("sec_uid")) or ""
+                    if sec_uid and a_sec and a_sec != sec_uid:
+                        continue
+                    items[aid] = it
+                    if not nickname:
+                        nickname = ((it.get("author") or {}).get("nickname")) or ""
                 state["has_more"] = bool(data.get("has_more"))
                 if data.get("has_more") in (0, False):
                     state["done"] = True
@@ -565,6 +572,12 @@ def fetch_user_posts(sec_uid: str, cookie: str = "",
                 raise BrowserBridgeError(f"用户主页打开失败：{e}")
 
             page.wait_for_timeout(3500)
+            # 落地页校验：登录态异常/风控时抖音会把 /user/<他人> 重定向到自己主页或发现页，
+            # 这时若继续抓就会把「自己的作品」当目标作者，必须在源头拦下。
+            landed = (page.url or "")
+            if sec_uid and sec_uid not in landed:
+                raise BrowserBridgeError(
+                    f"打开作者主页后被跳转到 {landed}（可能登录态失效或被风控），已中止以免抓错人；请重新登录抖音后重试")
             last_count, no_progress, blocked_streak = 0, 0, 0
             for _ in range(max_scrolls):
                 if state["done"]:

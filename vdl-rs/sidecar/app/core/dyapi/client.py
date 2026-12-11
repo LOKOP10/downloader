@@ -236,7 +236,9 @@ def fetch_user_posts_http(
     for _ in range(max_pages):
         params = {
             **_base_params(ms_token),
-            "sec_uid": sec_uid,
+            # 抖音 /aweme/v1/web/aweme/post/ 的参数名是 sec_user_id（不是 sec_uid）；
+            # 传错名字会被接口忽略，直接返回推荐流（往往只有 1 条、而且是登录用户自己的作品）。
+            "sec_user_id": sec_uid,
             "max_cursor": str(cursor),
             "count": "18",
             "publish_video_strategy_type": "2",
@@ -266,10 +268,15 @@ def fetch_user_posts_http(
             break
         for it in aweme_list:
             aid = str(it.get("aweme_id") or "")
-            if aid:
-                items_by_id[aid] = it
-                if not nickname:
-                    nickname = ((it.get("author") or {}).get("nickname")) or ""
+            if not aid:
+                continue
+            # 只收目标作者本人的作品，防止接口返回推荐流 / 登录用户自己的作品
+            a_sec = ((it.get("author") or {}).get("sec_uid")) or ""
+            if a_sec and a_sec != sec_uid:
+                continue
+            items_by_id[aid] = it
+            if not nickname:
+                nickname = ((it.get("author") or {}).get("nickname")) or ""
         if progress_cb:
             progress_cb(len(items_by_id), expected)
         has_more = bool(data.get("has_more"))
