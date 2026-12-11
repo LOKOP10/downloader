@@ -2383,7 +2383,6 @@ mod tests {
             event_tx,
             tool_cancels: Arc::new(Mutex::new(HashMap::new())),
             suppressed_clipboard: Arc::new(Mutex::new(Vec::new())),
-            tg: Arc::new(tokio::sync::Mutex::new(None)),
         };
         let url = "https://v.douyin.com/rGSuBvJJtOk/";
         let link = extract_sniffable_link(url).unwrap();
