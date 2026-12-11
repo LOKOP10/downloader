@@ -1,9 +1,10 @@
 //! 本地视频库与漫画书架（100% 兼容 `video_library.json` 与 `manga_library.json`）。
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 pub const VIDEO_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "m4v", "avi", "flv", "ts", "mpg", "mpeg", "wmv", "3gp",
@@ -57,6 +58,74 @@ pub fn collect_video_extras(app_base_dir: &Path, video_path: &Path, entry_cover:
     out
 }
 
+/// 手动添加与体检会先复用已下载或已缓存的封面，再按需抽帧。
+pub fn get_or_create_video_cover(
+    app_base_dir: &Path,
+    video_path: &Path,
+    ffmpeg: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(cover) = existing_video_cover(app_base_dir, video_path, "") {
+        return Some(cover);
+    }
+    let cache = cover_cache_file(app_base_dir, &video_path.to_string_lossy());
+    render_video_cover(ffmpeg?, video_path, &cache)?.publish(&cache).ok()?;
+    Some(cache)
+}
+
+/// 为已入库视频补齐缓存。抽帧在锁外进行，发布前重新校验记录与原文件。
+pub fn ensure_library_video_cover(
+    lib_path: &Path,
+    app_base_dir: &Path,
+    path: &str,
+) -> Result<Option<PathBuf>, String> {
+    let doc: VideoLibraryDoc = load_library_json(lib_path)?;
+    let entry = stored_video(&doc, path)?;
+    let video = Path::new(&entry.path);
+    if !video.is_file() {
+        return Ok(None);
+    }
+    if let Some(cover) = existing_video_cover(app_base_dir, video, &entry.cover) {
+        return Ok(Some(cover));
+    }
+    let Some(ffmpeg) = crate::media_tools::find_ffmpeg(app_base_dir) else {
+        return Ok(None);
+    };
+    let cache = cover_cache_file(app_base_dir, &entry.path);
+    let Some(pending) = render_video_cover(&ffmpeg, video, &cache) else {
+        return Ok(None);
+    };
+
+    update_videos(lib_path, |doc| {
+        let current = stored_video(doc, path)?;
+        if !video.is_file() {
+            return Ok((None, false));
+        }
+        if let Some(cover) = existing_video_cover(app_base_dir, video, &current.cover) {
+            return Ok((Some(cover), false));
+        }
+        pending.publish(&cache).map_err(|e| format!("保存视频封面失败：{e}"))?;
+        Ok((Some(cache), false))
+    })
+}
+
+fn stored_video<'a>(doc: &'a VideoLibraryDoc, path: &str) -> Result<&'a VideoEntry, String> {
+    doc.videos
+        .iter()
+        .find(|entry| entry.path == path)
+        .ok_or_else(|| "视频未入库".into())
+}
+
+fn existing_video_cover(app_base_dir: &Path, video: &Path, saved: &str) -> Option<PathBuf> {
+    collect_video_extras(app_base_dir, video, saved).into_iter().next()
+}
+
+fn render_video_cover(ffmpeg: &Path, video: &Path, cache: &Path) -> Option<PendingFile> {
+    let (pending, file) = PendingFile::create(cache, ".jpg").ok()?;
+    drop(file);
+    crate::media_tools::extract_cover_frame(ffmpeg, video, &pending.path).ok()?;
+    (fs::metadata(&pending.path).ok()?.len() > 0).then_some(pending)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RemoveVideoOutcome {
     pub deleted_disk: bool,
@@ -103,27 +172,27 @@ pub fn remove_manga_entry(
     folder: &str,
     delete_disk: bool,
 ) -> Result<RemoveMangaOutcome, String> {
-    let mut outcome = RemoveMangaOutcome::default();
-    if delete_disk && !folder.trim().is_empty() {
-        outcome.deleted_disk = safe_remove_manga_dir(Path::new(folder), download_root)?;
-    }
-
-    let mut doc: MangaLibraryDoc = load_json_or_default(lib_path);
-    let target_key = norm_path_key(Path::new(folder));
-    let before = doc.books.len();
-    doc.books.retain(|b| {
-        if target_key.is_empty() {
-            b.folder != folder
-        } else {
-            norm_path_key(Path::new(&b.folder)) != target_key
+    update_manga(lib_path, |doc| {
+        let mut outcome = RemoveMangaOutcome::default();
+        if delete_disk && !folder.trim().is_empty() {
+            outcome.deleted_disk = safe_remove_manga_dir(Path::new(folder), download_root)?;
         }
-    });
-    if doc.books.len() != before {
-        outcome.removed_record = true;
-        doc.revision += 1;
-        save_json_atomic(lib_path, &doc).map_err(|e| e.to_string())?;
-    }
-    Ok(outcome)
+
+        let target_key = norm_path_key(Path::new(folder));
+        let before = doc.books.len();
+        doc.books.retain(|b| {
+            if target_key.is_empty() {
+                b.folder != folder
+            } else {
+                norm_path_key(Path::new(&b.folder)) != target_key
+            }
+        });
+        if doc.books.len() != before {
+            outcome.removed_record = true;
+        }
+        let changed = outcome.removed_record;
+        Ok((outcome, changed))
+    })
 }
 
 /// 从本地视频库移除视频：当 `delete_disk = true` 时先删除主视频文件（失败则保留记录并返回错误），
@@ -134,37 +203,36 @@ pub fn remove_video_entry(
     path: &str,
     delete_disk: bool,
 ) -> Result<RemoveVideoOutcome, String> {
-    let mut doc: VideoLibraryDoc = load_json_or_default(lib_path);
-    let entry_cover = doc
-        .videos
-        .iter()
-        .find(|v| v.path == path)
-        .map(|v| v.cover.clone())
-        .unwrap_or_default();
+    update_videos(lib_path, |doc| {
+        let entry_cover = doc
+            .videos
+            .iter()
+            .find(|v| v.path == path)
+            .map(|v| v.cover.clone())
+            .unwrap_or_default();
 
-    let mut outcome = RemoveVideoOutcome::default();
-    if delete_disk && !path.trim().is_empty() {
-        let vp = Path::new(path);
-        let extras = collect_video_extras(app_base_dir, vp, &entry_cover);
-        if vp.is_file() {
-            fs::remove_file(vp)
-                .map_err(|e| format!("删除源文件失败（文件可能正被占用）: {e}"))?;
-            outcome.deleted_disk = true;
-        }
-        for ex in extras {
-            match fs::remove_file(&ex) {
-                Ok(()) => outcome.removed_extras += 1,
-                Err(e) => outcome
-                    .cover_warnings
-                    .push(format!("{}: {e}", ex.file_name().and_then(|n| n.to_str()).unwrap_or("cover"))),
+        let mut outcome = RemoveVideoOutcome::default();
+        if delete_disk && !path.trim().is_empty() {
+            let vp = Path::new(path);
+            let extras = collect_video_extras(app_base_dir, vp, &entry_cover);
+            if vp.is_file() {
+                fs::remove_file(vp)
+                    .map_err(|e| format!("删除源文件失败（文件可能正被占用）: {e}"))?;
+                outcome.deleted_disk = true;
+            }
+            for ex in extras {
+                match fs::remove_file(&ex) {
+                    Ok(()) => outcome.removed_extras += 1,
+                    Err(e) => outcome
+                        .cover_warnings
+                        .push(format!("{}: {e}", ex.file_name().and_then(|n| n.to_str()).unwrap_or("cover"))),
+                }
             }
         }
-    }
 
-    doc.videos.retain(|v| v.path != path);
-    doc.revision += 1;
-    save_json_atomic(lib_path, &doc).map_err(|e| e.to_string())?;
-    Ok(outcome)
+        doc.videos.retain(|v| v.path != path);
+        Ok((outcome, true))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,13 +379,36 @@ pub fn is_page_path(path: &Path) -> bool {
 
 /// 递归收集漫画页（跳过 symlink / junction，按相对路径自然排序）。
 pub fn scan_pages(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut pages = Vec::new();
+    walk_pages(folder, |page| pages.push(page))?;
+    pages.sort_by(|a, b| compare_pages(folder, a, b));
+    Ok(pages)
+}
+
+/// 只取与自然排序后的第一张相同的页面，避免分配整册页表。
+pub fn first_manga_page(folder: &Path) -> io::Result<Option<PathBuf>> {
+    let mut first: Option<PathBuf> = None;
+    walk_pages(folder, |page| {
+        if first.as_ref().is_none_or(|best| compare_pages(folder, &page, best).is_lt()) {
+            first = Some(page);
+        }
+    })?;
+    Ok(first)
+}
+
+fn compare_pages(folder: &Path, a: &Path, b: &Path) -> Ordering {
+    let a = a.strip_prefix(folder).unwrap_or(a).to_string_lossy();
+    let b = b.strip_prefix(folder).unwrap_or(b).to_string_lossy();
+    natural_cmp(&a, &b)
+}
+
+fn walk_pages(folder: &Path, mut visit: impl FnMut(PathBuf)) -> io::Result<()> {
     if !folder.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("漫画文件夹不存在：{}", folder.display()),
         ));
     }
-    let mut pages = Vec::new();
     let mut stack = vec![folder.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
@@ -330,16 +421,11 @@ pub fn scan_pages(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
             if meta.is_dir() {
                 stack.push(path);
             } else if meta.is_file() && is_page_path(&path) {
-                pages.push(path);
+                visit(path);
             }
         }
     }
-    pages.sort_by(|a, b| {
-        let ra = a.strip_prefix(folder).unwrap_or(a).to_string_lossy();
-        let rb = b.strip_prefix(folder).unwrap_or(b).to_string_lossy();
-        natural_cmp(&ra, &rb)
-    });
-    Ok(pages)
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -492,83 +578,48 @@ pub fn check_videos_health(
     scan_folder: Option<&Path>,
     ffmpeg: Option<&Path>,
 ) -> Result<VideoCheckReport, String> {
-    let mut doc: VideoLibraryDoc = load_json_or_default(lib_path);
-    let mut report = VideoCheckReport::default();
-
-    let mut kept = Vec::with_capacity(doc.videos.len());
-    let mut seen = std::collections::HashSet::new();
-    for mut v in doc.videos {
-        let vp = PathBuf::from(&v.path);
-        let key = norm_path_key(&vp);
-        if !seen.insert(key) {
-            continue;
-        }
-        if vp.is_file() {
-            let need_cover = v.cover.trim().is_empty() || !Path::new(&v.cover).is_file();
-            if need_cover {
-                if let Some(c) = find_downloaded_cover(&vp) {
-                    v.cover = c.to_string_lossy().into_owned();
-                    report.updated_covers += 1;
-                } else if let Some(ff) = ffmpeg {
-                    let cache = cover_cache_file(app_base_dir, &v.path);
-                    if cache.is_file()
-                        || crate::media_tools::extract_cover_frame(ff, &vp, &cache).is_ok()
-                    {
-                        if cache.is_file() {
-                            v.cover = cache.to_string_lossy().into_owned();
-                            report.updated_covers += 1;
-                        }
+    update_videos(lib_path, |doc| {
+        let mut report = VideoCheckReport::default();
+        let mut kept = Vec::with_capacity(doc.videos.len());
+        let mut seen = std::collections::HashSet::new();
+        for mut v in std::mem::take(&mut doc.videos) {
+            let vp = Path::new(&v.path);
+            if !seen.insert(norm_path_key(vp)) {
+                continue;
+            }
+            if vp.is_file() {
+                let saved = !v.cover.trim().is_empty() && app_base_dir.join(&v.cover).is_file();
+                if !saved {
+                    if let Some(cover) = get_or_create_video_cover(app_base_dir, vp, ffmpeg) {
+                        v.cover = cover.to_string_lossy().into_owned();
+                        report.updated_covers += 1;
                     }
                 }
+                kept.push(v);
+            } else if !root_drive_accessible(vp) {
+                report.offline += 1;
+                kept.push(v);
+            } else {
+                report.removed += 1;
             }
-            kept.push(v);
-        } else if !root_drive_accessible(&vp) {
-            // 移动硬盘或网络盘未连接：保留记录不误删
-            report.offline += 1;
-            kept.push(v);
-        } else {
-            report.removed += 1;
         }
-    }
 
-    if let Some(folder) = scan_folder {
-        if folder.is_dir() {
+        if let Some(folder) = scan_folder.filter(|p| p.is_dir()) {
             if let Ok(found) = scan_videos(folder) {
                 for p in found {
-                    if !is_video_file_entry(&p, "") {
+                    if !is_video_file_entry(&p, "") || !seen.insert(norm_path_key(&p)) {
                         continue;
                     }
-                    let key = norm_path_key(&p);
-                    if seen.contains(&key) {
-                        continue;
-                    }
-                    seen.insert(key);
-                    let path_str = p.to_string_lossy().into_owned();
-                    let title = p
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("视频")
-                        .to_string();
-                    let cover = if let Some(c) = find_downloaded_cover(&p) {
-                        c.to_string_lossy().into_owned()
-                    } else if let Some(ff) = ffmpeg {
-                        let cache = cover_cache_file(app_base_dir, &path_str);
-                        if crate::media_tools::extract_cover_frame(ff, &p, &cache).is_ok()
-                            && cache.is_file()
-                        {
-                            cache.to_string_lossy().into_owned()
-                        } else {
-                            String::new()
-                        }
-                    } else {
-                        String::new()
-                    };
+                    let title = p.file_stem().and_then(|s| s.to_str()).unwrap_or("视频");
+                    let cover = get_or_create_video_cover(app_base_dir, &p, ffmpeg)
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_default();
                     if !cover.is_empty() {
                         report.updated_covers += 1;
                     }
                     kept.push(VideoEntry {
-                        path: path_str,
-                        title,
+                        path: p.to_string_lossy().into_owned(),
+                        title: title.into(),
                         folder: folder.to_string_lossy().into_owned(),
                         cover,
                         ..Default::default()
@@ -577,43 +628,40 @@ pub fn check_videos_health(
                 }
             }
         }
-    }
 
-    report.total = kept.len();
-    doc.videos = kept;
-    doc.revision += 1;
-    save_json_atomic(lib_path, &doc).map_err(|e| e.to_string())?;
-    Ok(report)
+        report.total = kept.len();
+        doc.videos = kept;
+        Ok((report, true))
+    })
 }
 
 /// 刷新书架中每本书的页数并恢复有效页位置（离线目录保留原记录不丢失）。
 pub fn check_manga_books(lib_path: &Path) -> Result<MangaCheckReport, String> {
-    let mut doc: MangaLibraryDoc = load_json_or_default(lib_path);
-    doc.preferences.sanitize();
-    let mut report = MangaCheckReport::default();
-    for book in &mut doc.books {
-        let dir = PathBuf::from(&book.folder);
-        match scan_pages(&dir) {
-            Ok(pages) if !pages.is_empty() => {
-                book.page_count = pages.len();
-                if !book.last_page.trim().is_empty() {
-                    let target = norm_path_key(&dir.join(&book.last_page));
-                    if let Some(pos) = pages.iter().position(|p| norm_path_key(p) == target) {
-                        book.page_index = pos;
+    update_manga(lib_path, |doc| {
+        doc.preferences.sanitize();
+        let mut report = MangaCheckReport::default();
+        for book in &mut doc.books {
+            let dir = PathBuf::from(&book.folder);
+            match scan_pages(&dir) {
+                Ok(pages) if !pages.is_empty() => {
+                    book.page_count = pages.len();
+                    if !book.last_page.trim().is_empty() {
+                        let target = norm_path_key(&dir.join(&book.last_page));
+                        if let Some(pos) = pages.iter().position(|p| norm_path_key(p) == target) {
+                            book.page_index = pos;
+                        }
                     }
+                    book.page_index = book.page_index.min(pages.len().saturating_sub(1));
+                    report.refreshed += 1;
                 }
-                book.page_index = book.page_index.min(pages.len().saturating_sub(1));
-                report.refreshed += 1;
-            }
-            _ => {
-                report.unavailable += 1;
+                _ => {
+                    report.unavailable += 1;
+                }
             }
         }
-    }
-    report.total = doc.books.len();
-    doc.revision += 1;
-    save_json_atomic(lib_path, &doc).map_err(|e| e.to_string())?;
-    Ok(report)
+        report.total = doc.books.len();
+        Ok((report, true))
+    })
 }
 
 /// 从独立「页间阅读器」`library.json` 导入书籍，保留现有记录不覆盖（对齐 Python `manga.import_yiejian`）。
@@ -627,72 +675,71 @@ pub fn import_yiejian_json(lib_path: &Path, yiejian_path: &Path) -> Result<(usiz
         .and_then(|b| b.as_array())
         .ok_or_else(|| "这不是页间阅读器的书架文件（缺少 Books 列表）".to_string())?;
 
-    let mut doc: MangaLibraryDoc = load_json_or_default(lib_path);
-    let mut seen: std::collections::HashSet<String> = doc
-        .books
-        .iter()
-        .map(|b| norm_path_key(Path::new(&b.folder)))
-        .collect();
-    let mut added = 0usize;
-    for entry in entries {
-        let Some(folder_raw) = entry.get("Folder").and_then(|s| s.as_str()) else {
-            return Err("页间漫画记录格式无效".into());
-        };
-        if folder_raw.trim().is_empty() {
-            return Err("页间漫画路径为空".into());
-        }
-        let folder = PathBuf::from(folder_raw.trim());
-        let key = norm_path_key(&folder);
-        if !seen.insert(key) {
-            continue;
-        }
-        let title = entry
-            .get("Title")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                folder
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("漫画")
-                    .to_string()
-            });
-        let mut last_page = entry
-            .get("LastPage")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-        if !last_page.is_empty() && Path::new(&last_page).is_absolute() {
-            if let Ok(rel) = Path::new(&last_page).strip_prefix(&folder) {
-                last_page = rel.to_string_lossy().into_owned();
+    update_library(lib_path, |doc: &mut MangaLibraryDoc| &mut doc.revision, |doc| {
+        let mut seen: std::collections::HashSet<String> = doc
+            .books
+            .iter()
+            .map(|b| norm_path_key(Path::new(&b.folder)))
+            .collect();
+        let mut added = 0usize;
+        for entry in entries {
+            let Some(folder_raw) = entry.get("Folder").and_then(|s| s.as_str()) else {
+                return Err("页间漫画记录格式无效".into());
+            };
+            if folder_raw.trim().is_empty() {
+                return Err("页间漫画路径为空".into());
             }
+            let folder = PathBuf::from(folder_raw.trim());
+            let key = norm_path_key(&folder);
+            if !seen.insert(key) {
+                continue;
+            }
+            let title = entry
+                .get("Title")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    folder
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("漫画")
+                        .to_string()
+                });
+            let mut last_page = entry
+                .get("LastPage")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !last_page.is_empty() && Path::new(&last_page).is_absolute() {
+                if let Ok(rel) = Path::new(&last_page).strip_prefix(&folder) {
+                    last_page = rel.to_string_lossy().into_owned();
+                }
+            }
+            let page_index = entry.get("PageIndex").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            let page_count = entry.get("PageCount").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            let last_read = entry
+                .get("LastRead")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let favorite = entry
+                .get("Favorite")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            doc.books.push(MangaBook {
+                folder: folder.to_string_lossy().into_owned(),
+                title,
+                page_index,
+                page_count,
+                last_page,
+                last_read,
+                favorite,
+            });
+            added += 1;
         }
-        let page_index = entry.get("PageIndex").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-        let page_count = entry.get("PageCount").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-        let last_read = entry
-            .get("LastRead")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
-        let favorite = entry
-            .get("Favorite")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false);
-        doc.books.push(MangaBook {
-            folder: folder.to_string_lossy().into_owned(),
-            title,
-            page_index,
-            page_count,
-            last_page,
-            last_read,
-            favorite,
-        });
-        added += 1;
-    }
-    doc.revision += 1;
-    save_json_atomic(lib_path, &doc).map_err(|e| e.to_string())?;
-    Ok((added, doc))
+        Ok((added, true))
+    })
 }
 
 pub fn load_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
@@ -702,29 +749,336 @@ pub fn load_json_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path)
     serde_json::from_str(&raw).unwrap_or_default()
 }
 
-pub fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+/// 只在清单不存在时返回默认值，读取或解析失败直接反馈。
+pub fn load_library_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(format!("读取清单失败 [{}]：{e}", path.display())),
+    };
+    let json = raw.trim_start_matches('\u{feff}');
+    if !json.trim_start().starts_with('{') {
+        return Err(format!("清单格式无效 [{}]：根节点必须是 JSON 对象", path.display()));
+    }
+    serde_json::from_str(json).map_err(|e| format!("解析清单失败 [{}]：{e}", path.display()))
+}
+
+/// 以最新清单执行视频库读改写。闭包返回 `(结果, 是否提交)`，提交时统一递增修订号。
+pub fn update_videos<R>(
+    path: &Path,
+    edit: impl FnOnce(&mut VideoLibraryDoc) -> Result<(R, bool), String>,
+) -> Result<R, String> {
+    update_library(path, |doc| &mut doc.revision, edit).map(|(result, _)| result)
+}
+
+/// 以最新清单执行书架读改写。闭包返回 `(结果, 是否提交)`，提交时统一递增修订号。
+pub fn update_manga<R>(
+    path: &Path,
+    edit: impl FnOnce(&mut MangaLibraryDoc) -> Result<(R, bool), String>,
+) -> Result<R, String> {
+    update_library(path, |doc| &mut doc.revision, edit).map(|(result, _)| result)
+}
+
+fn update_library<T, R>(
+    path: &Path,
+    revision: impl Fn(&mut T) -> &mut u64,
+    edit: impl FnOnce(&mut T) -> Result<(R, bool), String>,
+) -> Result<(R, T), String>
+where
+    T: DeserializeOwned + Default + Serialize,
+{
+    let _lock = lock_library(path).map_err(|e| format!("锁定清单失败 [{}]：{e}", path.display()))?;
+    let mut doc = load_library_json(path)?;
+    let next_revision = revision(&mut doc)
+        .checked_add(1)
+        .ok_or_else(|| format!("清单修订号超出范围 [{}]", path.display()))?;
+    let (result, changed) = edit(&mut doc)?;
+    if changed {
+        *revision(&mut doc) = next_revision;
+        save_json_atomic(path, &doc).map_err(|e| format!("保存清单失败 [{}]：{e}", path.display()))?;
+    }
+    Ok((result, doc))
+}
+
+fn create_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn lock_library(path: &Path) -> io::Result<File> {
+    create_parent_dir(path)?;
+    // 锁文件留在原位，原子替换清单时所有写入仍锁定同一个文件。
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    open_exclusive(&lock_path, &mut options)
+}
+
+#[cfg(windows)]
+fn open_exclusive(path: &std::ffi::OsStr, options: &mut OpenOptions) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    options.share_mode(0);
+    loop {
+        match options.open(path) {
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => return result,
         }
     }
-    let json = serde_json::to_string_pretty(value)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let tmp_path = PathBuf::from(tmp);
-    {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(json.as_bytes())?;
-        f.sync_all()?;
+}
+
+#[cfg(unix)]
+fn open_exclusive(path: &std::ffi::OsStr, options: &mut OpenOptions) -> io::Result<File> {
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
     }
-    fs::rename(tmp_path, path)?;
-    Ok(())
+    const LOCK_EX: std::os::raw::c_int = 2;
+    let file = options.open(path)?;
+    loop {
+        // file 持有有效描述符，关闭时系统释放锁。
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+struct PendingFile {
+    path: PathBuf,
+}
+
+impl PendingFile {
+    fn create(target: &Path, suffix: &str) -> io::Result<(Self, File)> {
+        static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
+
+        create_parent_dir(target)?;
+        let target_name = target.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "目标缺少文件名")
+        })?;
+        let pid = std::process::id();
+        loop {
+            let id = NEXT_TEMP_FILE.fetch_add(1, AtomicOrdering::Relaxed);
+            let mut name = target_name.to_os_string();
+            name.push(format!(".{pid}.{id}.tmp{suffix}"));
+            let path = target.with_file_name(name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((Self { path }, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn publish(mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.path.clear();
+        Ok(())
+    }
+}
+
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let (pending, mut file) = PendingFile::create(path, "")?;
+    let written = file.write_all(&json).and_then(|()| file.sync_all());
+    drop(file);
+    written?;
+    pending.publish(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let id = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "_tmp_vdl_library_{}_{id}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("无法创建测试目录：{e}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn video_library_serializes_writes_from_two_processes() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        const CHILD_ENV: &str = "VDL_TEST_VIDEO_LIBRARY_DIR";
+        if let Some(dir) = std::env::var_os(CHILD_ENV) {
+            let dir = PathBuf::from(dir);
+            fs::write(dir.join("child-ready"), b"").unwrap();
+            update_videos(&dir.join("video_library.json"), |doc| {
+                assert!(doc.videos[0].favorite);
+                doc.videos[0].position_ms = 500;
+                Ok(((), true))
+            })
+            .unwrap();
+            return;
+        }
+
+        let dir = TestDir::new();
+        let path = dir.0.join("video_library.json");
+        update_videos(&path, |doc| {
+            doc.videos.push(VideoEntry { path: "clip.mp4".into(), ..Default::default() });
+            Ok(((), true))
+        })
+        .unwrap();
+        let mut child = update_videos(&path, |doc| {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "library::tests::video_library_serializes_writes_from_two_processes"])
+                .env(CHILD_ENV, &dir.0)
+                .spawn()
+                .unwrap();
+            let ready = dir.0.join("child-ready");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready.is_file() {
+                assert!(child.try_wait().unwrap().is_none(), "子进程没有进入测试");
+                assert!(Instant::now() < deadline, "等待子进程进入测试超时");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            doc.videos[0].favorite = true;
+            Ok((child, true))
+        })
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        let doc: VideoLibraryDoc = load_library_json(&path).unwrap();
+        assert_eq!(doc.revision, 3);
+        assert!(doc.videos[0].favorite);
+        assert_eq!(doc.videos[0].position_ms, 500);
+    }
+
+    #[test]
+    fn manga_concurrent_import_remove_and_progress_preserve_each_change() {
+        use std::sync::Barrier;
+
+        let dir = TestDir::new();
+        let path = dir.0.join("manga_library.json");
+        let imported = dir.0.join("import.json");
+        fs::write(&imported, br#"{"Books":[{"Folder":"new","Title":"Imported"}]}"#).unwrap();
+        update_manga(&path, |doc| {
+            for folder in ["keep", "remove"] {
+                doc.books.push(MangaBook { folder: folder.into(), ..Default::default() });
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+        let start = Barrier::new(3);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                assert_eq!(import_yiejian_json(&path, &imported).unwrap().0, 1);
+            });
+            scope.spawn(|| {
+                start.wait();
+                assert!(remove_manga_entry(&path, None, "remove", false).unwrap().removed_record);
+            });
+            start.wait();
+            for _ in 0..8 {
+                update_manga(&path, |doc| {
+                    let book = doc.books.iter_mut().find(|book| book.folder == "keep").unwrap();
+                    book.page_index += 1;
+                    Ok(((), true))
+                })
+                .unwrap();
+            }
+        });
+        let doc: MangaLibraryDoc = load_library_json(&path).unwrap();
+        assert_eq!(doc.revision, 11);
+        assert_eq!(doc.books.len(), 2);
+        assert_eq!(doc.books[0].folder, "keep");
+        assert_eq!(doc.books[0].page_index, 8);
+        assert_eq!(doc.books[1].title, "Imported");
+    }
+
+    #[test]
+    fn malformed_manifests_block_disk_deletion_and_preserve_original_bytes() {
+        let dir = TestDir::new();
+        let video_lib = dir.0.join("video_library.json");
+        let manga_lib = dir.0.join("manga_library.json");
+        let video = dir.0.join("clip.mp4");
+        let book = dir.0.join("book");
+        fs::write(&video, b"video").unwrap();
+        fs::create_dir(&book).unwrap();
+        fs::write(&video_lib, br#"{"videos":["#).unwrap();
+        fs::write(&manga_lib, b"[]").unwrap();
+
+        assert!(remove_video_entry(&video_lib, &dir.0, &video.to_string_lossy(), true).is_err());
+        assert!(remove_manga_entry(&manga_lib, None, &book.to_string_lossy(), true).is_err());
+        assert!(video.is_file());
+        assert!(book.is_dir());
+        assert_eq!(fs::read(&video_lib).unwrap(), br#"{"videos":["#);
+        assert_eq!(fs::read(&manga_lib).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn video_cover_reuses_cache_for_legacy_entry_and_rejects_unlisted_video() {
+        let dir = TestDir::new();
+        let lib = dir.0.join("video_library.json");
+        let video = dir.0.join("clip.mp4");
+        fs::write(&video, b"video").unwrap();
+        let path = video.to_string_lossy();
+        let json = serde_json::json!({ "videos": [{ "path": path, "title": "旧记录" }] });
+        fs::write(&lib, format!("\u{feff}{json}")).unwrap();
+        let cover = cover_cache_file(&dir.0, &path);
+        fs::create_dir_all(cover.parent().unwrap()).unwrap();
+        fs::write(&cover, b"cached").unwrap();
+        assert_eq!(ensure_library_video_cover(&lib, &dir.0, &path).unwrap(), Some(cover));
+        assert!(ensure_library_video_cover(&lib, &dir.0, "unknown.mp4").is_err());
+        assert_eq!(load_library_json::<VideoLibraryDoc>(&lib).unwrap().revision, 0);
+    }
+
+    #[test]
+    fn first_manga_page_matches_recursive_natural_sort() {
+        let dir = TestDir::new();
+        assert_eq!(first_manga_page(&dir.0).unwrap(), None);
+        for chapter in ["ch10", "ch2"] {
+            fs::create_dir(dir.0.join(chapter)).unwrap();
+            for page in ["p10.jpg", "p2.webp", "p1.txt"] {
+                fs::write(dir.0.join(chapter).join(page), b"img").unwrap();
+            }
+        }
+        let first = first_manga_page(&dir.0).unwrap();
+        assert_eq!(first, scan_pages(&dir.0).unwrap().into_iter().next());
+        assert_eq!(first, Some(dir.0.join("ch2").join("p2.webp")));
+    }
 
     #[test]
     fn natural_sort_handles_episode_numbers() {

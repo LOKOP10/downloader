@@ -6,6 +6,7 @@ Spider_XHS 的 X-s/X-t/X-S-Common、b1、x-rap-param 都由 ``node`` 子进程�
 
 from __future__ import annotations
 
+from importlib.util import find_spec
 import os
 import shutil
 import subprocess
@@ -24,6 +25,15 @@ def node_popen_kwargs() -> dict:
     return {'creationflags': flags}
 
 
+def find_playwright_node() -> str:
+    """返回 Playwright 随附的 Node 路径，适用于可移动 Python 和开发环境。"""
+    spec = find_spec("playwright")
+    if spec is None or not spec.origin:
+        return ""
+    path = os.path.join(os.path.dirname(spec.origin), "driver", "node.exe")
+    return path if os.path.isfile(path) else ""
+
+
 def get_node_cmd() -> str:
     """返回可执行的 node 路径（字符串），找不到时抛 RuntimeError。
 
@@ -31,7 +41,7 @@ def get_node_cmd() -> str:
       1. 打包运行时：exe 同目录 node.exe，其次 onefile 解压目录里的
          Playwright ``playwright/driver/node.exe``；
       2. 开发期，向上找项目根 / 仓库根的 ``node.exe``；
-      3. 系统 PATH 上的 ``node``。
+      3. Python 环境中 Playwright 自带的 Node，最后使用系统 PATH。
     """
     # 1) 打包：优先 sidecar，其次 Playwright 自带的 driver/node.exe
     if getattr(sys, 'frozen', False):
@@ -56,8 +66,7 @@ def get_node_cmd() -> str:
         if os.path.isfile(node):
             return node
 
-    # 3) 系统 PATH
-    node = shutil.which('node')
+    node = find_playwright_node() or shutil.which('node')
     if node:
         return node
 

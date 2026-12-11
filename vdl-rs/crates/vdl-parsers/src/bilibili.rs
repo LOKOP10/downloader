@@ -1,4 +1,5 @@
 //! Bilibili 单作品解析（原生 Rust WBI MD5 签名 + DASH / durl + upos CDN 优选）。
+use crate::{check_http_block, parse_block_reason, ParseBlockReason};
 use md5::{Digest, Md5};
 use regex::Regex;
 use serde_json::Value;
@@ -6,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
-use vdl_core::domain::{DEFAULT_USER_AGENT, host_of};
+use vdl_core::domain::{host_of, Platform, DEFAULT_USER_AGENT};
 use vdl_core::http_pool::HttpPool;
 use vdl_core::models::{clean_cookie, VideoInfo};
 
@@ -187,15 +188,38 @@ fn wbi_sign_with_keys(params: &BTreeMap<String, String>, img_key: &str, sub_key:
     signed
 }
 
-async fn guest_buvid(pool: &HttpPool) -> String {
+fn check_bili_response(resp: &reqwest::Response) -> Result<(), String> {
+    check_http_block(resp, Platform::Bilibili)?;
+    let url = resp.url();
+    if url.host_str() == Some("passport.bilibili.com")
+        && url.path().trim_end_matches('/') == "/login"
+    {
+        return Err(ParseBlockReason::LoginRequired.error("B 站要求登录"));
+    }
+    Ok(())
+}
+
+fn check_bili_api_block(path: &str, body: &Value) -> Result<(), String> {
+    match body["code"].as_i64() {
+        // 游客读取 nav 可能正常报告未登录，它只是可选的 WBI 签名准备。
+        Some(-101) if path != "/x/web-interface/nav" => {
+            Err(ParseBlockReason::LoginRequired.error("B 站要求登录（接口错误 -101）"))
+        }
+        Some(code @ (-352 | -412)) => Err(ParseBlockReason::VerificationRequired
+            .error(format_args!("B 站安全策略拒绝访问（接口错误 {code}）"))),
+        _ => Ok(()),
+    }
+}
+
+async fn guest_buvid(pool: &HttpPool) -> Result<String, String> {
     if let Some(cached) = buvid_cache().read().unwrap().as_ref() {
         if cached.ts.elapsed() < Duration::from_secs(43200) {
-            return cached.cookie.clone();
+            return Ok(cached.cookie.clone());
         }
     }
     let url = format!("{BILI_API}/x/frontend/finger/spi");
     let Ok(client) = pool.client_for(&url) else {
-        return String::new();
+        return Ok(String::new());
     };
     let Ok(resp) = client
         .get(&url)
@@ -205,18 +229,20 @@ async fn guest_buvid(pool: &HttpPool) -> String {
         .send()
         .await
     else {
-        return String::new();
+        return Ok(String::new());
     };
+    check_bili_response(&resp)?;
     let Ok(payload) = resp.json::<Value>().await else {
-        return String::new();
+        return Ok(String::new());
     };
+    check_bili_api_block("/x/frontend/finger/spi", &payload)?;
     if payload.get("code").and_then(|v| v.as_i64()) != Some(0) {
-        return String::new();
+        return Ok(String::new());
     }
     let b3 = payload["data"]["b_3"].as_str().unwrap_or("");
     let b4 = payload["data"]["b_4"].as_str().unwrap_or("");
     if b3.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -230,7 +256,7 @@ async fn guest_buvid(pool: &HttpPool) -> String {
         cookie: val.clone(),
         ts: Instant::now(),
     });
-    val
+    Ok(val)
 }
 
 async fn bili_get(
@@ -241,7 +267,7 @@ async fn bili_get(
     signed: bool,
 ) -> Result<Value, String> {
     if signed {
-        if let Some((ik, sk)) = get_wbi_keys(pool, cookie).await {
+        if let Some((ik, sk)) = get_wbi_keys(pool, cookie).await? {
             let wts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -259,7 +285,7 @@ async fn bili_get_raw(
     cookie: &str,
 ) -> Result<Value, String> {
     let eff_cookie = if cookie.trim().is_empty() {
-        guest_buvid(pool).await
+        guest_buvid(pool).await?
     } else {
         clean_cookie(cookie)
     };
@@ -282,7 +308,9 @@ async fn bili_get_raw(
         req = req.header("Cookie", eff_cookie);
     }
     let resp = req.send().await.map_err(|e| format!("B 站接口请求失败: {e}"))?;
+    check_bili_response(&resp)?;
     let body: Value = resp.json().await.map_err(|e| format!("B 站返回非 JSON: {e}"))?;
+    check_bili_api_block(path, &body)?;
     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 {
         let msg = body
@@ -294,16 +322,20 @@ async fn bili_get_raw(
     Ok(body.get("data").cloned().unwrap_or(Value::Null))
 }
 
-async fn get_wbi_keys(pool: &HttpPool, cookie: &str) -> Option<(String, String)> {
+async fn get_wbi_keys(pool: &HttpPool, cookie: &str) -> Result<Option<(String, String)>, String> {
     if let Some(c) = wbi_cache().read().unwrap().as_ref() {
         if c.ts.elapsed() < Duration::from_secs(3600) {
-            return Some((c.img_key.clone(), c.sub_key.clone()));
+            return Ok(Some((c.img_key.clone(), c.sub_key.clone())));
         }
     }
-    let data = bili_get_raw(pool, "/x/web-interface/nav", BTreeMap::new(), cookie)
-        .await
-        .ok()?;
-    let wbi = data.get("wbi_img")?;
+    let data = match bili_get_raw(pool, "/x/web-interface/nav", BTreeMap::new(), cookie).await {
+        Ok(data) => data,
+        Err(error) if parse_block_reason(&error).is_some() => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    let Some(wbi) = data.get("wbi_img") else {
+        return Ok(None);
+    };
     let extract = |key: &str| -> String {
         wbi.get(key)
             .and_then(|v| v.as_str())
@@ -319,23 +351,23 @@ async fn get_wbi_keys(pool: &HttpPool, cookie: &str) -> Option<(String, String)>
     let ik = extract("img_url");
     let sk = extract("sub_url");
     if ik.is_empty() || sk.is_empty() {
-        return None;
+        return Ok(None);
     }
     *wbi_cache().write().unwrap() = Some(CachedWbi {
         img_key: ik.clone(),
         sub_key: sk.clone(),
         ts: Instant::now(),
     });
-    Some((ik, sk))
+    Ok(Some((ik, sk)))
 }
 
-async fn resolve_bili_url(pool: &HttpPool, raw_url: &str) -> String {
+async fn resolve_bili_url(pool: &HttpPool, raw_url: &str) -> Result<String, String> {
     let host = host_of(raw_url);
     if !matches!(host.as_str(), "b23.tv" | "bili2233.cn") {
-        return raw_url.to_string();
+        return Ok(raw_url.to_string());
     }
     let Ok(client) = pool.client_for(raw_url) else {
-        return raw_url.to_string();
+        return Ok(raw_url.to_string());
     };
     if let Ok(resp) = client
         .get(raw_url)
@@ -344,13 +376,14 @@ async fn resolve_bili_url(pool: &HttpPool, raw_url: &str) -> String {
         .send()
         .await
     {
-        return resp.url().to_string();
+        check_bili_response(&resp)?;
+        return Ok(resp.url().to_string());
     }
-    raw_url.to_string()
+    Ok(raw_url.to_string())
 }
 
 pub async fn parse_bilibili(pool: &HttpPool, url: &str, cookie: &str) -> Result<VideoInfo, String> {
-    let resolved = resolve_bili_url(pool, url).await;
+    let resolved = resolve_bili_url(pool, url).await?;
     let bv_re = Regex::new(r"(BV[0-9A-Za-z]{10})").unwrap();
     let av_re = Regex::new(r"(?:^|/|\b)av(\d+)").unwrap();
     let mut view_params = BTreeMap::new();

@@ -2,8 +2,8 @@
 use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use vdl_core::downloader::{DownloadCandidate, DownloadManager, EnqueueRequest};
 use vdl_core::http_pool::HttpPool;
@@ -11,7 +11,8 @@ use vdl_core::media_proxy::MediaProxyServer;
 use vdl_core::models::{DownloadedIndex, TaskStatus, VideoInfo};
 use vdl_core::proxy::{ProxyManager, ProxyMode};
 use vdl_core::transport::{
-    download_to_file, probe_total, temp_mux_path, TransportError, SEGMENT_MIN_SIZE,
+    cleanup_temp_artifacts, download_to_file, probe_total, temp_mux_path, TransportError,
+    SEGMENT_CHUNK_MIN, SEGMENT_MIN_SIZE,
 };
 
 #[tokio::test]
@@ -84,6 +85,351 @@ async fn segmented_download_reassembles_exact_bytes() {
     assert_eq!(disk_bytes.len(), payload.len());
     assert_eq!(disk_bytes, payload);
     let _ = fs::remove_dir_all(&dir);
+}
+
+struct TransportTestDir(std::path::PathBuf);
+
+impl TransportTestDir {
+    fn new() -> Self {
+        static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let pid = std::process::id();
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("_tmp_vdl_transport_{pid}_{timestamp}_{id}"));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TransportTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn read_test_range(socket: &mut tokio::net::TcpStream) -> Option<(usize, usize)> {
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    let mut range = None;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+            return range;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("range") {
+                let (start, end) = value.trim().strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                range = Some((start.parse().unwrap(), end.parse().unwrap()));
+            }
+        }
+    }
+}
+
+async fn transport_test_server<F>(respond: F) -> String
+where
+    F: Fn(Option<(usize, usize)>) -> (String, Vec<u8>) + Send + Sync + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let respond = Arc::new(respond);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let respond = respond.clone();
+            tokio::spawn(async move {
+                let range = read_test_range(&mut socket).await;
+                let (head, body) = respond(range);
+                if socket.write_all(head.as_bytes()).await.is_ok() {
+                    let _ = socket.write_all(&body).await;
+                }
+            });
+        }
+    });
+    format!("http://{addr}/media.mp4")
+}
+
+fn transport_test_response(status: &str, headers: &str, body: &[u8]) -> (String, Vec<u8>) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+        body.len()
+    );
+    (head, body.to_vec())
+}
+
+fn transport_test_partial(start: usize, end: usize, total: usize, body: &[u8]) -> (String, Vec<u8>) {
+    transport_test_response(
+        "206 Partial Content",
+        &format!("Content-Range: bytes {start}-{end}/{total}\r\n"),
+        body,
+    )
+}
+
+#[tokio::test]
+async fn transport_segment_protocol_mismatch_restarts_as_full_download() {
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        ProbeRange,
+        Ignored,
+        MissingRange,
+        Start,
+        End,
+        Total,
+        Length,
+        ExtraChunk,
+        Unsatisfiable,
+    }
+
+    let len = SEGMENT_MIN_SIZE as usize + 1024;
+    let payload = Arc::new((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    for fault in [
+        Fault::ProbeRange,
+        Fault::Ignored,
+        Fault::MissingRange,
+        Fault::Start,
+        Fault::End,
+        Fault::Total,
+        Fault::Length,
+        Fault::ExtraChunk,
+        Fault::Unsatisfiable,
+    ] {
+        let segment_hits = Arc::new(AtomicUsize::new(0));
+        let full_hits = Arc::new(AtomicUsize::new(0));
+        let segments = segment_hits.clone();
+        let full = full_hits.clone();
+        let data = payload.clone();
+        let url = transport_test_server(move |range| {
+            let Some((start, end)) = range else {
+                full.fetch_add(1, Ordering::Relaxed);
+                // 模拟完整 GET 取得较短的新版本，同时检查旧暂存尾部被截断。
+                return transport_test_response("200 OK", "", &data[..len - 17]);
+            };
+            if (start, end) == (0, 0) {
+                let offset = usize::from(matches!(fault, Fault::ProbeRange));
+                return transport_test_partial(offset, offset, len, &data[offset..=offset]);
+            }
+            segments.fetch_add(1, Ordering::Relaxed);
+            let body = &data[start..=end];
+            match fault {
+                Fault::Ignored => transport_test_response("200 OK", "", &data),
+                Fault::MissingRange => transport_test_response("206 Partial Content", "", body),
+                Fault::Start => transport_test_partial(start + 1, end, len, body),
+                Fault::End => transport_test_partial(start, end - 1, len, body),
+                Fault::Total => transport_test_partial(start, end, len + 1, body),
+                Fault::Length => transport_test_partial(start, end, len, &body[..body.len() - 1]),
+                Fault::ExtraChunk => {
+                    let head = format!(
+                        "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\nContent-Range: bytes {start}-{end}/{len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let mut wire = format!("{:x}\r\n", body.len()).into_bytes();
+                    wire.extend_from_slice(body);
+                    wire.extend_from_slice(b"\r\n1\r\nX\r\n0\r\n\r\n");
+                    (head, wire)
+                }
+                Fault::Unsatisfiable => transport_test_response("416 Range Not Satisfiable", "", b""),
+                Fault::ProbeRange => transport_test_partial(start, end, len, body),
+            }
+        })
+        .await;
+        let dir = TransportTestDir::new();
+        let out = dir.0.join("video.mp4");
+        fs::write(&out, b"previous output").unwrap();
+        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let n = download_to_file(&pool, &url, "", &out, 4, true, cancel, |_, _, _| {})
+            .await
+            .unwrap_or_else(|err| panic!("{fault:?}: {err}"));
+
+        assert_eq!(segment_hits.load(Ordering::Relaxed) > 0, !matches!(fault, Fault::ProbeRange), "{fault:?}");
+        assert_eq!(full_hits.load(Ordering::Relaxed), 1, "{fault:?}");
+        assert_eq!(n as usize, len - 17, "{fault:?}");
+        assert!(fs::read(&out).unwrap() == payload[..len - 17], "{fault:?}");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1, "{fault:?}");
+    }
+}
+
+#[tokio::test]
+async fn transport_segment_retries_only_unwritten_bytes_after_disconnect() {
+    let len = SEGMENT_MIN_SIZE as usize + 1024;
+    let first_end = SEGMENT_CHUNK_MIN as usize - 1;
+    let half = (first_end + 1) / 2;
+    let payload = Arc::new((0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let data = payload.clone();
+    let resumed = Arc::new(AtomicBool::new(false));
+    let saw_resume = resumed.clone();
+    let url = transport_test_server(move |range| {
+        let Some((start, end)) = range else {
+            return transport_test_response("500 Unexpected Single Download", "", b"");
+        };
+        let mut reply = transport_test_partial(start, end, len, &data[start..=end]);
+        if (start, end) == (0, first_end) {
+            reply.1.truncate(half);
+        }
+        if (start, end) == (half, first_end) {
+            saw_resume.store(true, Ordering::Relaxed);
+        }
+        reply
+    })
+    .await;
+    let dir = TransportTestDir::new();
+    let out = dir.0.join("video.mp4");
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let n = download_to_file(&pool, &url, "", &out, 4, true, cancel, |_, _, _| {})
+        .await
+        .unwrap();
+
+    assert!(resumed.load(Ordering::Relaxed));
+    assert_eq!(n as usize, len);
+    assert!(fs::read(&out).unwrap() == *payload);
+}
+
+#[tokio::test]
+async fn transport_single_fallback_rejects_an_unsolicited_partial_response() {
+    let len = SEGMENT_MIN_SIZE as usize + 1024;
+    let url = transport_test_server(move |range| match range {
+        Some((0, 0)) => transport_test_partial(0, 0, len, b"x"),
+        Some(_) => transport_test_response("200 OK", "", b"ignored range"),
+        None => transport_test_partial(0, 0, len, b"x"),
+    })
+    .await;
+    let dir = TransportTestDir::new();
+    let out = dir.0.join("video.mp4");
+    fs::write(&out, b"previous output").unwrap();
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let err = download_to_file(&pool, &url, "", &out, 4, true, cancel, |_, _, _| {})
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, TransportError::InvalidContent(_)));
+    assert_eq!(fs::read(&out).unwrap(), b"previous output");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn transport_access_limits_stop_probe_retry_and_range_fallback() {
+    for (connections, accept_probe, challenge) in [(1, false, false), (2, false, false), (2, true, false), (2, true, true)] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let full_requests = Arc::new(AtomicUsize::new(0));
+        let hits_server = hits.clone();
+        let full_server = full_requests.clone();
+        let url = transport_test_server(move |range| {
+            hits_server.fetch_add(1, Ordering::Relaxed);
+            if range.is_none() {
+                full_server.fetch_add(1, Ordering::Relaxed);
+            }
+            if accept_probe && range == Some((0, 0)) {
+                return transport_test_partial(0, 0, SEGMENT_MIN_SIZE as usize, b"a");
+            }
+            if challenge {
+                transport_test_response("403 Forbidden", "cf-mitigated: challenge\r\n", b"")
+            } else {
+                transport_test_response("429 Too Many Requests", "", b"")
+            }
+        })
+        .await;
+        let dir = TransportTestDir::new();
+        let out = dir.0.join("video.mp4");
+        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let err = download_to_file(&pool, &url, "", &out, connections, true, cancel, |_, _, _| {})
+            .await
+            .unwrap_err();
+
+        assert!(err.stops_automatic_retries());
+        if challenge {
+            assert!(matches!(err, TransportError::VerificationRequired(_)));
+        } else {
+            assert!(matches!(err, TransportError::RateLimited));
+        }
+        let count = hits.load(Ordering::Relaxed);
+        if accept_probe {
+            assert!((2..=3).contains(&count));
+        } else {
+            assert_eq!(count, 1);
+        }
+        assert_eq!(full_requests.load(Ordering::Relaxed), usize::from(connections == 1));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn transport_concurrent_downloads_keep_distinct_staging_files() {
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = format!("http://{}/slow.mp4", listener.local_addr().unwrap());
+    let release = Arc::new(Notify::new());
+    let release_body = release.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(read_test_range(&mut socket).await.is_none());
+        let (head, body) = transport_test_response("200 OK", "", b"slow output");
+        socket.write_all(head.as_bytes()).await.unwrap();
+        release_body.notified().await;
+        socket.write_all(&body).await.unwrap();
+    });
+    let dir = TransportTestDir::new();
+    let out = dir.0.join("video.mp4");
+    let legacy_part = dir.0.join("video.mp4.part");
+    fs::write(&out, b"previous output").unwrap();
+    fs::write(&legacy_part, b"legacy staging").unwrap();
+    let started = Arc::new(Notify::new());
+    let progress = started.clone();
+    let slow_out = out.clone();
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let slow_pool = pool.clone();
+    let slow = tokio::spawn(async move {
+        let cancel = Arc::new(AtomicBool::new(false));
+        download_to_file(&slow_pool, &slow_url, "", &slow_out, 1, false, cancel, move |got, _, _| {
+            if got == 0 {
+                progress.notify_one();
+            }
+        })
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), started.notified()).await.unwrap();
+
+    let failing_url = transport_test_server(|_| transport_test_response("503 Service Unavailable", "", b"")).await;
+    let cancel = Arc::new(AtomicBool::new(false));
+    assert!(download_to_file(&pool, &failing_url, "", &out, 1, false, cancel.clone(), |_, _, _| {})
+        .await
+        .is_err());
+    assert_eq!(fs::read(&out).unwrap(), b"previous output");
+    assert_eq!(fs::read(&legacy_part).unwrap(), b"legacy staging");
+    cleanup_temp_artifacts(&out);
+    assert!(!legacy_part.exists());
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+
+    let fast_url = transport_test_server(|_| transport_test_response("200 OK", "", b"fast output")).await;
+    download_to_file(&pool, &fast_url, "", &out, 1, false, cancel, |_, _, _| {}).await.unwrap();
+    assert_eq!(fs::read(&out).unwrap(), b"fast output");
+    release.notify_one();
+    server.await.unwrap();
+    assert_eq!(slow.await.unwrap().unwrap(), b"slow output".len() as u64);
+    assert_eq!(fs::read(&out).unwrap(), b"slow output");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn transport_failed_atomic_replace_keeps_old_output() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TransportTestDir::new();
+    let out = dir.0.join("video.mp4");
+    fs::write(&out, b"previous output").unwrap();
+    let locked = fs::OpenOptions::new().read(true).share_mode(0).open(&out).unwrap();
+    let url = transport_test_server(|_| transport_test_response("200 OK", "", b"replacement")).await;
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let err = download_to_file(&pool, &url, "", &out, 1, false, cancel, |_, _, _| {})
+        .await
+        .unwrap_err();
+    drop(locked);
+
+    assert!(matches!(err, TransportError::Io(_)));
+    assert_eq!(fs::read(&out).unwrap(), b"previous output");
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -975,7 +1321,7 @@ async fn segmented_cancel_leaves_zero_part_residue() {
 
     assert!(matches!(res, Err(TransportError::Cancelled)), "期望 Cancelled，实际: {res:?}");
     assert!(!out.exists(), "取消后不应残留目标文件");
-    assert!(!dir.join("seg_cancel.mp4.part").exists(), "取消后不应残留 .part 文件");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "取消后不应残留 .part 文件");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1020,7 +1366,7 @@ async fn single_stream_cancel_leaves_zero_part_residue() {
 
     assert!(matches!(res, Err(TransportError::Cancelled)), "期望 Cancelled，实际: {res:?}");
     assert!(!out.exists());
-    assert!(!dir.join("single_cancel.mp4.part").exists());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "取消后不应残留 .part 文件");
     let _ = fs::remove_dir_all(&dir);
 }
 

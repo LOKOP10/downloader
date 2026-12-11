@@ -1,6 +1,10 @@
 //! 本地媒体处理工具（基于内置/同级 ffmpeg.exe：WebP 转换、MP4→GIF、帧导出、封面抽取）。
+use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -59,24 +63,106 @@ pub fn find_ffprobe(base_dir: &Path) -> Option<PathBuf> {
     })
 }
 
-fn new_hidden_cmd(program: &str) -> Command {
+fn new_hidden_cmd(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
-pub fn run_ffmpeg(ffmpeg: &Path, args: &[&str]) -> Result<(), String> {
-    let mut cmd = Command::new(ffmpeg);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd
+fn check_ffmpeg_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("已取消".into());
+    }
+    Ok(())
+}
+
+fn start_ffmpeg(
+    ffmpeg: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    stderr: Stdio,
+    cancel: Option<&AtomicBool>,
+) -> Result<Child, String> {
+    check_ffmpeg_cancel(cancel)?;
+    new_hidden_cmd(ffmpeg)
         .args(args)
-        .output()
-        .map_err(|e| format!("无法启动 ffmpeg: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let tail: String = err.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .map_err(|e| format!("无法启动 ffmpeg: {e}"))
+}
+
+fn stop_ffmpeg(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_ffmpeg(
+    child: &mut Child,
+    cancel: Option<&AtomicBool>,
+    mut on_tick: Option<&mut dyn FnMut()>,
+) -> Result<ExitStatus, String> {
+    let outcome = if cancel.is_none() && on_tick.is_none() {
+        child.wait().map_err(|e| format!("等待 ffmpeg 状态失败: {e}"))
+    } else {
+        let mut last_tick: Option<Instant> = None;
+        loop {
+            if let Err(err) = check_ffmpeg_cancel(cancel) {
+                break Err(err);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Err(e) => break Err(format!("等待 ffmpeg 状态失败: {e}")),
+                Ok(None) => {}
+            }
+            if let Some(tick) = &mut on_tick {
+                if last_tick.is_none_or(|t| t.elapsed() >= Duration::from_millis(180)) {
+                    last_tick = Some(Instant::now());
+                    tick();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    };
+    if outcome.is_err() {
+        stop_ffmpeg(child);
+    }
+    outcome
+}
+
+fn ffmpeg_log_tail(log: &str) -> String {
+    let mut lines = log.lines().rev().take(6).collect::<Vec<_>>();
+    lines.reverse();
+    lines.join("\n")
+}
+
+pub fn run_ffmpeg(ffmpeg: &Path, args: &[&str]) -> Result<(), String> {
+    run_ffmpeg_cancellable(ffmpeg, args, None)
+}
+
+fn run_ffmpeg_cancellable(
+    ffmpeg: &Path,
+    args: &[&str],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
+    let mut child = start_ffmpeg(ffmpeg, args, Stdio::piped(), cancel)?;
+    let mut stderr = child.stderr.take().expect("ffmpeg 的标准错误已重定向");
+    let reader = match std::thread::Builder::new().spawn(move || {
+        let mut log = Vec::new();
+        let _ = stderr.read_to_end(&mut log);
+        log
+    }) {
+        Ok(reader) => reader,
+        Err(err) => {
+            stop_ffmpeg(&mut child);
+            return Err(format!("无法读取 ffmpeg 日志: {err}"));
+        }
+    };
+    let status = wait_ffmpeg(&mut child, cancel, None);
+    let log = reader.join().unwrap_or_default();
+    if !status?.success() {
+        let tail = ffmpeg_log_tail(&String::from_utf8_lossy(&log));
         return Err(format!("ffmpeg 执行失败: {tail}"));
     }
     Ok(())
@@ -84,10 +170,20 @@ pub fn run_ffmpeg(ffmpeg: &Path, args: &[&str]) -> Result<(), String> {
 
 /// DASH / 双源音视频无损合并：明确映射 `0:v:0` + `1:a:0` 并执行 `-c copy -movflags +faststart`。
 pub fn mux_video_audio(ffmpeg: &Path, video: &Path, audio: &Path, output: &Path) -> Result<(), String> {
+    mux_video_audio_cancellable(ffmpeg, video, audio, output, None)
+}
+
+pub(crate) fn mux_video_audio_cancellable(
+    ffmpeg: &Path,
+    video: &Path,
+    audio: &Path,
+    output: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), String> {
     let v = video.to_string_lossy();
     let a = audio.to_string_lossy();
     let o = output.to_string_lossy();
-    run_ffmpeg(
+    run_ffmpeg_cancellable(
         ffmpeg,
         &[
             "-y",
@@ -105,6 +201,7 @@ pub fn mux_video_audio(ffmpeg: &Path, video: &Path, audio: &Path, output: &Path)
             "+faststart",
             &o,
         ],
+        cancel,
     )
 }
 
@@ -309,65 +406,19 @@ fn run_ffmpeg_with_progress(
     args: &[String],
     progress_path: &Path,
     log_path: &Path,
-    cancel: Option<&std::sync::atomic::AtomicBool>,
+    cancel: Option<&AtomicBool>,
     mut on_tick: impl FnMut(&Path),
 ) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err("已取消".into());
-    }
+    check_ffmpeg_cancel(cancel)?;
     let log_file = std::fs::File::create(log_path).map_err(|e| format!("无法创建日志: {e}"))?;
-    let mut cmd = Command::new(ffmpeg);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    let mut child = cmd
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::from(log_file))
-        .spawn()
-        .map_err(|e| format!("无法启动 ffmpeg: {e}"))?;
-
-    let mut last_tick = std::time::Instant::now()
-        .checked_sub(std::time::Duration::from_millis(300))
-        .unwrap_or_else(std::time::Instant::now);
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("已取消".into());
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    let tail = std::fs::read_to_string(log_path)
-                        .unwrap_or_default()
-                        .lines()
-                        .rev()
-                        .take(6)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    return Err(format!("FFmpeg 执行失败（{}）：{tail}", status.code().unwrap_or(-1)));
-                }
-                return Ok(());
-            }
-            Ok(None) => {
-                if last_tick.elapsed() >= std::time::Duration::from_millis(180) {
-                    last_tick = std::time::Instant::now();
-                    on_tick(progress_path);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(60));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("等待 ffmpeg 状态失败: {e}"));
-            }
-        }
+    let mut child = start_ffmpeg(ffmpeg, args, Stdio::from(log_file), cancel)?;
+    let status = wait_ffmpeg(&mut child, cancel, Some(&mut || on_tick(progress_path)))?;
+    if !status.success() {
+        let log = std::fs::read_to_string(log_path).unwrap_or_default();
+        let tail = ffmpeg_log_tail(&log);
+        return Err(format!("FFmpeg 执行失败（{}）：{tail}", status.code().unwrap_or(-1)));
     }
+    Ok(())
 }
 
 /// 进阶 MP4 → GIF：对齐 Python `mp4_to_gif.py`（palettegen+paletteuse、抖动、色彩数、循环、覆盖保护、取消与进度）。
@@ -379,10 +430,7 @@ pub fn mp4_to_gif_advanced(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     mut on_progress: impl FnMut(u64, u64, &str),
 ) -> Result<GifResult, String> {
-    use std::sync::atomic::Ordering;
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err("已取消".into());
-    }
+    check_ffmpeg_cancel(cancel)?;
     if !input.is_file() {
         return Err(format!("找不到输入文件：{}", input.display()));
     }
@@ -567,6 +615,7 @@ pub fn mp4_to_gif_advanced(
         return Err("FFmpeg 未生成有效 GIF 输出".into());
     }
     on_progress(total_ms, total_ms, "编码完成，正在保存 …");
+    check_ffmpeg_cancel(cancel)?;
 
     if output.exists() {
         if !opts.overwrite {
@@ -1289,6 +1338,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn ffmpeg_wait_kills_and_reaps_a_cancelled_process() {
+        let mut child = new_hidden_cmd("cmd.exe")
+            .args(["/d", "/c", "set /p vdl_test_wait="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _input = child.stdin.take().unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut request_cancel = || cancel.store(true, Ordering::Relaxed);
+        let result = wait_ffmpeg(&mut child, Some(&cancel), Some(&mut request_cancel));
+        assert_eq!(result.unwrap_err(), "已取消");
+        assert!(child.try_wait().unwrap().is_some());
+    }
 
     #[test]
     fn parse_and_format_time_matches_py_frame_export() {

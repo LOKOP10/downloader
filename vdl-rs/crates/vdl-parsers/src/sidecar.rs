@@ -1,16 +1,195 @@
 //! 持久化 Python Sidecar 守护桥接（零多次冷启动开销，覆盖 yt-dlp、禁漫反混淆下载、Edge 登录、抖音作者全量批量抓取、动态 WebP 合成）。
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 use vdl_core::models::VideoInfo;
 use vdl_core::paths::discover_runtime_paths;
 
+const STREAM_EXIT_GRACE: Duration = Duration::from_secs(2);
+const STREAM_CLEANUP_GRACE: Duration = Duration::from_millis(800);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+mod windows_process {
+    use super::{io, Child, Command};
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::ptr;
+
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInformation {
+        basic_limit_information: BasicLimitInformation,
+        io_counters: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ThreadEntry {
+        size: u32,
+        usage: u32,
+        thread_id: u32,
+        owner_process_id: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
+        fn SetInformationJobObject(
+            job: RawHandle,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn TerminateJobObject(job: RawHandle, exit_code: u32) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> RawHandle;
+        fn Thread32First(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn Thread32Next(snapshot: RawHandle, entry: *mut ThreadEntry) -> i32;
+        fn OpenThread(access: u32, inherit: i32, thread_id: u32) -> RawHandle;
+        fn GetProcessIdOfThread(thread: RawHandle) -> u32;
+        fn ResumeThread(thread: RawHandle) -> u32;
+    }
+
+    pub(super) struct ProcessTree(OwnedHandle);
+
+    impl ProcessTree {
+        pub(super) fn terminate(&self) {
+            // 句柄始终指向本次启动的 Job，进程退出或 PID 复用都不会改变其身份。
+            unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+        }
+    }
+
+    pub(super) fn spawn_managed(command: &mut Command) -> io::Result<(Child, ProcessTree)> {
+        // 先挂入 Job 再运行，确保 venv 启动器还未创建实际 Python 进程。
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let mut limits = ExtendedLimitInformation::default();
+        limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ptr::from_ref(&limits).cast(),
+                size_of::<ExtendedLimitInformation>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let child = command
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .spawn()?;
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| io::Error::other("缺少 Sidecar 进程句柄"))?;
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        resume_primary_thread(
+            child
+                .id()
+                .ok_or_else(|| io::Error::other("缺少 Sidecar PID"))?,
+        )?;
+        Ok((child, ProcessTree(job)))
+    }
+
+    fn resume_primary_thread(pid: u32) -> io::Result<()> {
+        // std::process::Command 关闭了初始线程句柄。挂起的新进程此时只有主线程。
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot as isize == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        let mut entry = ThreadEntry {
+            size: size_of::<ThreadEntry>() as u32,
+            ..Default::default()
+        };
+        let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+        while found != 0 {
+            if entry.owner_process_id == pid {
+                let thread = unsafe {
+                    OpenThread(
+                        THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                        0,
+                        entry.thread_id,
+                    )
+                };
+                if thread.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+                if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } == pid {
+                    return match unsafe { ResumeThread(thread.as_raw_handle()) } {
+                        1 => Ok(()),
+                        u32::MAX => Err(io::Error::last_os_error()),
+                        _ => Err(io::Error::other("Sidecar 主线程未恢复运行")),
+                    };
+                }
+            }
+            entry.size = size_of::<ThreadEntry>() as u32;
+            found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+        }
+        Err(io::Error::other("未找到 Sidecar 主线程"))
+    }
+}
+
+#[cfg(windows)]
+use windows_process::{spawn_managed, ProcessTree};
+
+#[cfg(not(windows))]
+struct ProcessTree;
+
+#[cfg(not(windows))]
+impl ProcessTree {
+    fn terminate(&self) {}
+}
+
+#[cfg(not(windows))]
+fn spawn_managed(command: &mut Command) -> io::Result<(Child, ProcessTree)> {
+    Ok((command.spawn()?, ProcessTree))
+}
 
 pub fn find_sidecar_python(_hint: &Path) -> Option<(PathBuf, PathBuf)> {
     let rt = discover_runtime_paths();
@@ -33,6 +212,8 @@ pub fn core_override_dir() -> PathBuf {
 const RESIDENT_BRIDGE_PY: &str = r##"
 import dataclasses, hashlib, json, logging, os, sys, tempfile, traceback
 
+# Embeddable Python uses its ._pth file and leaves the working directory out.
+sys.path.insert(0, os.getcwd())
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 sys.stdin.reconfigure(encoding="utf-8")
 
@@ -278,8 +459,9 @@ for raw in sys.stdin:
 
 /// 短命流式任务脚本（用于 WebP 转换、禁漫下载等长耗时/可取消/需逐帧或逐页报进度的任务）。
 const STREAM_JOB_PY: &str = r##"
-import json, logging, sys
+import json, logging, os, sys, threading
 
+sys.path.insert(0, os.getcwd())
 sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
 sys.stdin.reconfigure(encoding="utf-8")
 
@@ -302,6 +484,15 @@ _sl.addHandler(_sh)
 
 from app.core import browser_bridge, proxy as core_proxy
 
+def _watch_cancel(cancel):
+    try:
+        # Rust 关闭 stdin 即取消。直接读文件描述符，避免解释器退出时争用缓冲锁。
+        os.read(sys.stdin.fileno(), 1)
+    except OSError:
+        pass
+    finally:
+        cancel.set()
+
 try:
     req = json.loads(sys.stdin.readline())
     cmd = req.get("cmd", "")
@@ -315,6 +506,8 @@ try:
         _emit({"type": "progress", "done": int(done), "total": int(total), "message": str(msg)})
 
     if cmd == "convert_webp":
+        cancel = threading.Event()
+        threading.Thread(target=_watch_cancel, args=(cancel,), daemon=True).start()
         from app.core.webp_converter import merge_webps
         out = merge_webps(
             p.get("sources", []),
@@ -322,8 +515,10 @@ try:
             background=p.get("background", "#ffffff"),
             crf=int(p.get("crf", 18)),
             overwrite=bool(p.get("overwrite", False)),
+            cancel=cancel,
             progress_cb=_on_progress,
             ffmpeg=p.get("ffmpeg") or None,
+            work_dir=req.get("work_dir"),
         )
         _emit({"type": "result", "ok": True, "data": out})
     elif cmd == "download_jmcomic":
@@ -362,49 +557,83 @@ except Exception as e:
 
 struct WorkerProc {
     child: Child,
+    tree: Arc<ProcessTree>,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
 }
 
 static WORKER: OnceLock<Arc<Mutex<Option<WorkerProc>>>> = OnceLock::new();
-static WORKER_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WORKER_TREE: StdMutex<Option<Weak<ProcessTree>>> = StdMutex::new(None);
+static SIDECAR_CLOSING: AtomicBool = AtomicBool::new(false);
+static STREAM_RUNS: StdMutex<Vec<Weak<StreamRun>>> = StdMutex::new(Vec::new());
+static NEXT_STREAM_DIR: AtomicU64 = AtomicU64::new(0);
 
 fn worker_slot() -> &'static Arc<Mutex<Option<WorkerProc>>> {
     WORKER.get_or_init(|| Arc::new(Mutex::new(None)))
 }
 
-/// 窗口退出前无锁快速清理常驻 Sidecar 子进程，避免关窗后后台残留 `python.exe`。
-pub fn shutdown_worker_best_effort() {
-    let pid = WORKER_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+fn stop_worker() {
+    let mut worker_tree = WORKER_TREE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(tree) = worker_tree.take().and_then(|tree| tree.upgrade()) {
+        tree.terminate();
+    }
     if let Ok(mut guard) = worker_slot().try_lock() {
-        if let Some(mut w) = guard.take() {
-            let _ = w.child.start_kill();
+        if let Some(mut worker) = guard.take() {
+            let _ = worker.child.start_kill();
         }
     }
-    if pid != 0 {
-        #[cfg(windows)]
+}
+
+/// 应用退出时先通知流式任务自行退出，再回收仍在运行的进程树和临时目录。
+pub fn shutdown_worker_best_effort() {
+    SIDECAR_CLOSING.store(true, Ordering::Release);
+    stop_worker();
+    let deadline = Instant::now() + STREAM_EXIT_GRACE;
+    let runs = loop {
         {
-            use std::os::windows::process::CommandExt;
-            let mut killer = std::process::Command::new("taskkill");
-            killer.creation_flags(CREATE_NO_WINDOW);
-            let _ = killer.args(["/F", "/T", "/PID", &pid.to_string()]).output();
+            let mut active = STREAM_RUNS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.retain(|run| run.strong_count() != 0);
+            if active.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                break std::mem::take(&mut *active);
+            }
         }
+        std::thread::sleep(CANCEL_POLL);
+    };
+    let runs: Vec<_> = runs.into_iter().filter_map(|run| run.upgrade()).collect();
+    for run in &runs {
+        run.tree.terminate();
+    }
+    let deadline = Instant::now() + STREAM_CLEANUP_GRACE;
+    for run in runs {
+        run.clean_directory(deadline);
     }
 }
 
 async fn ensure_worker(hint: &Path) -> Result<(), String> {
     let mut guard = worker_slot().lock().await;
+    let mut worker_tree = WORKER_TREE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if SIDECAR_CLOSING.load(Ordering::Acquire) {
+        return Err("Sidecar 正在退出".into());
+    }
     if let Some(ref mut w) = *guard {
-        if w.child.try_wait().ok().flatten().is_none() {
+        if worker_tree.is_some() && matches!(w.child.try_wait(), Ok(None)) {
             return Ok(());
         }
     }
+    *guard = None;
     let (py, proj_root) = find_sidecar_python(hint)
         .ok_or_else(|| "未找到 Python Sidecar (.venv) 环境".to_string())?;
     let mut cmd = Command::new(&py);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.current_dir(&proj_root)
         .env("PYTHONUTF8", "1")
         .env("VDL_CORE_OVERRIDE", core_override_dir())
@@ -416,12 +645,15 @@ async fn ensure_worker(hint: &Path) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|e| format!("启动 Sidecar 失败: {e}"))?;
-    WORKER_PID.store(child.id().unwrap_or(0), std::sync::atomic::Ordering::SeqCst);
+    let (mut child, tree) =
+        spawn_managed(&mut cmd).map_err(|e| format!("启动 Sidecar 失败: {e}"))?;
+    let tree = Arc::new(tree);
     let stdin = child.stdin.take().ok_or("Sidecar stdin missing")?;
     let stdout = child.stdout.take().ok_or("Sidecar stdout missing")?;
+    *worker_tree = Some(Arc::downgrade(&tree));
     *guard = Some(WorkerProc {
         child,
+        tree,
         stdin: BufWriter::new(stdin),
         stdout: BufReader::new(stdout),
         next_id: 1,
@@ -441,25 +673,14 @@ pub async fn call_sidecar(
     let req_id = w.next_id;
     w.next_id += 1;
 
-    let line = json!({ "id": req_id, "cmd": cmd_name, "params": params }).to_string();
-    w.stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("Sidecar 写入失败: {e}"))?;
-    w.stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|e| format!("Sidecar 换行失败: {e}"))?;
-    w.stdin
-        .flush()
-        .await
-        .map_err(|e| format!("Sidecar flush 失败: {e}"))?;
-
+    let mut line = json!({ "id": req_id, "cmd": cmd_name, "params": params }).to_string();
+    line.push('\n');
     let mut resp_line = String::new();
-    let read_res = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        w.stdout.read_line(&mut resp_line),
-    )
+    let read_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        w.stdin.write_all(line.as_bytes()).await?;
+        w.stdin.flush().await?;
+        w.stdout.read_line(&mut resp_line).await
+    })
     .await;
 
     match read_res {
@@ -489,10 +710,13 @@ pub async fn call_sidecar(
         }
         _ => {
             // 超时或 EOF：清理已损坏的子进程以备下次重建
-            WORKER_PID.store(0, std::sync::atomic::Ordering::SeqCst);
-            let _ = w.child.kill().await;
+            w.tree.terminate();
+            let _ = w.child.start_kill();
             *guard = None;
-            Err(format!("Sidecar 命令 `{cmd_name}` 超时或异常退出"))
+            match read_res {
+                Ok(Err(err)) => Err(format!("Sidecar 命令 `{cmd_name}` 通信失败：{err}")),
+                _ => Err(format!("Sidecar 命令 `{cmd_name}` 超时或异常退出")),
+            }
         }
     }
 }
@@ -519,14 +743,10 @@ pub async fn core_update_rollback(hint: &Path) -> Result<Value, String> {
 
 /// 重启常驻 Sidecar，让刚装上的覆盖版本生效（下次调用会自动重新拉起）。
 pub fn restart_sidecar() {
-    shutdown_worker_best_effort();
+    stop_worker();
 }
 
-pub async fn warmup_worker(
-    hint: &Path,
-    proxy_mode: &str,
-    proxy_value: &str,
-) -> Result<(), String> {
+pub async fn warmup_worker(hint: &Path, proxy_mode: &str, proxy_value: &str) -> Result<(), String> {
     let params = json!({
         "proxy_mode": proxy_mode,
         "proxy_value": proxy_value,
@@ -557,24 +777,106 @@ pub struct UserPostsPage {
     pub limited: bool,
 }
 
-/// 异步流式执行 Sidecar 重任务（不阻塞常驻解析通道，支持逐帧/逐页进度与即时 kill 取消）。
+struct StreamRun {
+    tree: ProcessTree,
+    work_dir: StdMutex<Option<PathBuf>>,
+}
+
+impl StreamRun {
+    fn clean_directory(&self, deadline: Instant) {
+        let mut dir = self
+            .work_dir
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(path) = dir.take() else { return };
+        loop {
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => return,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                Err(e) if Instant::now() >= deadline => {
+                    vdl_core::applog::append(
+                        "WARNING",
+                        "sidecar",
+                        &format!("清理 Sidecar 任务目录失败（{}）：{e}", path.display()),
+                    );
+                    *dir = Some(path);
+                    return;
+                }
+                Err(_) => std::thread::sleep(CANCEL_POLL),
+            }
+        }
+    }
+}
+
+struct StreamTask {
+    child: Child,
+    run: Arc<StreamRun>,
+}
+
+impl StreamTask {
+    fn terminate(&mut self) {
+        self.run.tree.terminate();
+        let _ = self.child.start_kill();
+    }
+}
+
+impl Drop for StreamTask {
+    fn drop(&mut self) {
+        self.terminate();
+        self.run
+            .clean_directory(Instant::now() + STREAM_CLEANUP_GRACE);
+    }
+}
+
+fn make_stream_directory(root: &Path, params: &Value) -> io::Result<Option<PathBuf>> {
+    let Some(destination) = params["destination"].as_str().map(|value| root.join(value)) else {
+        return Ok(None);
+    };
+    if !destination
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+    {
+        return Ok(None);
+    }
+    let Some(parent) = destination.parent() else {
+        return Ok(None);
+    };
+    // 帧、编码文件和目标文件保持在同一文件系统，保留原子提交行为。
+    std::fs::create_dir_all(parent)?;
+    loop {
+        let id = NEXT_STREAM_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("webp-mp4-{:x}-{id:x}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(Some(path)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn stream_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    SIDECAR_CLOSING.load(Ordering::Acquire)
+        || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// 异步执行 Sidecar 流式任务，WebP 通过 stdin 关闭信号先协作取消。
 pub async fn call_sidecar_streaming<F>(
     hint: &Path,
     cmd_name: &str,
     params: Value,
-    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    cancel: Option<Arc<AtomicBool>>,
     mut on_progress: F,
 ) -> Result<Value, String>
 where
     F: FnMut(u64, u64, String),
 {
-    use std::sync::atomic::Ordering;
-
+    if stream_cancelled(cancel.as_deref()) {
+        return Err("已取消".into());
+    }
     let (py, proj_root) = find_sidecar_python(hint)
         .ok_or_else(|| "未找到 Python Sidecar (.venv) 环境".to_string())?;
     let mut cmd = Command::new(&py);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.current_dir(&proj_root)
         .env("PYTHONUTF8", "1")
         .env("VDL_CORE_OVERRIDE", core_override_dir())
@@ -586,75 +888,128 @@ where
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|e| format!("启动 Sidecar 任务失败: {e}"))?;
-    let mut stdin = BufWriter::new(child.stdin.take().ok_or("Sidecar stdin missing")?);
-    let mut stdout = BufReader::new(child.stdout.take().ok_or("Sidecar stdout missing")?);
-
-    let line = json!({ "cmd": cmd_name, "params": params }).to_string();
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("写入 Sidecar 失败: {e}"))?;
-    stdin.write_all(b"\n").await.map_err(|e| format!("写入换行失败: {e}"))?;
-    stdin.flush().await.map_err(|e| format!("flush 失败: {e}"))?;
-    drop(stdin);
-
-    let mut line_buf = String::new();
-    loop {
-        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+    let cooperative = cmd_name == "convert_webp";
+    let (mut task, work_dir) = {
+        let mut active = STREAM_RUNS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stream_cancelled(cancel.as_deref()) {
             return Err("已取消".into());
         }
-        line_buf.clear();
-        let read_fut = stdout.read_line(&mut line_buf);
-        let n = tokio::select! {
-            res = read_fut => res.map_err(|e| format!("读取 Sidecar 输出失败: {e}"))?,
-            _ = async {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-                    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        break;
-                    }
-                }
-            } => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err("已取消".into());
-            }
+        let (child, tree) =
+            spawn_managed(&mut cmd).map_err(|e| format!("启动 Sidecar 任务失败: {e}"))?;
+        let work_dir = if cooperative {
+            make_stream_directory(&proj_root, &params)
+                .map_err(|e| format!("创建 WebP 任务目录失败：{e}"))?
+        } else {
+            None
         };
-        if n == 0 {
-            let _ = child.wait().await;
-            return Err(format!("Sidecar 任务 `{cmd_name}` 意外提前退出"));
+        let run = Arc::new(StreamRun {
+            tree,
+            work_dir: StdMutex::new(work_dir.clone()),
+        });
+        active.retain(|run| run.strong_count() != 0);
+        active.push(Arc::downgrade(&run));
+        (StreamTask { child, run }, work_dir)
+    };
+    let mut stdin = Some(BufWriter::new(
+        task.child.stdin.take().ok_or("Sidecar stdin missing")?,
+    ));
+    let mut stdout =
+        BufReader::new(task.child.stdout.take().ok_or("Sidecar stdout missing")?).lines();
+    let mut line = json!({ "cmd": cmd_name, "params": params, "work_dir": work_dir }).to_string();
+    line.push('\n');
+
+    let timeout = if cmd_name == "login_site" {
+        Duration::from_secs(7 * 60)
+    } else {
+        Duration::from_secs(2 * 60 * 60)
+    };
+    let request = async {
+        let writer = stdin.as_mut().expect("Sidecar stdin is open");
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("写入 Sidecar 失败: {e}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("Sidecar flush 失败: {e}"))?;
+        if !cooperative {
+            drop(stdin.take());
         }
-        if let Ok(v) = serde_json::from_str::<Value>(line_buf.trim()) {
-            match v["type"].as_str().unwrap_or("") {
-                "log" => {
-                    let lvl = v["level"].as_str().unwrap_or("INFO");
-                    let mod_name = v["module"].as_str().unwrap_or("sidecar");
-                    let msg = v["message"].as_str().unwrap_or("");
-                    if !msg.is_empty() {
-                        vdl_core::applog::append(lvl, mod_name, msg);
-                    }
-                }
-                "progress" => {
-                    let done = v["done"].as_u64().unwrap_or(0);
-                    let total = v["total"].as_u64().unwrap_or(0);
-                    let msg = v["message"].as_str().unwrap_or("").to_string();
-                    on_progress(done, total, msg);
-                }
-                "result" => {
-                    let _ = child.wait().await;
-                    if v["ok"].as_bool() == Some(true) {
-                        return Ok(v["data"].clone());
-                    } else {
-                        return Err(v["error"].as_str().unwrap_or("任务执行失败").to_string());
-                    }
-                }
-                _ => {}
+        read_stream_result(&mut stdout, cmd_name, &mut on_progress).await
+    };
+    let response = tokio::select! {
+        biased;
+        _ = async {
+            while !stream_cancelled(cancel.as_deref()) {
+                tokio::time::sleep(CANCEL_POLL).await;
             }
+        } => Err("已取消".to_string()),
+        result = tokio::time::timeout(timeout, request) => {
+            result.map_err(|_| format!("Sidecar 任务 `{cmd_name}` 超时"))
+        }
+    };
+    drop(stdin);
+
+    let deadline = tokio::time::Instant::now() + STREAM_EXIT_GRACE;
+    let result = match response {
+        Ok(result) => result,
+        Err(reason) if cooperative => {
+            // 同时排空 stdout，允许 Python 在提交前清理，或返回刚刚提交的结果。
+            tokio::time::timeout_at(
+                deadline,
+                read_stream_result(&mut stdout, cmd_name, |_, _, _| {}),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(reason)
+        }
+        Err(reason) => {
+            task.terminate();
+            Err(reason)
+        }
+    };
+    let _ = tokio::time::timeout_at(deadline, task.child.wait()).await;
+    result
+}
+
+async fn read_stream_result(
+    stdout: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    cmd_name: &str,
+    mut on_progress: impl FnMut(u64, u64, String),
+) -> Result<Value, String> {
+    while let Some(line) = stdout
+        .next_line()
+        .await
+        .map_err(|e| format!("读取 Sidecar 输出失败: {e}"))?
+    {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        match v["type"].as_str().unwrap_or("") {
+            "log" => {
+                let lvl = v["level"].as_str().unwrap_or("INFO");
+                let mod_name = v["module"].as_str().unwrap_or("sidecar");
+                let msg = v["message"].as_str().unwrap_or("");
+                if !msg.is_empty() {
+                    vdl_core::applog::append(lvl, mod_name, msg);
+                }
+            }
+            "progress" => {
+                let done = v["done"].as_u64().unwrap_or(0);
+                let total = v["total"].as_u64().unwrap_or(0);
+                let msg = v["message"].as_str().unwrap_or("").to_string();
+                on_progress(done, total, msg);
+            }
+            "result" if v["ok"].as_bool() == Some(true) => return Ok(v["data"].clone()),
+            "result" => return Err(v["error"].as_str().unwrap_or("任务执行失败").to_string()),
+            _ => {}
         }
     }
+    Err(format!("Sidecar 任务 `{cmd_name}` 意外提前退出"))
 }
 
 #[cfg(test)]

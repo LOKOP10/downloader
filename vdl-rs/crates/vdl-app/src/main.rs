@@ -16,11 +16,7 @@ use wry::WebViewBuilder;
 
 use vdl_core::applog;
 use vdl_core::config::{resolve_theme_dark, ConfigStore};
-use vdl_core::downloader::DownloadManager;
-use vdl_core::http_pool::HttpPool;
-use vdl_core::media_proxy::MediaProxyServer;
 use vdl_core::paths::discover_runtime_paths;
-use vdl_core::proxy::{ProxyManager, ProxyMode};
 use vdl_parsers::extract_sniffable_link;
 
 const HTML_INDEX: &str = include_str!("../ui/index.html");
@@ -139,6 +135,7 @@ enum UserEvent {
     MinimizeWindow,
     MaximizeToggle,
     CloseWindow,
+    ExitReady,
     SetThemeStyle { dark: bool, mica: bool },
     SetFullscreen(bool),
 }
@@ -316,54 +313,27 @@ fn main() -> wry::Result<()> {
         rt_paths.seed_config_path.as_deref(),
     );
     let snap = cfg_store.snapshot();
-    let proxy = ProxyManager::new(ProxyMode::parse(&snap.proxy_mode), &snap.proxy_value);
-    let pool = HttpPool::new(proxy.clone());
-    let downloader = DownloadManager::new(
-        pool.clone(),
-        rt_paths.app_base_dir.clone(),
-        snap.max_concurrent,
-        snap.segment_download,
-        snap.segment_connections,
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (progress_tx, mut progress_rx) = tokio::sync::broadcast::channel(256);
+    let state = Arc::new(
+        rt.block_on(AppState::start(cfg_store, rt_paths, t0, event_tx, progress_tx))
+            .expect("media proxy bind"),
     );
-    let media_proxy = rt
-        .block_on(MediaProxyServer::start(pool.isolated_fork()))
-        .expect("media proxy bind");
-
-    let boot_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let downloader = state.downloader.clone();
     applog::info(
         "main",
-        format!(
-            "启动 v{} | 目录={} | 代理={} | 初始化={:.2}ms",
-            env!("CARGO_PKG_VERSION"),
-            rt_paths.app_base_dir.display(),
-            proxy.describe().0,
-            boot_ms
-        ),
+        format!("启动 v{} | 目录={}", env!("CARGO_PKG_VERSION"), state.rt_paths.app_base_dir.display()),
     );
-
-    let (event_tx, mut event_rx) = tokio::sync::broadcast::channel::<serde_json::Value>(256);
 
     if smoke_test {
         if let Some(zip_bytes) = embedded_ffmpeg_zip_bytes() {
             if let Err(e) = vdl_core::media_tools::ensure_ffmpeg_from_zip_bytes(
-                &rt_paths.tools_dir,
+                &state.rt_paths.tools_dir,
                 zip_bytes,
             ) {
                 applog::warn("ffmpeg", format!("启动自动释出内置 FFmpeg 失败: {e}"));
             }
         }
-        let state = Arc::new(AppState {
-            config: cfg_store,
-            rt_paths,
-            proxy,
-            pool,
-            downloader,
-            media_proxy,
-            boot_ms,
-            event_tx,
-            tool_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            suppressed_clipboard: Arc::new(std::sync::Mutex::new(Vec::new())),
-        });
         let init_res = rt.block_on(dispatch_ipc(
             state,
             IpcRequest {
@@ -376,32 +346,13 @@ fn main() -> wry::Result<()> {
         return Ok(());
     }
 
-    let state = Arc::new(AppState {
-        config: cfg_store,
-        rt_paths,
-        proxy,
-        pool,
-        downloader: downloader.clone(),
-        media_proxy,
-        boot_ms,
-        event_tx,
-        tool_cancels: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        suppressed_clipboard: Arc::new(std::sync::Mutex::new(Vec::new())),
-    });
-
     spawn_clipboard_watcher(state.clone(), rt.handle());
-    let warmup_dir = state.rt_paths.app_base_dir.clone();
-    let warmup_pmode = snap.proxy_mode.clone();
-    let warmup_pval = snap.proxy_value.clone();
-    rt.spawn(async move {
-        let _ = vdl_parsers::sidecar::warmup_worker(&warmup_dir, &warmup_pmode, &warmup_pval).await;
-    });
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy_loop = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("视频下载器 v2.1.1")
+        .with_title(format!("视频下载器 v{}", env!("CARGO_PKG_VERSION")))
         .with_window_icon(load_window_icon())
         .with_inner_size(LogicalSize::new(1180.0, 780.0))
         .with_min_inner_size(LogicalSize::new(880.0, 580.0))
@@ -413,35 +364,57 @@ fn main() -> wry::Result<()> {
     #[cfg(windows)]
     apply_win11_dark_style(&window, initial_dark, snap.mica_effect);
 
-    // 订阅任务状态变更并主动推送至前端（含下载完成自动入库视频库 + 复制到剪贴板）
-    let mut rx = downloader.subscribe();
-    let proxy_push = proxy_loop.clone();
+    // 下载完成后的入库与剪贴板操作独立于 UI 进度广播。
+    let (completion_tx, mut completion_rx) = tokio::sync::mpsc::unbounded_channel();
+    downloader.set_completion_sender(completion_tx);
     let state_on_task = state.clone();
-    rt.spawn(async move {
-        let mut recorded_done = std::collections::HashSet::<String>::new();
+    let (drain_tx, mut drain_rx) = tokio::sync::oneshot::channel();
+    let completion_worker = rt.spawn(async move {
+        let mut draining = false;
         loop {
-            let task = match rx.recv().await {
-                Ok(t) => t,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            let task = tokio::select! {
+                _ = &mut drain_rx, if !draining => {
+                    completion_rx.close();
+                    draining = true;
+                    continue;
+                }
+                task = completion_rx.recv() => task,
             };
-            if matches!(task.status, vdl_core::models::TaskStatus::Completed)
-                && recorded_done.insert(task.task_id.clone())
-            {
-                state_on_task.on_task_completed(&task);
-            }
-            let payload = json!({ "type": "task_update", "task": task });
-            let script = format!("window.__vdlDispatch && window.__vdlDispatch({payload});");
-            let _ = proxy_push.send_event(UserEvent::EvalScript(script));
+            let Some(task) = task else { break; };
+            let state = state_on_task.clone();
+            let _ = tokio::task::spawn_blocking(move || state.on_task_completed(&task)).await;
         }
     });
 
-    // 订阅自定义后台事件推送（如工具异步进度/完成、禁漫实时进度等）
-    let proxy_ev_push = proxy_loop.clone();
+    let mut task_rx = downloader.subscribe();
+    let proxy_push = proxy_loop.clone();
     rt.spawn(async move {
-        while let Ok(payload) = event_rx.recv().await {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            let payload = tokio::select! {
+                biased;
+                event = event_rx.recv() => match event {
+                    Some(payload) => payload,
+                    None => break,
+                },
+                task = task_rx.recv() => match task {
+                    Ok(task) => json!({ "type": "task_update", "task": task }),
+                    Err(RecvError::Lagged(_)) => {
+                        task_rx = downloader.subscribe();
+                        json!({ "type": "task_snapshot", "tasks": downloader.all_tasks() })
+                    }
+                    Err(RecvError::Closed) => break,
+                },
+                progress = progress_rx.recv() => match progress {
+                    Ok(payload) => payload,
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                },
+            };
             let script = format!("window.__vdlDispatch && window.__vdlDispatch({payload});");
-            let _ = proxy_ev_push.send_event(UserEvent::EvalScript(script));
+            if proxy_push.send_event(UserEvent::EvalScript(script)).is_err() {
+                break;
+            }
         }
     });
 
@@ -513,6 +486,9 @@ fn main() -> wry::Result<()> {
             true
         })
         .with_ipc_handler(move |req| {
+            if ipc_state.is_closing() {
+                return;
+            }
             let Ok(parsed) = serde_json::from_str::<IpcRequest>(req.body()) else {
                 return;
             };
@@ -565,18 +541,34 @@ fn main() -> wry::Result<()> {
         })
         .build(&window)?;
 
-    fn initiate_clean_exit(window: &tao::window::Window, control_flow: &mut ControlFlow) {
-        static EXIT_GUARD: std::sync::Once = std::sync::Once::new();
-        window.set_visible(false);
-        EXIT_GUARD.call_once(|| {
-            vdl_parsers::sidecar::shutdown_worker_best_effort();
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(1200));
-                std::process::exit(0);
+    let mut completion_exit = Some((drain_tx, completion_worker));
+    let exit_runtime = rt.handle().clone();
+    let mut initiate_clean_exit = {
+        let state = state.clone();
+        move |window: &tao::window::Window| {
+            if !state.begin_shutdown() {
+                return;
+            }
+            window.set_visible(false);
+            let state = state.clone();
+            let done = completion_exit.take();
+            let events = proxy_loop.clone();
+            exit_runtime.spawn(async move {
+                let drained = tokio::time::timeout(Duration::from_secs(8), async {
+                    tokio::join!(state.downloader.wait_idle(), state.wait_for_tools());
+                    if let Some((drain, worker)) = done {
+                        let _ = drain.send(());
+                        let _ = worker.await;
+                    }
+                }).await;
+                if drained.is_err() {
+                    applog::warn("main", "退出时等待后台任务清理超时");
+                }
+                let _ = tokio::task::spawn_blocking(vdl_parsers::sidecar::shutdown_worker_best_effort).await;
+                let _ = events.send_event(UserEvent::ExitReady);
             });
-        });
-        *control_flow = ControlFlow::Exit;
-    }
+        }
+    };
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -584,10 +576,7 @@ fn main() -> wry::Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => initiate_clean_exit(&window, control_flow),
-            Event::LoopDestroyed => {
-                vdl_parsers::sidecar::shutdown_worker_best_effort();
-            }
+            } => initiate_clean_exit(&window),
             Event::UserEvent(ue) => match ue {
                 UserEvent::EvalScript(js) => {
                     let _ = webview.evaluate_script(&js);
@@ -601,7 +590,8 @@ fn main() -> wry::Result<()> {
                 UserEvent::MaximizeToggle => {
                     window.set_maximized(!window.is_maximized());
                 }
-                UserEvent::CloseWindow => initiate_clean_exit(&window, control_flow),
+                UserEvent::CloseWindow => initiate_clean_exit(&window),
+                UserEvent::ExitReady => *control_flow = ControlFlow::Exit,
                 UserEvent::SetThemeStyle { dark: _dark, mica: _mica } => {
                     #[cfg(windows)]
                     apply_win11_dark_style(&window, _dark, _mica);

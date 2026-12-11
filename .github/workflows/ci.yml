@@ -13,8 +13,12 @@ permissions:
 
 jobs:
   test-and-build:
-    name: Rust 测试与编译 (Windows)
+    name: Rust ${{ matrix.rust }} (Windows)
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [stable, "1.88.0"]
     defaults:
       run:
         working-directory: vdl-rs
@@ -25,7 +29,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          targets: x86_64-pc-windows-msvc
 
       - name: 配置 Cargo 缓存
         uses: actions/cache@v4
@@ -36,19 +43,28 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             vdl-rs/target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('vdl-rs/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-${{ matrix.rust }}-${{ hashFiles('vdl-rs/Cargo.lock') }}
 
       - name: 切换 CI 走官方 crates.io 源
         run: |
           Remove-Item -LiteralPath '.cargo/config.toml' -ErrorAction SilentlyContinue
 
+      - name: 校验最低 Rust 版本
+        if: matrix.rust != 'stable'
+        env:
+          VDL_EMBED_FFMPEG: "0"
+        run: cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc
+
       - name: 运行全量单元测试与集成测试
+        if: matrix.rust == 'stable'
         run: cargo test --workspace --locked
 
       - name: 编译 Release 桌面端与 CLI
+        if: matrix.rust == 'stable'
         run: cargo build --release --locked -p vdl-app -p vdl-cli
 
-      - name: 归档产物与 Sidecar 运行时
+      - name: 归档 CI 二进制与 Sidecar 源码
+        if: matrix.rust == 'stable'
         uses: actions/upload-artifact@v4
         with:
           name: vdl-rs-windows-x64

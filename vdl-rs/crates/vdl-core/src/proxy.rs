@@ -77,9 +77,11 @@ impl ProxyManager {
 
     pub fn configure(&self, mode: ProxyMode, manual: &str) {
         let mut g = self.inner.write().expect("proxy lock poisoned");
-        g.mode = mode;
-        g.manual = manual.to_string();
-        g.cache = None;
+        if g.mode != mode || g.manual != manual {
+            g.mode = mode;
+            g.manual = manual.to_string();
+            g.cache = None;
+        }
     }
 
     pub fn mode(&self) -> ProxyMode {
@@ -136,19 +138,42 @@ impl ProxyManager {
                         .or(registered),
                 };
                 let mut g = self.inner.write().expect("proxy lock poisoned");
-                g.cache = Some(SystemCache {
-                    url: effective.clone(),
-                    checked_at: Instant::now(),
-                });
+                if g.mode == mode && g.manual == manual {
+                    g.cache = Some(SystemCache {
+                        url: effective.clone(),
+                        checked_at: Instant::now(),
+                    });
+                }
                 effective
             }
+        }
+    }
+
+    pub fn describe_cached(&self) -> String {
+        let g = self.inner.read().expect("proxy lock poisoned");
+        match g.mode {
+            ProxyMode::System => match &g.cache {
+                Some(cache) => Self::format_description(g.mode, cache.url.as_deref()),
+                None => "跟随系统：正在检测代理".to_string(),
+            },
+            ProxyMode::Manual => {
+                let normalized = normalize_manual(&g.manual);
+                let url = (!normalized.is_empty()).then(|| format!("http://{normalized}"));
+                Self::format_description(g.mode, url.as_deref())
+            }
+            ProxyMode::Off => Self::format_description(g.mode, None),
         }
     }
 
     pub fn describe(&self) -> (String, Option<String>) {
         let mode = self.mode();
         let active = self.active_proxy();
-        let desc = match (mode, &active) {
+        let desc = Self::format_description(mode, active.as_deref());
+        (desc, active)
+    }
+
+    fn format_description(mode: ProxyMode, active: Option<&str>) -> String {
+        match (mode, active) {
             (ProxyMode::Off, _) => "直连（已关闭代理）".to_string(),
             (ProxyMode::Manual, Some(u)) => format!("手动代理：{u}"),
             (ProxyMode::Manual, None) => "手动代理：地址无效，按直连处理".to_string(),
@@ -156,8 +181,7 @@ impl ProxyManager {
             (ProxyMode::System, None) => {
                 "跟随系统：未检测到可用代理（未设置或端口不通），按直连处理".to_string()
             }
-        };
-        (desc, active)
+        }
     }
 }
 

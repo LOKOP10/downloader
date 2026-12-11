@@ -1,10 +1,11 @@
 //! 抖音单作品原生极速解析（完整对齐 Python `DouyinParser`：CookieStore + ttwid 会话重试 + `_find_item` + `RENDER_DATA`/`_ROUTER_DATA` + `iteminfo`/`detail` 兜底）。
+use crate::{check_cloudflare_page, check_http_block, ParseBlockReason};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use url::Url;
-use vdl_core::domain::MOBILE_USER_AGENT;
+use vdl_core::domain::{host_is, Platform, MOBILE_USER_AGENT};
 use vdl_core::http_pool::HttpPool;
 use vdl_core::models::{clean_cookie, VideoInfo};
 
@@ -546,6 +547,58 @@ fn build_video_info(item: &Value, fallback_id: &str) -> Result<VideoInfo, String
     })
 }
 
+pub(crate) fn can_enrich(info: &VideoInfo) -> bool {
+    if info.is_image {
+        !info.image_live_url_groups.iter().any(|group| !group.is_empty())
+    } else {
+        info.quality_options.len() <= 1
+    }
+}
+
+fn best_video_quality(info: &VideoInfo) -> (u32, u32) {
+    static RESOLUTION: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)([0-9]{2,5})×([0-9]{2,5})|([0-9]{3,4})p\b").unwrap()
+    });
+    static FPS: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"(?i)([0-9]{2,3})fps").unwrap());
+
+    let labels = info.quality_options.iter().map(|(label, _)| label);
+    let resolution = labels.clone().filter_map(|label| RESOLUTION.captures(label))
+        .flat_map(|captures| (1..=3).filter_map(move |i| {
+            captures.get(i).and_then(|value| value.as_str().parse::<u32>().ok())
+        }))
+        .max().unwrap_or(0);
+    let fps = labels.filter_map(|label| FPS.captures(label))
+        .filter_map(|captures| captures[1].parse::<u32>().ok())
+        .max().unwrap_or(0);
+    (resolution, fps)
+}
+
+pub(crate) fn merge_enrichment(info: &mut VideoInfo, rich: VideoInfo) -> bool {
+    if info.aweme_id != rich.aweme_id || info.is_image != rich.is_image {
+        return false;
+    }
+    if info.is_image {
+        if !rich.image_live_url_groups.iter().any(|group| !group.is_empty())
+            || rich.image_live_url_groups.len() != rich.image_urls.len()
+            || rich.image_urls.len() < info.image_urls.len()
+        {
+            return false;
+        }
+        if rich.image_urls.len() == info.image_urls.len() {
+            info.image_live_url_groups = rich.image_live_url_groups;
+            return true;
+        }
+    } else if rich.quality_options.len() <= info.quality_options.len()
+        && best_video_quality(&rich) <= best_video_quality(info)
+        && (!info.audio_upgrade_map.is_empty() || rich.audio_upgrade_map.is_empty())
+    {
+        return false;
+    }
+    *info = rich;
+    true
+}
+
 fn cookie_has_ttwid(cookie: &str) -> bool {
     cookie.split(';').any(|kv| {
         kv.trim()
@@ -554,16 +607,34 @@ fn cookie_has_ttwid(cookie: &str) -> bool {
     })
 }
 
+fn check_douyin_url(url: &Url) -> Result<(), String> {
+    let host = url.host_str().unwrap_or_default();
+    if !host_is(host, "douyin.com") && !host_is(host, "iesdouyin.com") {
+        return Ok(());
+    }
+    let path = url.path().trim_end_matches('/');
+    if matches!(path, "/login" | "/passport/web/login") {
+        return Err(ParseBlockReason::LoginRequired.error("抖音要求登录"));
+    }
+    if matches!(path, "/captcha" | "/challenge") || path.starts_with("/captcha/") {
+        return Err(ParseBlockReason::VerificationRequired.error("抖音要求安全验证"));
+    }
+    Ok(())
+}
+
 async fn resolve_douyin_target(
     pool: &HttpPool,
     url: &str,
     auth_cookie: Option<&str>,
-) -> (String, String) {
+) -> Result<(String, String), String> {
+    if let Ok(parsed) = Url::parse(url) {
+        check_douyin_url(&parsed)?;
+    }
     if parse_douyin_ids(url).is_some() {
-        return (url.to_string(), String::new());
+        return Ok((url.to_string(), String::new()));
     }
     let Ok(nr_client) = pool.no_redirect_client_for(url) else {
-        return (url.to_string(), String::new());
+        return Ok((url.to_string(), String::new()));
     };
     let mut cur = url.to_string();
     for _ in 0..6 {
@@ -582,29 +653,30 @@ async fn resolve_douyin_target(
         let Ok(resp) = req.send().await else {
             break;
         };
+        check_http_block(&resp, Platform::Douyin)?;
         if resp.status().is_redirection() {
             if let Some(loc) = resp
                 .headers()
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
             {
-                if let Ok(base) = Url::parse(&cur) {
-                    if let Ok(joined) = base.join(loc) {
-                        cur = joined.to_string();
-                        if parse_douyin_ids(&cur).is_some() {
-                            return (cur, String::new());
-                        }
-                        continue;
+                if let Ok(joined) = resp.url().join(loc) {
+                    check_douyin_url(&joined)?;
+                    cur = joined.to_string();
+                    if parse_douyin_ids(&cur).is_some() {
+                        return Ok((cur, String::new()));
                     }
+                    continue;
                 }
             }
             break;
         }
         let final_url = resp.url().to_string();
         let html = resp.text().await.unwrap_or_default();
-        return (final_url, html);
+        check_cloudflare_page(&html, Platform::Douyin)?;
+        return Ok((final_url, html));
     }
-    (cur, String::new())
+    Ok((cur, String::new()))
 }
 
 async fn fetch_share_page_item(
@@ -612,7 +684,7 @@ async fn fetch_share_page_item(
     kind: &str,
     aweme_id: &str,
     auth_cookie: Option<&str>,
-) -> Option<VideoInfo> {
+) -> Result<Option<VideoInfo>, String> {
     let share_url = format!(
         "https://www.iesdouyin.com/share/{kind}/{aweme_id}/?from=web_code_link&from_ssr=1"
     );
@@ -624,9 +696,20 @@ async fn fetch_share_page_item(
     if let Some(ck) = auth_cookie {
         sreq = sreq.header("Cookie", ck);
     }
-    let resp = sreq.send().await.ok()?;
-    let html = resp.text().await.ok()?;
-    let data = extract_page_json(&html)?;
+    let Ok(resp) = sreq.send().await else {
+        return Ok(None);
+    };
+    check_http_block(&resp, Platform::Douyin)?;
+    check_douyin_url(resp.url())?;
+    let Ok(html) = resp.text().await else {
+        return Ok(None);
+    };
+    check_cloudflare_page(&html, Platform::Douyin)?;
+    Ok(page_video_info(&html, aweme_id))
+}
+
+fn page_video_info(html: &str, aweme_id: &str) -> Option<VideoInfo> {
+    let data = extract_page_json(html)?;
     let item = find_douyin_item(&data, 0)?;
     build_video_info(item, aweme_id).ok()
 }
@@ -638,35 +721,26 @@ pub async fn parse_douyin_fast(pool: &HttpPool, url: &str, cookie: &str) -> Resu
     // 否则交由会话 CookieStore 自动收集并回传 ttwid，防止 iesdouyin 分享页回传空壳页触发无效重试。
     let auth_cookie = cookie_has_ttwid(&ck).then_some(ck.as_str());
 
-    // 第 1 步：已知 ID 时免跳转；短链仅追踪 Location 响应头，拿到作品 ID 即停
-    let (final_url, direct_html) = resolve_douyin_target(pool, url, auth_cookie).await;
-
+    let (final_url, direct_html) = resolve_douyin_target(pool, url, auth_cookie).await?;
     let Some((kind, aweme_id)) = parse_douyin_ids(&final_url) else {
         return Err(format!("未能识别抖音作品 ID: {final_url}"));
     };
     if kind == "user" {
         return Err("检测到用户主页链接，请在「批量抓拍」页面解析作者作品".into());
     }
-
-    // 第 2 步：若未走 Location 跳转且直出正文已含完整作品 JSON，直接解析返回
     if !direct_html.is_empty() {
-        if let Some(data) = extract_page_json(&direct_html) {
-            if let Some(item) = find_douyin_item(&data, 0) {
-                if let Ok(info) = build_video_info(item, &aweme_id) {
-                    return Ok(info);
-                }
-            }
-        }
-    }
-
-    // 第 3 步：优先请求已判明的 kind 分享页（最多重试 1 次供 CookieJar 落盘 ttwid），失败再试对应另一类型 1 次
-    let other_kind = if kind == "note" { "video" } else { "note" };
-    for target_kind in [kind, kind, other_kind] {
-        if let Some(info) = fetch_share_page_item(&client, target_kind, &aweme_id, auth_cookie).await {
+        if let Some(info) = page_video_info(&direct_html, &aweme_id) {
             return Ok(info);
         }
     }
 
+    // 分享页未返回作品时保留 ttwid 会话重试，并尝试旧链接可能使用的另一作品类型。
+    let other_kind = if kind == "note" { "video" } else { "note" };
+    for target_kind in [kind, kind, other_kind] {
+        if let Some(info) = fetch_share_page_item(&client, target_kind, &aweme_id, auth_cookie).await? {
+            return Ok(info);
+        }
+    }
     Err("抖音分享页未返回作品数据（可能命中风控）".into())
 }
 
@@ -744,6 +818,42 @@ mod tests {
         assert_eq!(info.audio_map.get("https://ex/2160_dash.mp4").map(String::as_str), Some("https://ex/720_main.mp4"));
         assert!(!info.audio_upgrade_map.contains_key("https://ex/2160_dash.mp4"));
         assert_eq!(info.backups_of("https://ex/720_main.mp4"), vec!["https://ex/720_bak.mp4"]);
+    }
+
+    #[test]
+    fn detail_adds_live_tracks_and_preserves_native_images() {
+        let mut native = VideoInfo {
+            aweme_id: "1234".into(),
+            is_image: true,
+            image_urls: vec!["https://example.test/native.jpg".into()],
+            image_live_url_groups: vec![Vec::new()],
+            ..Default::default()
+        };
+        assert!(can_enrich(&native));
+        let mut rich = native.clone();
+        rich.image_urls[0] = "https://example.test/detail.jpg".into();
+        assert!(!merge_enrichment(&mut native, rich.clone()));
+        rich.image_live_url_groups[0].push("https://example.test/live.mp4".into());
+        assert!(merge_enrichment(&mut native, rich));
+        assert_eq!(native.image_urls[0], "https://example.test/native.jpg");
+        assert_eq!(native.image_live_url_groups[0][0], "https://example.test/live.mp4");
+        assert!(!can_enrich(&native));
+    }
+
+    #[test]
+    fn detail_can_improve_a_single_quality_and_skips_native_multi_quality() {
+        let mut native = VideoInfo {
+            aweme_id: "1234".into(),
+            quality_options: vec![("1080p · 30fps".into(), "https://example.test/30.mp4".into())],
+            ..Default::default()
+        };
+        assert!(can_enrich(&native));
+        let mut rich = native.clone();
+        rich.quality_options[0] = ("1920×1080 · 60fps".into(), "https://example.test/60.mp4".into());
+        assert!(merge_enrichment(&mut native, rich));
+        assert_eq!(native.quality_options[0].0, "1920×1080 · 60fps");
+        native.quality_options.push(("720p".into(), "https://example.test/720.mp4".into()));
+        assert!(!can_enrich(&native));
     }
 
     #[test]

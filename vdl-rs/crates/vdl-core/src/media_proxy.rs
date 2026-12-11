@@ -15,7 +15,8 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
@@ -37,20 +38,70 @@ mod stream_compat {
     }
 }
 
-#[derive(Clone)]
+#[derive(PartialEq, Eq, Hash)]
 struct MediaEntry {
     candidates: Vec<String>,
     cookie: String,
     content_type: String,
 }
 
+struct MediaRegistry<T> {
+    by_id: HashMap<u64, (Arc<T>, Instant)>,
+    by_entry: HashMap<Arc<T>, u64>,
+    next_id: u64,
+    cleaned_at: Instant,
+}
+
+impl<T: std::hash::Hash + Eq> MediaRegistry<T> {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            by_entry: HashMap::new(),
+            next_id: 1,
+            cleaned_at: Instant::now(),
+        }
+    }
+
+    fn register(&mut self, value: T) -> u64 {
+        let now = Instant::now();
+        if now.duration_since(self.cleaned_at) >= Duration::from_secs(300) {
+            self.cleaned_at = now;
+            let by_entry = &mut self.by_entry;
+            self.by_id.retain(|_, (entry, last_use)| {
+                let keep = now.duration_since(*last_use) < Duration::from_secs(12 * 3600);
+                if !keep {
+                    by_entry.remove(entry);
+                }
+                keep
+            });
+        }
+        if let Some(&id) = self.by_entry.get(&value) {
+            if let Some((_, last_use)) = self.by_id.get_mut(&id) {
+                *last_use = now;
+            }
+            return id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let entry = Arc::new(value);
+        self.by_entry.insert(entry.clone(), id);
+        self.by_id.insert(id, (entry, now));
+        id
+    }
+
+    fn access(&mut self, id: &str) -> Option<Arc<T>> {
+        let (entry, used_at) = self.by_id.get_mut(&id.parse().ok()?)?;
+        *used_at = Instant::now();
+        Some(entry.clone())
+    }
+}
+
 #[derive(Clone)]
 pub struct MediaProxyServer {
     addr: SocketAddr,
     pool: HttpPool,
-    registry: Arc<RwLock<HashMap<String, MediaEntry>>>,
-    local_registry: Arc<RwLock<HashMap<String, PathBuf>>>,
-    next_id: Arc<std::sync::atomic::AtomicU64>,
+    registry: Arc<Mutex<MediaRegistry<MediaEntry>>>,
+    local_registry: Arc<Mutex<MediaRegistry<PathBuf>>>,
 }
 
 fn empty_or_text(status: StatusCode, msg: &'static str) -> Response<RespBody> {
@@ -69,9 +120,8 @@ impl MediaProxyServer {
         let server = Self {
             addr,
             pool,
-            registry: Arc::new(RwLock::new(HashMap::new())),
-            local_registry: Arc::new(RwLock::new(HashMap::new())),
-            next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            registry: Arc::new(Mutex::new(MediaRegistry::new())),
+            local_registry: Arc::new(Mutex::new(MediaRegistry::new())),
         };
 
         let srv_clone = server.clone();
@@ -107,32 +157,18 @@ impl MediaProxyServer {
         cookie: &str,
         content_type: &str,
     ) -> String {
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .to_string();
         let entry = MediaEntry {
             candidates: candidates.into_iter().filter(|u| !u.is_empty()).collect(),
             cookie: cookie.to_string(),
             content_type: content_type.to_string(),
         };
-        self.registry
-            .write()
-            .expect("proxy registry lock")
-            .insert(id.clone(), entry);
+        let id = self.registry.lock().expect("proxy registry lock").register(entry);
         format!("{}/media/{id}", self.base_url())
     }
 
     /// 登记允许通过本地 HTTP Range 访问的已授权本地视频/封面/漫画文件，返回回环 URL。
     pub fn register_local_file(&self, path: PathBuf) -> String {
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .to_string();
-        self.local_registry
-            .write()
-            .expect("local registry lock")
-            .insert(id.clone(), path);
+        let id = self.local_registry.lock().expect("local registry lock").register(path);
         format!("{}/local/{id}", self.base_url())
     }
 
@@ -151,10 +187,9 @@ impl MediaProxyServer {
         if let Some(id) = path.strip_prefix("/media/") {
             let entry = self
                 .registry
-                .read()
+                .lock()
                 .expect("proxy registry lock")
-                .get(id)
-                .cloned();
+                .access(id);
             let Some(entry) = entry else {
                 return empty_or_text(StatusCode::NOT_FOUND, "Not Found");
             };
@@ -163,14 +198,13 @@ impl MediaProxyServer {
         if let Some(id) = path.strip_prefix("/local/") {
             let local_path = self
                 .local_registry
-                .read()
+                .lock()
                 .expect("local registry lock")
-                .get(id)
-                .cloned();
+                .access(id);
             let Some(local_path) = local_path else {
                 return empty_or_text(StatusCode::NOT_FOUND, "Not Found");
             };
-            return serve_local_file(req, local_path, is_head).await;
+            return serve_local_file(req, (*local_path).clone(), is_head).await;
         }
         empty_or_text(StatusCode::NOT_FOUND, "Not Found")
     }
@@ -178,7 +212,7 @@ impl MediaProxyServer {
     async fn serve_remote(
         &self,
         req: Request<Incoming>,
-        entry: MediaEntry,
+        entry: Arc<MediaEntry>,
         is_head: bool,
     ) -> Response<RespBody> {
         let range_hdr = req
@@ -187,7 +221,7 @@ impl MediaProxyServer {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
 
-        let ordered = self.pool.health.sort_candidates(entry.candidates);
+        let ordered = self.pool.health.sort_candidates(entry.candidates.clone());
         if ordered.is_empty() {
             return empty_or_text(StatusCode::BAD_GATEWAY, "No upstream candidate");
         }
@@ -248,6 +282,15 @@ impl MediaProxyServer {
                 }
 
                 let status = resp.status();
+                let headers = resp.headers();
+                let requires_verification = headers.get("cf-mitigated").and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("challenge"));
+                if requires_verification
+                    || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED)
+                    || (status == StatusCode::FORBIDDEN && headers.contains_key(header::WWW_AUTHENTICATE))
+                {
+                    return empty_or_text(status, "Upstream declined the preview request");
+                }
                 if status.as_u16() >= 500 && attempt == 0 {
                     fail_reason = Some(format!("HTTP {}", status.as_u16()));
                     tokio::time::sleep(std::time::Duration::from_millis(120)).await;

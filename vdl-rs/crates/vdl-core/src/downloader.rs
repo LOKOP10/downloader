@@ -1,16 +1,23 @@
 //! 异步任务调度管理器（多并发队列 + 候选源降级 + DASH 合并 + 实时进度广播 + 剪贴板）。
 use crate::http_pool::HttpPool;
-use crate::media_tools::{find_ffmpeg, mp4_to_gif_advanced, mux_video_audio, Mp4ToGifOptions};
+use crate::media_tools::{
+    find_ffmpeg, mp4_to_gif_advanced, mux_video_audio_cancellable, Mp4ToGifOptions,
+};
 use crate::models::{DownloadTaskInfo, TaskStatus};
 use crate::transport::{
     cleanup_temp_artifacts, download_to_file, prepare_target_path, temp_mux_path, TransportError,
+    TEMP_PATH_SUFFIXES,
 };
-use std::collections::HashMap;
+use futures_util::FutureExt;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{broadcast, mpsc, Notify};
 
 #[derive(Debug, Clone, Default)]
 pub struct DownloadCandidate {
@@ -34,23 +41,83 @@ pub struct EnqueueRequest {
     pub plans: Vec<DownloadCandidate>,
 }
 
-struct TaskControl {
-    cancel: Arc<AtomicBool>,
-    req: EnqueueRequest,
-    generation: u64,
+const DOWNLOAD_CANCELLED: &str = "下载已取消";
+
+type ExternalFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'static>>;
+type ExternalRun = dyn Fn(String, Arc<AtomicBool>) -> ExternalFuture + Send + Sync + 'static;
+
+#[derive(Clone)]
+enum TaskWork {
+    Download(Arc<EnqueueRequest>),
+    External(Arc<ExternalRun>),
+}
+
+enum RunOutput {
+    Download(u64),
+    External(String),
+}
+
+struct TaskEntry {
+    info: DownloadTaskInfo,
+    work: TaskWork,
+    paths: HashSet<PathBuf>,
+    active: Option<Arc<AtomicBool>>,
+    removed: bool,
+}
+
+impl TaskEntry {
+    fn cancel(&mut self) -> bool {
+        if !matches!(
+            self.info.status,
+            TaskStatus::Waiting | TaskStatus::Downloading | TaskStatus::Merging
+        ) {
+            return false;
+        }
+        if let Some(token) = &self.active {
+            token.store(true, Ordering::Relaxed);
+        }
+        self.info.status = TaskStatus::Cancelled;
+        self.info.speed = 0.0;
+        true
+    }
+}
+
+struct Scheduler {
+    tasks: Vec<TaskEntry>,
+    pending: VecDeque<String>,
+    reserved_paths: HashSet<PathBuf>,
+    running: usize,
+    max_concurrent: usize,
+    stopped: bool,
+    completion_tx: Option<mpsc::UnboundedSender<DownloadTaskInfo>>,
+}
+
+impl Scheduler {
+    fn task_index(&self, task_id: &str) -> Option<usize> {
+        self.tasks.iter().position(|t| t.info.task_id == task_id)
+    }
+
+    fn remove_task_at(&mut self, index: usize) {
+        for path in self.tasks.remove(index).paths {
+            self.reserved_paths.remove(&path);
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.running == 0 && self.pending.is_empty()
+    }
 }
 
 #[derive(Clone)]
 pub struct DownloadManager {
     pool: HttpPool,
     base_dir: PathBuf,
-    tasks: Arc<Mutex<Vec<DownloadTaskInfo>>>,
-    controls: Arc<Mutex<HashMap<String, TaskControl>>>,
-    semaphore: Arc<Semaphore>,
+    scheduler: Arc<Mutex<Scheduler>>,
+    idle: Arc<Notify>,
     segment_enabled: Arc<AtomicBool>,
-    segment_connections: Arc<std::sync::atomic::AtomicUsize>,
+    segment_connections: Arc<AtomicUsize>,
     tx: broadcast::Sender<DownloadTaskInfo>,
-    next_id: Arc<std::sync::atomic::AtomicU64>,
+    next_id: Arc<AtomicU64>,
 }
 
 impl DownloadManager {
@@ -65,20 +132,34 @@ impl DownloadManager {
         Self {
             pool,
             base_dir,
-            tasks: Arc::new(Mutex::new(Vec::new())),
-            controls: Arc::new(Mutex::new(HashMap::new())),
-            semaphore: Arc::new(Semaphore::new(max_concurrent.clamp(1, 16))),
+            scheduler: Arc::new(Mutex::new(Scheduler {
+                tasks: Vec::new(),
+                pending: VecDeque::new(),
+                reserved_paths: HashSet::new(),
+                running: 0,
+                max_concurrent: max_concurrent.clamp(1, 16),
+                stopped: false,
+                completion_tx: None,
+            })),
+            idle: Arc::new(Notify::new()),
             segment_enabled: Arc::new(AtomicBool::new(segment_enabled)),
-            segment_connections: Arc::new(std::sync::atomic::AtomicUsize::new(
-                segment_connections.clamp(1, 32),
-            )),
+            segment_connections: Arc::new(AtomicUsize::new(segment_connections.clamp(1, 32))),
             tx,
-            next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            next_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DownloadTaskInfo> {
         self.tx.subscribe()
+    }
+
+    pub fn set_completion_sender(&self, tx: mpsc::UnboundedSender<DownloadTaskInfo>) {
+        self.scheduler.lock().unwrap().completion_tx = Some(tx);
+    }
+
+    pub fn set_max_concurrent(&self, max_concurrent: usize) {
+        self.scheduler.lock().unwrap().max_concurrent = max_concurrent.clamp(1, 16);
+        self.start_queued();
     }
 
     pub fn update_settings(&self, segment_enabled: bool, connections: usize) {
@@ -88,283 +169,359 @@ impl DownloadManager {
     }
 
     pub fn all_tasks(&self) -> Vec<DownloadTaskInfo> {
-        self.tasks.lock().unwrap().clone()
+        self.scheduler
+            .lock()
+            .unwrap()
+            .tasks
+            .iter()
+            .filter(|t| !t.removed)
+            .map(|t| t.info.clone())
+            .collect()
     }
 
-    pub fn enqueue(&self, req: EnqueueRequest) -> DownloadTaskInfo {
-        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let task_id = format!("t_{seq:06}");
+    pub fn enqueue(&self, mut req: EnqueueRequest) -> DownloadTaskInfo {
         let primary_url = req
             .plans
             .first()
             .and_then(|p| p.video_urls.first())
             .cloned()
             .unwrap_or_default();
+        let mut info = self.new_task_info(req.name.clone(), req.quality.clone(), primary_url);
+        let info = {
+            let mut state = self.scheduler.lock().unwrap();
+            let paths = reserve_request_paths(&mut req, &state.reserved_paths);
+            state.reserved_paths.extend(paths.iter().cloned());
+            info.save_path = req.save_path.to_string_lossy().into_owned();
+            info.cover_url = req.cover_url.clone();
+            info.convert_to_gif = req.convert_to_gif;
+            info.gif_path = req
+                .gif_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.push_task(&mut state, info, TaskWork::Download(Arc::new(req)), paths)
+        };
+        crate::applog::info(
+            "download",
+            format!("入队 {} | {} | 保存到 {}", info.task_id, info.name, info.save_path),
+        );
+        self.start_queued();
+        info
+    }
 
-        let info = DownloadTaskInfo {
-            task_id: task_id.clone(),
-            url: primary_url,
-            save_path: req.save_path.to_string_lossy().into_owned(),
-            name: req.name.clone(),
-            quality: req.quality.clone(),
+    /// 外部下载的 future 返回后才会释放并发名额，进度回调应在这次运行内结束。
+    pub fn enqueue_external<F, Fut>(
+        &self,
+        name: &str,
+        quality: &str,
+        url: &str,
+        run: F,
+    ) -> DownloadTaskInfo
+    where
+        F: Fn(String, Arc<AtomicBool>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<String, String>> + Send + 'static,
+    {
+        let info = self.new_task_info(name.into(), quality.into(), url.into());
+        let work = TaskWork::External(Arc::new(move |id, cancel| -> ExternalFuture {
+            Box::pin(run(id, cancel))
+        }));
+        let info = self.push_task(
+            &mut self.scheduler.lock().unwrap(),
+            info,
+            work,
+            HashSet::new(),
+        );
+        self.start_queued();
+        info
+    }
+
+    pub fn cancel(&self, task_id: &str) {
+        let mut state = self.scheduler.lock().unwrap();
+        if let Some(index) = state.task_index(task_id) {
+            let task = &mut state.tasks[index];
+            if !task.removed && task.cancel() {
+                let _ = self.tx.send(task.info.clone());
+                state.pending.retain(|id| id != task_id);
+            }
+        }
+        if state.is_idle() {
+            self.idle.notify_waiters();
+        }
+    }
+
+    /// 停止调度并请求取消全部任务。已经运行的任务会收尾后退出。
+    pub fn cancel_all(&self) {
+        let mut state = self.scheduler.lock().unwrap();
+        state.stopped = true;
+        state.pending.clear();
+        for task in &mut state.tasks {
+            if !task.removed && task.cancel() {
+                let _ = self.tx.send(task.info.clone());
+            }
+        }
+        if state.is_idle() {
+            self.idle.notify_waiters();
+        }
+    }
+
+    /// 等待队列清空以及运行中的任务完成进程回收和文件清理。
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            if self.scheduler.lock().unwrap().is_idle() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn retry(&self, task_id: &str) -> bool {
+        {
+            let mut state = self.scheduler.lock().unwrap();
+            let Some(index) = state.task_index(task_id) else {
+                return false;
+            };
+            if state.stopped || state.tasks[index].removed {
+                return false;
+            }
+            let task = &mut state.tasks[index];
+            let should_queue = task.active.is_none() && task.info.status != TaskStatus::Waiting;
+            if let Some(cancel) = &task.active {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            if matches!(task.work, TaskWork::External(_)) {
+                task.info.save_path.clear();
+            }
+            task.info.status = TaskStatus::Waiting;
+            task.info.error.clear();
+            task.info.total = 0;
+            task.info.downloaded = 0;
+            task.info.speed = 0.0;
+            let _ = self.tx.send(task.info.clone());
+            if should_queue {
+                state.pending.push_back(task_id.to_owned());
+            }
+        }
+        crate::applog::info("download", format!("重试任务 {task_id}"));
+        self.start_queued();
+        true
+    }
+
+    pub fn remove_task(&self, task_id: &str) {
+        {
+            let mut state = self.scheduler.lock().unwrap();
+            if let Some(index) = state.task_index(task_id) {
+                state.pending.retain(|id| id != task_id);
+                let task = &mut state.tasks[index];
+                if task.active.is_some() {
+                    task.cancel();
+                    task.removed = true;
+                } else {
+                    state.remove_task_at(index);
+                }
+            }
+            if state.is_idle() {
+                self.idle.notify_waiters();
+            }
+        }
+        crate::applog::info("download", format!("移除任务 {task_id}"));
+    }
+
+    pub fn update_external_progress(&self, task_id: &str, downloaded: u64, total: u64) {
+        self.mutate_running(Some(task_id), |t| {
+            t.downloaded = downloaded;
+            t.total = total.max(downloaded);
+        });
+    }
+
+    fn new_task_info(&self, name: String, quality: String, url: String) -> DownloadTaskInfo {
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        DownloadTaskInfo {
+            task_id: format!("t_{seq:06}"),
+            url,
+            save_path: String::new(),
+            name,
+            quality,
             total: 0,
             downloaded: 0,
             speed: 0.0,
             status: TaskStatus::Waiting,
             error: String::new(),
-            cover_url: req.cover_url.clone(),
-            convert_to_gif: req.convert_to_gif,
-            gif_path: req
-                .gif_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-        };
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            self.tasks.lock().unwrap().insert(0, info.clone());
-            self.controls.lock().unwrap().insert(
-                task_id.clone(),
-                TaskControl {
-                    cancel: cancel.clone(),
-                    req: req.clone(),
-                    generation: 1,
-                },
-            );
-        }
-        let _ = self.tx.send(info.clone());
-        crate::applog::info(
-            "download",
-            format!("入队 {} | {} | 保存到 {}", info.task_id, info.name, info.save_path),
-        );
-
-        self.spawn_worker(task_id, req, cancel, 1);
-        info
-    }
-
-    pub fn cancel(&self, task_id: &str) {
-        if let Some(ctrl) = self.controls.lock().unwrap().get(task_id) {
-            ctrl.cancel.store(true, Ordering::Relaxed);
-        }
-        self.mutate_task(task_id, |t| {
-            if matches!(
-                t.status,
-                TaskStatus::Waiting | TaskStatus::Downloading | TaskStatus::Merging
-            ) {
-                t.status = TaskStatus::Cancelled;
-            }
-        });
-    }
-
-    pub fn retry(&self, task_id: &str) -> bool {
-        let (req, cancel, run_gen, name) = {
-            let mut ctrls = self.controls.lock().unwrap();
-            let Some(ctrl) = ctrls.get_mut(task_id) else {
-                return false;
-            };
-            ctrl.cancel.store(true, Ordering::Relaxed);
-            ctrl.cancel = Arc::new(AtomicBool::new(false));
-            ctrl.generation = ctrl.generation.saturating_add(1);
-            (
-                ctrl.req.clone(),
-                ctrl.cancel.clone(),
-                ctrl.generation,
-                ctrl.req.name.clone(),
-            )
-        };
-        crate::applog::info("download", format!("重试任务 {task_id} (#{run_gen}) | {name}"));
-        self.mutate_task(task_id, |t| {
-            t.status = TaskStatus::Waiting;
-            t.error.clear();
-            t.downloaded = 0;
-            t.speed = 0.0;
-        });
-        self.spawn_worker(task_id.to_string(), req, cancel, run_gen);
-        true
-    }
-
-    pub fn remove_task(&self, task_id: &str) {
-        if let Some(ctrl) = self.controls.lock().unwrap().remove(task_id) {
-            ctrl.cancel.store(true, Ordering::Relaxed);
-        }
-        self.tasks.lock().unwrap().retain(|t| t.task_id != task_id);
-        crate::applog::info("download", format!("移除任务 {task_id}"));
-    }
-
-    /// 记录外部 Sidecar 任务（如禁漫切片反混淆下载）使其与普通下载统一展示于任务列表并支持取消/进度。
-    pub fn insert_external_task(&self, name: &str, quality: &str, url: &str) -> DownloadTaskInfo {
-        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let task_id = format!("t_{seq:06}");
-        let info = DownloadTaskInfo {
-            task_id: task_id.clone(),
-            url: url.to_string(),
-            save_path: String::new(),
-            name: name.to_string(),
-            quality: quality.to_string(),
-            total: 0,
-            downloaded: 0,
-            speed: 0.0,
-            status: TaskStatus::Downloading,
-            error: String::new(),
             cover_url: String::new(),
             convert_to_gif: false,
             gif_path: String::new(),
-        };
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.controls.lock().unwrap().insert(
-            task_id.clone(),
-            TaskControl {
-                cancel,
-                req: EnqueueRequest {
-                    name: info.name.clone(),
-                    quality: info.quality.clone(),
-                    save_path: PathBuf::new(),
-                    cookie: String::new(),
-                    cover_url: String::new(),
-                    convert_to_gif: false,
-                    gif_path: None,
-                    plans: Vec::new(),
-                },
-                generation: 1,
+        }
+    }
+
+    fn push_task(
+        &self,
+        state: &mut Scheduler,
+        mut info: DownloadTaskInfo,
+        work: TaskWork,
+        paths: HashSet<PathBuf>,
+    ) -> DownloadTaskInfo {
+        if state.stopped {
+            info.status = TaskStatus::Cancelled;
+        } else {
+            state.pending.push_back(info.task_id.clone());
+        }
+        state.tasks.insert(
+            0,
+            TaskEntry {
+                info: info.clone(),
+                work,
+                paths,
+                active: None,
+                removed: false,
             },
         );
-        self.tasks.lock().unwrap().insert(0, info.clone());
         let _ = self.tx.send(info.clone());
         info
     }
 
-    pub fn external_cancel_token(&self, task_id: &str) -> Option<Arc<AtomicBool>> {
-        self.controls
-            .lock()
-            .unwrap()
-            .get(task_id)
-            .map(|c| c.cancel.clone())
-    }
-
-    pub fn update_external_progress(&self, task_id: &str, downloaded: u64, total: u64) {
-        self.mutate_task(task_id, |t| {
-            t.downloaded = downloaded;
-            t.total = total.max(downloaded);
-            if matches!(t.status, TaskStatus::Waiting) {
-                t.status = TaskStatus::Downloading;
-            }
-        });
-    }
-
-    pub fn finish_external_task(&self, task_id: &str, save_path: Option<&str>, err: Option<&str>) {
-        let was_cancelled = self
-            .controls
-            .lock()
-            .unwrap()
-            .get(task_id)
-            .is_some_and(|c| c.cancel.load(Ordering::Relaxed));
-        self.mutate_task(task_id, |t| {
-            if let Some(p) = save_path {
-                t.save_path = p.to_string();
-                if t.total == 0 {
-                    t.total = 1;
-                }
-                t.downloaded = t.total;
-                t.status = TaskStatus::Completed;
-            } else if was_cancelled {
-                t.status = TaskStatus::Cancelled;
-            } else {
-                t.status = TaskStatus::Failed;
-                t.error = err.unwrap_or("任务失败").to_string();
-            }
-        });
-    }
-
-    fn is_current_generation(&self, task_id: &str, run_gen: u64) -> bool {
-        self.controls
-            .lock()
-            .unwrap()
-            .get(task_id)
-            .is_some_and(|c| c.generation == run_gen)
-    }
-
-    fn mutate_task_for_gen(
-        &self,
-        task_id: &str,
-        run_gen: u64,
-        f: impl FnOnce(&mut DownloadTaskInfo),
-    ) {
-        if !self.is_current_generation(task_id, run_gen) {
+    fn mutate_running(&self, task_id: Option<&str>, update: impl FnOnce(&mut DownloadTaskInfo)) {
+        let Some(task_id) = task_id else {
             return;
-        }
-        self.mutate_task(task_id, f);
-    }
-
-    fn mutate_task(&self, task_id: &str, f: impl FnOnce(&mut DownloadTaskInfo)) {
-        let updated = {
-            let mut g = self.tasks.lock().unwrap();
-            let Some(item) = g.iter_mut().find(|t| t.task_id == task_id) else {
-                return;
-            };
-            f(item);
-            item.clone()
         };
-        let _ = self.tx.send(updated);
+        let mut state = self.scheduler.lock().unwrap();
+        let Some(index) = state.task_index(task_id) else {
+            return;
+        };
+        let task = &mut state.tasks[index];
+        if task.active.as_ref().is_some_and(|c| !c.load(Ordering::Relaxed)) {
+            update(&mut task.info);
+            let _ = self.tx.send(task.info.clone());
+        }
     }
 
-    fn spawn_worker(
+    fn start_queued(&self) {
+        let ready = {
+            let mut state = self.scheduler.lock().unwrap();
+            let mut ready = Vec::new();
+            while !state.stopped && state.running < state.max_concurrent {
+                let Some(task_id) = state.pending.pop_front() else {
+                    break;
+                };
+                let index = state.task_index(&task_id).expect("等待任务应存在");
+                let task = &mut state.tasks[index];
+                let cancel = Arc::new(AtomicBool::new(false));
+                task.active = Some(cancel.clone());
+                task.info.status = TaskStatus::Downloading;
+                let _ = self.tx.send(task.info.clone());
+                ready.push((task_id, task.work.clone(), cancel));
+                state.running += 1;
+            }
+            ready
+        };
+        for (task_id, work, cancel) in ready {
+            let manager = self.clone();
+            tokio::spawn(async move {
+                let result = AssertUnwindSafe(async {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(DOWNLOAD_CANCELLED.into());
+                    }
+                    match work {
+                        TaskWork::Download(req) => manager
+                            .run_task(Some(&task_id), &req, cancel.clone(), None)
+                            .await
+                            .map(RunOutput::Download),
+                        TaskWork::External(run) => run(task_id.clone(), cancel.clone())
+                            .await
+                            .map(RunOutput::External),
+                    }
+                })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err("下载运行异常".into()));
+                manager.finish_run(&task_id, result);
+            });
+        }
+    }
+
+    fn finish_run(&self, task_id: &str, result: Result<RunOutput, String>) {
+        let updated = {
+            let mut state = self.scheduler.lock().unwrap();
+            let index = state.task_index(task_id).expect("运行任务应存在");
+            let cancel = state.tasks[index].active.take().expect("任务应处于运行中");
+            state.running -= 1;
+            let task = &mut state.tasks[index];
+            let updated = if task.removed {
+                state.remove_task_at(index);
+                None
+            } else if task.info.status == TaskStatus::Waiting {
+                // 重试仍在等待旧运行释放目标和临时文件。
+                state.pending.push_back(task_id.to_owned());
+                None
+            } else if task.info.status == TaskStatus::Cancelled {
+                None
+            } else {
+                let info = &mut task.info;
+                info.speed = 0.0;
+                if cancel.load(Ordering::Relaxed) {
+                    info.status = TaskStatus::Cancelled;
+                } else {
+                    match result {
+                        Ok(RunOutput::Download(bytes)) => {
+                            info.status = TaskStatus::Completed;
+                            info.downloaded = bytes.max(info.downloaded);
+                            info.total = info.total.max(info.downloaded);
+                        }
+                        Ok(RunOutput::External(path)) => {
+                            info.status = TaskStatus::Completed;
+                            info.save_path = path;
+                            info.total = info.total.max(1);
+                            info.downloaded = info.total;
+                        }
+                        Err(err) if err == DOWNLOAD_CANCELLED => {
+                            info.status = TaskStatus::Cancelled;
+                        }
+                        Err(err) => {
+                            info.status = TaskStatus::Failed;
+                            info.error = err;
+                        }
+                    }
+                }
+                let info = info.clone();
+                let _ = self.tx.send(info.clone());
+                if info.status == TaskStatus::Completed {
+                    if let Some(tx) = &state.completion_tx {
+                        let _ = tx.send(info.clone());
+                    }
+                }
+                Some(info)
+            };
+            if state.is_idle() {
+                self.idle.notify_waiters();
+            }
+            updated
+        };
+        if let Some(info) = updated {
+            match info.status {
+                TaskStatus::Completed => crate::applog::info(
+                    "download",
+                    format!("下载完成 {task_id} | {}", info.save_path),
+                ),
+                TaskStatus::Failed => crate::applog::error(
+                    "download",
+                    format!("下载失败 {task_id}: {}", info.error),
+                ),
+                TaskStatus::Cancelled => {
+                    crate::applog::warn("download", format!("下载取消 {task_id}"));
+                }
+                _ => {}
+            }
+        }
+        self.start_queued();
+    }
+
+    /// 执行单次显式目标下载（例如 CLI），沿用该路径的覆盖语义。
+    pub async fn download_direct(
         &self,
-        task_id: String,
         req: EnqueueRequest,
         cancel: Arc<AtomicBool>,
-        run_gen: u64,
-    ) {
-        let mgr = self.clone();
-        tokio::spawn(async move {
-            let _permit = mgr.semaphore.acquire().await;
-            if cancel.load(Ordering::Relaxed) || !mgr.is_current_generation(&task_id, run_gen) {
-                mgr.mutate_task_for_gen(&task_id, run_gen, |t| t.status = TaskStatus::Cancelled);
-                return;
-            }
-            mgr.mutate_task_for_gen(&task_id, run_gen, |t| t.status = TaskStatus::Downloading);
-
-            match mgr.run_task(&task_id, &req, cancel.clone(), run_gen).await {
-                Ok(final_bytes) => {
-                    if !mgr.is_current_generation(&task_id, run_gen) {
-                        return;
-                    }
-                    crate::applog::info(
-                        "download",
-                        format!("下载完成 {task_id} | {final_bytes} 字节 | {}", req.save_path.display()),
-                    );
-                    mgr.mutate_task_for_gen(&task_id, run_gen, |t| {
-                        t.status = TaskStatus::Completed;
-                        t.downloaded = final_bytes.max(t.downloaded);
-                        if t.total < t.downloaded {
-                            t.total = t.downloaded;
-                        }
-                        t.speed = 0.0;
-                        t.error.clear();
-                    });
-                }
-                Err(err) => {
-                    if !mgr.is_current_generation(&task_id, run_gen) {
-                        return;
-                    }
-                    let cancelled = cancel.load(Ordering::Relaxed) || err == "下载已取消";
-                    if cancelled {
-                        crate::applog::warn("download", format!("下载取消 {task_id}"));
-                    } else {
-                        crate::applog::error("download", format!("下载失败 {task_id}: {err}"));
-                    }
-                    mgr.mutate_task_for_gen(&task_id, run_gen, |t| {
-                        t.status = if cancelled {
-                            TaskStatus::Cancelled
-                        } else {
-                            TaskStatus::Failed
-                        };
-                        t.speed = 0.0;
-                        t.error = if cancelled { String::new() } else { err };
-                    });
-                }
-            }
-        });
+        on_progress: impl Fn(u64, u64, f64) + Send + Sync + 'static,
+    ) -> Result<u64, String> {
+        self.run_task(None, &req, cancel, Some(Arc::new(on_progress))).await
     }
 
     async fn download_first_candidate(
@@ -394,7 +551,9 @@ impl DownloadManager {
             .await
             {
                 Ok(_) => return Ok(()),
-                Err(TransportError::Cancelled) => return Err(TransportError::Cancelled),
+                Err(e) if matches!(e, TransportError::Cancelled) || e.stops_automatic_retries() => {
+                    return Err(e);
+                }
                 Err(e) => last_err = e,
             }
         }
@@ -403,20 +562,34 @@ impl DownloadManager {
 
     async fn run_task(
         &self,
-        task_id: &str,
+        task_id: Option<&str>,
         req: &EnqueueRequest,
         cancel: Arc<AtomicBool>,
-        run_gen: u64,
+        on_progress: Option<Arc<dyn Fn(u64, u64, f64) + Send + Sync>>,
     ) -> Result<u64, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DOWNLOAD_CANCELLED.into());
+        }
+        let log_id = task_id.unwrap_or(&req.name);
         let clean_target = prepare_target_path(&req.save_path).map_err(|e| e.to_string())?;
         let seg_on = self.segment_enabled.load(Ordering::Relaxed);
         let conns = self.segment_connections.load(Ordering::Relaxed);
         let mut last_err = String::from("没有可用下载地址");
+        let mut exhausted_audio = HashSet::new();
 
         for plan in &req.plans {
+            let has_audio = !plan.audio_urls.is_empty();
+            let mut audio_cands = self.pool.health.sort_candidates(plan.audio_urls.clone());
+            audio_cands.retain(|url| !exhausted_audio.contains(url));
+            if has_audio && audio_cands.is_empty() {
+                continue;
+            }
+            let dash_ffmpeg = if has_audio {
+                Some(find_ffmpeg(&self.base_dir).ok_or("缺少 ffmpeg.exe，无法合并 DASH 音视频轨")?)
+            } else {
+                None
+            };
             let video_cands = self.pool.health.sort_candidates(plan.video_urls.clone());
-            let audio_cands = self.pool.health.sort_candidates(plan.audio_urls.clone());
-            let has_audio = !audio_cands.is_empty();
             let upgrade_cands = if has_audio || req.convert_to_gif {
                 Vec::new()
             } else {
@@ -430,23 +603,24 @@ impl DownloadManager {
             if !upgrade_cands.is_empty() && upgrade_ffmpeg.is_none() {
                 crate::applog::info(
                     "download",
-                    format!("未检测到 ffmpeg.exe，跳过音质自动升级 {task_id}，将保留原视频"),
+                    format!("未检测到 ffmpeg.exe，跳过音质自动升级 {log_id}，将保留原视频"),
                 );
             }
             let use_temp_video = has_audio || upgrade_ffmpeg.is_some();
 
             for v_url in &video_cands {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err("下载已取消".into());
+                    return Err(DOWNLOAD_CANCELLED.into());
                 }
                 let video_dest = if use_temp_video {
-                    PathBuf::from(format!("{}.vpart", clean_target.display()))
+                    append_suffix(&clean_target, ".vpart")
                 } else {
                     clean_target.clone()
                 };
 
                 let mgr_cb = self.clone();
-                let tid_cb = task_id.to_string();
+                let tid_cb = task_id.map(str::to_owned);
+                let progress = on_progress.clone();
                 let res = download_to_file(
                     &self.pool,
                     v_url,
@@ -456,7 +630,10 @@ impl DownloadManager {
                     seg_on,
                     cancel.clone(),
                     move |got, total, bps| {
-                        mgr_cb.mutate_task_for_gen(&tid_cb, run_gen, |t| {
+                        if let Some(progress) = &progress {
+                            progress(got, total, bps);
+                        }
+                        mgr_cb.mutate_running(tid_cb.as_deref(), |t| {
                             t.downloaded = got;
                             if total > 0 {
                                 t.total = total;
@@ -467,228 +644,183 @@ impl DownloadManager {
                 )
                 .await;
 
-                match res {
-                    Ok(v_bytes) => {
-                        if has_audio {
-                            let Some(ffmpeg) = find_ffmpeg(&self.base_dir) else {
-                                let _ = fs::remove_file(&video_dest);
-                                return Err("缺少 ffmpeg.exe，无法合并 DASH 音视频轨".into());
-                            };
-                            let audio_dest =
-                                PathBuf::from(format!("{}.apart", clean_target.display()));
-                            match self
-                                .download_first_candidate(
-                                    &audio_cands,
-                                    &req.cookie,
-                                    &audio_dest,
-                                    conns.min(4),
-                                    seg_on,
-                                    &cancel,
-                                )
-                                .await
-                            {
-                                Ok(()) => {}
-                                Err(TransportError::Cancelled) => {
-                                    let _ = fs::remove_file(&video_dest);
-                                    let _ = fs::remove_file(&audio_dest);
-                                    return Err("下载已取消".into());
-                                }
-                                Err(_) => {
-                                    let _ = fs::remove_file(&video_dest);
-                                    let _ = fs::remove_file(&audio_dest);
-                                    last_err = "伴随音频轨下载失败".into();
-                                    continue;
-                                }
-                            }
-                            self.mutate_task_for_gen(task_id, run_gen, |t| {
-                                t.status = TaskStatus::Merging;
-                                t.speed = 0.0;
-                            });
-                            if let Err(e) = mux_atomic(
-                                ffmpeg,
-                                video_dest.clone(),
-                                audio_dest.clone(),
-                                clean_target.clone(),
-                                true,
-                                cancel.clone(),
-                            )
-                            .await
-                            {
-                                cleanup_temp_artifacts(&clean_target);
-                                return Err(e);
-                            }
-                            let final_sz = fs::metadata(&clean_target)
-                                .map(|m| m.len())
-                                .unwrap_or(v_bytes);
-                            return Ok(final_sz);
-                        }
-
-                        if let Some(ffmpeg) = upgrade_ffmpeg.clone() {
-                            if cancel.load(Ordering::Relaxed) {
-                                let _ = fs::remove_file(&video_dest);
-                                cleanup_temp_artifacts(&clean_target);
-                                return Err("下载已取消".into());
-                            }
-                            self.mutate_task_for_gen(task_id, run_gen, |t| {
-                                t.status = TaskStatus::Merging;
-                                t.speed = 0.0;
-                            });
-                            let audio_dest =
-                                PathBuf::from(format!("{}.apart", clean_target.display()));
-                            match self
-                                .download_first_candidate(
-                                    &upgrade_cands,
-                                    &req.cookie,
-                                    &audio_dest,
-                                    conns.min(4),
-                                    seg_on,
-                                    &cancel,
-                                )
-                                .await
-                            {
-                                Ok(()) => {
-                                    let mux_res = mux_atomic(
-                                        ffmpeg,
-                                        video_dest.clone(),
-                                        audio_dest.clone(),
-                                        clean_target.clone(),
-                                        false,
-                                        cancel.clone(),
-                                    )
-                                    .await;
-
-                                    match mux_res {
-                                        Ok(()) => {
-                                            let _ = fs::remove_file(&video_dest);
-                                            cleanup_temp_artifacts(&clean_target);
-                                            let final_sz = fs::metadata(&clean_target)
-                                                .map(|m| m.len())
-                                                .unwrap_or(v_bytes);
-                                            crate::applog::info(
-                                                "download",
-                                                format!(
-                                                    "音质自动升级完成 {task_id}: 无损替换为高音质伴音 ({final_sz} 字节)"
-                                                ),
-                                            );
-                                            return Ok(final_sz);
-                                        }
-                                        Err(_) if cancel.load(Ordering::Relaxed) => {
-                                            let _ = fs::remove_file(&video_dest);
-                                            cleanup_temp_artifacts(&clean_target);
-                                            return Err("下载已取消".into());
-                                        }
-                                        Err(e) => {
-                                            if cancel.load(Ordering::Relaxed) {
-                                                let _ = fs::remove_file(&video_dest);
-                                                cleanup_temp_artifacts(&clean_target);
-                                                return Err("下载已取消".into());
-                                            }
-                                            crate::applog::warn(
-                                                "download",
-                                                format!("高音质轨重封装失败 {task_id}（已保留原视频轨）: {e}"),
-                                            );
-                                            replace_file_from_temp(&video_dest, &clean_target)
-                                                .map_err(|ioe| format!("还原原视频失败: {ioe}"))?;
-                                            cleanup_temp_artifacts(&clean_target);
-                                            return Ok(v_bytes);
-                                        }
-                                    }
-                                }
-                                Err(TransportError::Cancelled) => {
-                                    let _ = fs::remove_file(&video_dest);
-                                    let _ = fs::remove_file(&audio_dest);
-                                    cleanup_temp_artifacts(&clean_target);
-                                    return Err("下载已取消".into());
-                                }
-                                Err(e) => {
-                                    let _ = fs::remove_file(&audio_dest);
-                                    if cancel.load(Ordering::Relaxed) {
-                                        let _ = fs::remove_file(&video_dest);
-                                        cleanup_temp_artifacts(&clean_target);
-                                        return Err("下载已取消".into());
-                                    }
-                                    crate::applog::warn(
-                                        "download",
-                                        format!("高音质伴音拉取失败 {task_id}（已保留原视频轨）: {e}"),
-                                    );
-                                    replace_file_from_temp(&video_dest, &clean_target)
-                                        .map_err(|ioe| format!("还原原视频失败: {ioe}"))?;
-                                    cleanup_temp_artifacts(&clean_target);
-                                    return Ok(v_bytes);
-                                }
-                            }
-                        }
-
-                        if req.convert_to_gif {
-                            if cancel.load(Ordering::Relaxed) {
-                                let _ = fs::remove_file(&clean_target);
-                                if let Some(ref gp) = req.gif_path {
-                                    let _ = fs::remove_file(gp);
-                                }
-                                cleanup_temp_artifacts(&clean_target);
-                                return Err("下载已取消".into());
-                            }
-                            if let (Some(ffmpeg), Some(gif_p)) =
-                                (find_ffmpeg(&self.base_dir), req.gif_path.clone())
-                            {
-                                let src = clean_target.clone();
-                                let gif_out = gif_p.clone();
-                                let cancel_c = cancel.clone();
-                                let opts = Mp4ToGifOptions {
-                                    width: Some(540),
-                                    overwrite: true,
-                                    ..Default::default()
-                                };
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = mp4_to_gif_advanced(
-                                        &ffmpeg,
-                                        &src,
-                                        &gif_out,
-                                        &opts,
-                                        Some(&cancel_c),
-                                        |_, _, _| {},
-                                    );
-                                })
-                                .await;
-                                if cancel.load(Ordering::Relaxed) {
-                                    let _ = fs::remove_file(&clean_target);
-                                    let _ = fs::remove_file(&gif_p);
-                                    cleanup_temp_artifacts(&clean_target);
-                                    return Err("下载已取消".into());
-                                }
-                            }
-                        }
-                        return Ok(v_bytes);
-                    }
-                    Err(TransportError::SignedUrlExpired) => {
-                        if use_temp_video {
-                            let _ = fs::remove_file(&video_dest);
-                        }
-                        return Err(TransportError::SignedUrlExpired.to_string());
-                    }
-                    Err(TransportError::Cancelled) => {
-                        if use_temp_video {
-                            let _ = fs::remove_file(&video_dest);
-                        }
-                        return Err("下载已取消".into());
-                    }
+                let v_bytes = match res {
+                    Ok(bytes) => bytes,
                     Err(e) => {
                         if use_temp_video {
                             let _ = fs::remove_file(&video_dest);
                         }
+                        if matches!(e, TransportError::SignedUrlExpired | TransportError::Cancelled)
+                            || e.stops_automatic_retries()
+                        {
+                            return Err(e.to_string());
+                        }
                         crate::applog::warn(
                             "download",
                             format!(
-                                "候选源失败 {task_id} ({})，尝试下一源: {e}",
+                                "候选源失败 {log_id} ({})，尝试下一源: {e}",
                                 crate::domain::host_of(v_url)
                             ),
                         );
                         last_err = e.to_string();
+                        continue;
                     }
+                };
+
+                if let Some(ffmpeg) = dash_ffmpeg.clone() {
+                    let audio_dest = append_suffix(&clean_target, ".apart");
+                    if let Err(e) = self
+                        .download_first_candidate(
+                            &audio_cands,
+                            &req.cookie,
+                            &audio_dest,
+                            conns.min(4),
+                            seg_on,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        let _ = fs::remove_file(&video_dest);
+                        let _ = fs::remove_file(&audio_dest);
+                        if matches!(e, TransportError::Cancelled) || e.stops_automatic_retries() {
+                            return Err(e.to_string());
+                        }
+                        last_err = format!("伴随音频轨下载失败: {e}");
+                        exhausted_audio.extend(audio_cands.iter().cloned());
+                        break;
+                    }
+                    self.mark_merging(task_id);
+                    let merged = mux_atomic(
+                        ffmpeg,
+                        video_dest,
+                        audio_dest,
+                        clean_target.clone(),
+                        true,
+                        cancel.clone(),
+                    )
+                    .await;
+                    cleanup_temp_artifacts(&clean_target);
+                    merged?;
+                    self.finish_live_gif(task_id, req, &clean_target, cancel.clone()).await?;
+                    return Ok(fs::metadata(&clean_target).map_or(v_bytes, |m| m.len()));
                 }
+
+                if let Some(ffmpeg) = upgrade_ffmpeg.clone() {
+                    self.mark_merging(task_id);
+                    let audio_dest = append_suffix(&clean_target, ".apart");
+                    let upgrade = match self
+                        .download_first_candidate(
+                            &upgrade_cands,
+                            &req.cookie,
+                            &audio_dest,
+                            conns.min(4),
+                            seg_on,
+                            &cancel,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            mux_atomic(
+                                ffmpeg,
+                                video_dest.clone(),
+                                audio_dest,
+                                clean_target.clone(),
+                                false,
+                                cancel.clone(),
+                            )
+                            .await
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&audio_dest);
+                            Err(e.to_string())
+                        }
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = fs::remove_file(&video_dest);
+                        cleanup_temp_artifacts(&clean_target);
+                        return Err(DOWNLOAD_CANCELLED.into());
+                    }
+                    let final_bytes = match upgrade {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&video_dest);
+                            let final_bytes = fs::metadata(&clean_target).map_or(v_bytes, |m| m.len());
+                            crate::applog::info(
+                                "download",
+                                format!("音质自动升级完成 {log_id}: 无损替换为高音质伴音 ({final_bytes} 字节)"),
+                            );
+                            final_bytes
+                        }
+                        Err(e) => {
+                            crate::applog::warn(
+                                "download",
+                                format!("高音质伴音升级失败 {log_id}（保留原视频轨）: {e}"),
+                            );
+                            fs::rename(&video_dest, &clean_target)
+                                .map_err(|e| format!("还原原视频失败: {e}"))?;
+                            v_bytes
+                        }
+                    };
+                    cleanup_temp_artifacts(&clean_target);
+                    return Ok(final_bytes);
+                }
+
+                self.finish_live_gif(task_id, req, &clean_target, cancel.clone()).await?;
+                return Ok(v_bytes);
             }
         }
         Err(last_err)
+    }
+
+    fn mark_merging(&self, task_id: Option<&str>) {
+        self.mutate_running(task_id, |t| {
+            t.status = TaskStatus::Merging;
+            t.speed = 0.0;
+        });
+    }
+
+    async fn finish_live_gif(
+        &self,
+        task_id: Option<&str>,
+        req: &EnqueueRequest,
+        source: &Path,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        if !req.convert_to_gif {
+            return Ok(());
+        }
+        self.mark_merging(task_id);
+        let result = async {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DOWNLOAD_CANCELLED.into());
+            }
+            let output = req.gif_path.clone().ok_or("缺少 GIF 输出路径")?;
+            let ffmpeg = find_ffmpeg(&self.base_dir).ok_or("缺少 ffmpeg.exe")?;
+            let source = source.to_owned();
+            let convert_cancel = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                let opts = Mp4ToGifOptions {
+                    width: Some(540),
+                    overwrite: true,
+                    ..Default::default()
+                };
+                mp4_to_gif_advanced(&ffmpeg, &source, &output, &opts, Some(&convert_cancel), |_, _, _| {})
+                    .map(|_| ())
+            })
+            .await
+            .map_err(|e| format!("GIF 转换线程异常: {e}"))?
+        }
+        .await;
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(source);
+            if result.is_ok() {
+                if let Some(output) = &req.gif_path {
+                    let _ = fs::remove_file(output);
+                }
+            }
+            cleanup_temp_artifacts(source);
+            return Err(DOWNLOAD_CANCELLED.into());
+        }
+        result.map_err(|e| format!("Live GIF 转换失败：{e}"))
     }
 }
 
@@ -724,30 +856,305 @@ async fn mux_atomic(
             remove_video,
         };
         if cancel.load(Ordering::Relaxed) {
-            return Err("下载已取消".to_string());
+            return Err(DOWNLOAD_CANCELLED.into());
         }
-        mux_video_audio(&ffmpeg, &guard.v_src, &guard.a_src, &guard.mux_part)?;
+        let merged = mux_video_audio_cancellable(
+            &ffmpeg,
+            &guard.v_src,
+            &guard.a_src,
+            &guard.mux_part,
+            Some(&cancel),
+        );
         if cancel.load(Ordering::Relaxed) {
-            return Err("下载已取消".to_string());
+            return Err(DOWNLOAD_CANCELLED.into());
         }
-        replace_file_from_temp(&guard.mux_part, &dst)
-            .map_err(|e| format!("提交合并结果失败: {e}"))?;
+        merged?;
+        fs::rename(&guard.mux_part, &dst).map_err(|e| format!("提交合并结果失败: {e}"))?;
         Ok(())
     })
     .await
     .map_err(|e| format!("合并线程异常: {e}"))?
 }
 
-fn replace_file_from_temp(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if dst.exists() {
-        let _ = fs::remove_file(dst);
+fn reserve_request_paths(req: &mut EnqueueRequest, reserved: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+    let save = std::path::absolute(&req.save_path).unwrap_or_else(|_| req.save_path.clone());
+    if save.file_name().is_none() {
+        return HashSet::new();
     }
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    let gif = req
+        .gif_path
+        .as_ref()
+        .filter(|p| req.convert_to_gif && p.file_name().is_some())
+        .map(|path| std::path::absolute(path).unwrap_or_else(|_| path.clone()));
+    for suffix in 0usize.. {
+        let save_path = numbered_path(&save, suffix);
+        let gif_path = gif.as_ref().map(|p| numbered_path(p, suffix));
+        if save_path.symlink_metadata().is_ok()
+            || gif_path.as_deref().is_some_and(|p| p.symlink_metadata().is_ok())
+        {
+            continue;
+        }
+
+        let key = path_key(&save_path);
+        let mux_key = temp_mux_path(&key);
+        let mut paths: HashSet<_> = TEMP_PATH_SUFFIXES
+            .iter()
+            .map(|suffix| append_suffix(&key, suffix))
+            .collect();
+        paths.insert(append_suffix(&mux_key, ".part"));
+        paths.insert(mux_key);
+        if let Some(gif_path) = &gif_path {
+            paths.insert(path_key(gif_path));
+        }
+        if reserved.is_disjoint(&paths) {
+            req.save_path = save_path;
+            if let Some(gif_path) = gif_path {
+                req.gif_path = Some(gif_path);
+            }
+            return paths;
+        }
     }
-    fs::copy(src, dst)?;
-    let _ = fs::remove_file(src);
-    Ok(())
+    unreachable!()
+}
+
+fn numbered_path(path: &Path, suffix: usize) -> PathBuf {
+    let Some(stem) = path.file_stem().filter(|_| suffix > 0) else {
+        return path.to_owned();
+    };
+    let mut name = stem.to_owned();
+    name.push(format!("_{suffix}"));
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    path.with_file_name(name)
+}
+
+fn path_key(path: &Path) -> PathBuf {
+    // 即使末级目录尚未创建，也识别父路径经过符号链接或目录联接的别名。
+    let resolved = path
+        .ancestors()
+        .skip(1)
+        .find_map(|parent| {
+            let relative = path.strip_prefix(parent).ok()?;
+            fs::canonicalize(parent).ok().map(|p| p.join(relative))
+        })
+        .unwrap_or_else(|| path.to_owned());
+    #[cfg(windows)]
+    let resolved = PathBuf::from(resolved.to_string_lossy().to_lowercase());
+    resolved
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_owned();
+    value.push(suffix);
+    PathBuf::from(value)
 }
 
 pub use crate::clipboard::copy_file_to_clipboard;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::{ProxyManager, ProxyMode};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    fn manager(max_concurrent: usize) -> DownloadManager {
+        DownloadManager::new(
+            HttpPool::new(ProxyManager::new(ProxyMode::Off, "")),
+            std::env::temp_dir(),
+            max_concurrent,
+            false,
+            1,
+        )
+    }
+
+    fn task(manager: &DownloadManager, id: &str) -> DownloadTaskInfo {
+        manager.all_tasks().into_iter().find(|t| t.task_id == id).unwrap()
+    }
+
+    async fn receive<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+        timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap()
+    }
+
+    fn request(save_path: PathBuf) -> EnqueueRequest {
+        EnqueueRequest {
+            name: "测试下载".into(),
+            quality: String::new(),
+            save_path,
+            cookie: String::new(),
+            cover_url: String::new(),
+            convert_to_gif: false,
+            gif_path: None,
+            plans: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_waits_for_cancelled_run_and_ignores_its_progress_and_success() {
+        let manager = manager(2);
+        let (complete_tx, mut completed) = mpsc::unbounded_channel();
+        manager.set_completion_sender(complete_tx);
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let release_old = Arc::new(Notify::new());
+        let release = release_old.clone();
+        let run_count = AtomicUsize::new(0);
+        let mut progress = manager.subscribe();
+        let info = manager.enqueue_external("外部下载", "", "", move |_, cancel| {
+            let attempt = run_count.fetch_add(1, Ordering::Relaxed);
+            let started = started_tx.clone();
+            let release = release.clone();
+            async move {
+                started.send((attempt, cancel)).unwrap();
+                if attempt == 0 {
+                    release.notified().await;
+                    Ok("旧产物".into())
+                } else {
+                    Ok("新产物".into())
+                }
+            }
+        });
+        let (attempt, token) = receive(&mut started).await;
+        assert_eq!(attempt, 0);
+        for downloaded in 0..520 {
+            manager.update_external_progress(&info.task_id, downloaded, 520);
+        }
+        assert!(matches!(progress.try_recv(), Err(broadcast::error::TryRecvError::Lagged(_))));
+        manager.cancel(&info.task_id);
+        assert!(manager.retry(&info.task_id));
+        manager.update_external_progress(&info.task_id, 9, 9);
+        let waiting = task(&manager, &info.task_id);
+        assert_eq!(waiting.status, TaskStatus::Waiting);
+        assert_eq!((waiting.downloaded, waiting.total), (0, 0));
+        assert!(token.load(Ordering::Relaxed));
+        assert_eq!(manager.scheduler.lock().unwrap().running, 1);
+        assert!(started.try_recv().is_err());
+        assert!(completed.try_recv().is_err());
+
+        release_old.notify_one();
+        assert_eq!(receive(&mut started).await.0, 1);
+        let finished = receive(&mut completed).await;
+        assert_eq!(finished.task_id, info.task_id);
+        assert_eq!(finished.save_path, "新产物");
+        assert_eq!(finished.status, TaskStatus::Completed);
+        assert_eq!(finished.downloaded, 1);
+        assert!(completed.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn runtime_limit_and_shutdown_hold_slots_until_runs_exit() {
+        let manager = manager(1);
+        let (done_tx, mut completed) = mpsc::unbounded_channel();
+        manager.set_completion_sender(done_tx);
+        let (started_tx, mut started) = mpsc::unbounded_channel();
+        let gate_a = Arc::new(Notify::new());
+        let gate_b = Arc::new(Notify::new());
+        let enqueue = |name: &str, gate: Arc<Notify>| {
+            let started = started_tx.clone();
+            manager.enqueue_external(name, "", "", move |id, cancel| {
+                let gate = gate.clone();
+                let started = started.clone();
+                async move {
+                    started.send((id.clone(), cancel)).unwrap();
+                    gate.notified().await;
+                    Ok(id)
+                }
+            })
+        };
+        let a = enqueue("甲", gate_a.clone());
+        let b = enqueue("乙", gate_b.clone());
+        assert_eq!(receive(&mut started).await.0, a.task_id);
+        assert_eq!(task(&manager, &b.task_id).status, TaskStatus::Waiting);
+
+        manager.set_max_concurrent(2);
+        let (started_b, cancel_b) = receive(&mut started).await;
+        assert_eq!(started_b, b.task_id);
+        manager.set_max_concurrent(1);
+        let queued = manager.enqueue(request(std::env::temp_dir().join("_tmp_vdl_queued.mp4")));
+        gate_a.notify_one();
+        assert_eq!(receive(&mut completed).await.task_id, a.task_id);
+        assert_eq!(task(&manager, &queued.task_id).status, TaskStatus::Waiting);
+        manager.remove_task(&b.task_id);
+        assert!(cancel_b.load(Ordering::Relaxed));
+        assert_eq!(task(&manager, &queued.task_id).status, TaskStatus::Waiting);
+
+        manager.cancel_all();
+        assert_eq!(task(&manager, &queued.task_id).status, TaskStatus::Cancelled);
+        assert!(!manager.retry(&queued.task_id));
+        assert!(timeout(Duration::from_millis(20), manager.wait_idle()).await.is_err());
+        gate_b.notify_one();
+        timeout(Duration::from_secs(5), manager.wait_idle()).await.unwrap();
+        assert!(completed.try_recv().is_err());
+        assert!(manager.all_tasks().iter().all(|t| t.task_id != b.task_id));
+    }
+
+    #[tokio::test]
+    async fn enqueues_distinct_target_pairs_and_reserves_temporary_names() {
+        let manager = manager(1);
+        let dir = std::env::temp_dir().join(format!("_tmp_vdl_reserve_{}", std::process::id()));
+        let mut first = request(dir.join("clip.mp4"));
+        first.convert_to_gif = true;
+        first.gif_path = Some(dir.join("clip.gif"));
+        let mut duplicate = first.clone();
+        if cfg!(windows) {
+            duplicate.save_path = dir.join("CLIP.mp4");
+            duplicate.gif_path = Some(dir.join("CLIP.gif"));
+        }
+        let a = manager.enqueue(first);
+        let b = manager.enqueue(duplicate);
+        let overlaps_temp = manager.enqueue(request(dir.join("clip.mp4.vpart")));
+        assert_eq!(Path::new(&a.save_path).file_name().unwrap(), "clip.mp4");
+        assert_eq!(Path::new(&b.save_path).file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "clip_1.mp4");
+        assert_eq!(Path::new(&b.gif_path).file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "clip_1.gif");
+        assert_eq!(Path::new(&overlaps_temp.save_path).file_name().unwrap(), "clip.mp4_1.vpart");
+        manager.cancel_all();
+        timeout(Duration::from_secs(5), manager.wait_idle()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_live_gif_output_fails_after_download_without_a_completion_event() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}/live.mp4", listener.local_addr().unwrap());
+        let origin = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut input = BufReader::new(&mut socket);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                if input.read_until(b'\n', &mut line).await.unwrap() == 0 || line == b"\r\n" {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 8\r\nConnection: close\r\n\r\nlive-mp4").await.unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("_tmp_vdl_live_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let mut req = request(dir.join("live.mp4"));
+        req.convert_to_gif = true;
+        req.plans.push(DownloadCandidate {
+            video_urls: vec![url],
+            ..Default::default()
+        });
+        let manager = manager(1);
+        let (done_tx, mut completed) = mpsc::unbounded_channel();
+        manager.set_completion_sender(done_tx);
+        let info = manager.enqueue(req);
+        timeout(Duration::from_secs(5), manager.wait_idle()).await.unwrap();
+        timeout(Duration::from_secs(5), origin).await.unwrap().unwrap();
+        let failure = task(&manager, &info.task_id);
+        assert_eq!(failure.status, TaskStatus::Failed);
+        assert!(failure.error.contains("缺少 GIF 输出路径"), "{}", failure.error);
+        assert_eq!(fs::read(&info.save_path).unwrap(), b"live-mp4");
+        assert!(completed.try_recv().is_err());
+    }
+}

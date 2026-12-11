@@ -11,7 +11,8 @@ use vdl_core::models::{clean_cookie_cow, fps_in_label, DownloadedIndex};
 use vdl_core::paths::{discover_runtime_paths, RuntimePaths};
 use vdl_core::proxy::{ProxyManager, ProxyMode};
 
-use vdl_core::transport::download_to_file;
+use vdl_core::download_plan::build_download_candidates;
+use vdl_core::downloader::{DownloadManager, EnqueueRequest};
 use vdl_parsers::{parse_share, SiteContext};
 
 fn build_ctx(cfg_store: &ConfigStore, rt: &RuntimePaths) -> SiteContext {
@@ -143,30 +144,40 @@ async fn main() {
                 .get(3)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(&snap.download_path).join(format!("{}.mp4", info.unique_id())));
-            let cancel = Arc::new(AtomicBool::new(false));
-            let cookie = ctx
-                .cookie_for(vdl_parsers::detect_platform(input).unwrap_or(vdl_core::domain::Platform::Douyin))
-                .to_string();
-            match download_to_file(
-                &pool,
-                &info.play_url,
-                &cookie,
-                &out_path,
-                snap.segment_connections,
-                snap.segment_download,
-                cancel,
-                |got, total, bps| {
-                    eprint!("\r已下载 {got}/{total} bytes ({:.2} MB/s)   ", bps / (1024.0 * 1024.0));
-                },
-            )
-            .await
-            {
-                Ok(n) => {
-                    eprintln!();
-                    println!("完成: {} ({n} bytes)", out_path.display());
+            let mut options = info.quality_options.clone();
+            if !info.play_url.is_empty() {
+                if let Some(index) = options.iter().position(|(_, url)| url == &info.play_url) {
+                    let primary = options.remove(index);
+                    options.insert(0, primary);
+                } else {
+                    options.insert(0, (info.quality.clone(), info.play_url.clone()));
                 }
+            }
+            let cookie = vdl_core::domain::platform_of(&info.play_url, &info.source)
+                .or_else(|| vdl_parsers::detect_platform(input).ok())
+                .map(|platform| ctx.cookie_for(platform).to_string())
+                .unwrap_or_default();
+            let request = EnqueueRequest {
+                name: info.title.clone(),
+                quality: info.quality.clone(),
+                save_path: out_path.clone(),
+                cookie,
+                cover_url: info.cover_url.clone(),
+                convert_to_gif: false,
+                gif_path: None,
+                plans: build_download_candidates(&options, &info),
+            };
+            let downloader = DownloadManager::new(
+                pool, rt_paths.app_base_dir, 1, snap.segment_download, snap.segment_connections,
+            );
+            let result = downloader.download_direct(request, Arc::new(AtomicBool::new(false)), |got, total, bps| {
+                eprint!("\r已下载 {got}/{total} bytes ({:.2} MB/s)   ", bps / (1024.0 * 1024.0));
+            }).await;
+            eprintln!();
+            match result {
+                Ok(n) => println!("完成: {} ({n} bytes)", out_path.display()),
                 Err(e) => {
-                    eprintln!("\n下载失败: {e}");
+                    eprintln!("下载失败: {e}");
                     std::process::exit(1);
                 }
             }

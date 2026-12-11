@@ -76,7 +76,7 @@ def _encode(command, log_path, cancel, progress_cb, total):
                     process.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     process.kill()
-                    process.wait()
+                    process.wait(timeout=0.5)
 
 
 def convert(source, destination, *, background="#ffffff", crf=18,
@@ -90,24 +90,26 @@ def convert(source, destination, *, background="#ffffff", crf=18,
 
 def merge_webps(sources, destination, *, background="#ffffff", crf=18,
                 overwrite=False, cancel: threading.Event | None = None,
-                progress_cb=None, ffmpeg=None) -> dict:
+                progress_cb=None, ffmpeg=None, work_dir=None) -> dict:
     """按输入顺序合并，按最大画布居中、不缩放，返回帧数/毫秒/偶数尺寸。
 
     progress_cb(done, total, message) 中 total 来自输入头 n_frames；编码期间
     done == total，以文字表示编码阶段。所有回调均发生在调用线程。
     默认通过排他硬链接原子提交（需支持硬链接的本地文件系统），覆盖模式
     通过 os.replace 原子提交。提交前取消/失败不会留下输出残片。
+    work_dir 是 Sidecar 已创建的任务目录，须与目标文件位于同一文件系统。
     """
     try:
         return _merge(sources, destination, background, crf, overwrite,
-                      cancel, progress_cb, ffmpeg)
+                      cancel, progress_cb, ffmpeg, work_dir)
     except ConversionError:
         raise
     except Exception as exc:
         raise ConversionError(f"WebP 转换失败：{exc}") from exc
 
 
-def _merge(sources, destination, background, crf, overwrite, cancel, progress_cb, ffmpeg):
+def _merge(sources, destination, background, crf, overwrite, cancel, progress_cb,
+           ffmpeg, work_dir):
     _check_cancel(cancel)
     sources = [Path(source) for source in sources]
     destination = Path(destination).absolute()
@@ -165,7 +167,9 @@ def _merge(sources, destination, background, crf, overwrite, cancel, progress_cb
     destination.parent.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(destination.parent).free < frame_reserve + free_reserve:
         raise ConversionError("输出磁盘空间不足以保存临时帧")
-    with tempfile.TemporaryDirectory(prefix="webp-mp4-", dir=destination.parent) as folder:
+    temp_parent = destination.parent if work_dir is None else work_dir
+    temp_prefix = "webp-mp4-" if work_dir is None else ""
+    with tempfile.TemporaryDirectory(prefix=temp_prefix, dir=temp_parent) as folder:
         work = Path(folder)
         manifest, frames, elapsed, disk_bytes = [], 0, 0, 0
         for source, (source_size, count) in zip(sources, headers):

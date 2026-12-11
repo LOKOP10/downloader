@@ -3,6 +3,7 @@ pub mod applog;
 pub mod clipboard;
 pub mod config;
 pub mod domain;
+pub mod download_plan;
 pub mod downloader;
 pub mod http_pool;
 pub mod library;

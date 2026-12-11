@@ -278,174 +278,191 @@ pub fn extract_sniffable_link(text: &str) -> Option<SniffedLink> {
     None
 }
 
-/// 解析分享文案或链接：优先走原生零进程毫秒级 Rust 快路径；遇 JS 挑战/登录风控自动落至 Sidecar。
-pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
-    // 未内置解析器的站点不直接判死：交给 Sidecar 的 yt-dlp 通用兜底试一次。
-    let platform = match detect_platform(text) {
-        Ok(p) => p,
-        Err(detect_err) => {
-            let candidate = extract_first_url(text)
-                .filter(|u| is_generic_fallback_candidate(u));
-            let Some(_url) = candidate else {
-                return Err(detect_err);
-            };
-            vdl_core::applog::info(
-                "parse",
-                "未识别平台，交给 yt-dlp 通用兜底解析…".to_string(),
-            );
-            return match sidecar::parse_via_python_sidecar(
-                &ctx.base_dir,
-                text,
-                ctx.to_sidecar_json(),
-            )
-            .await
-            {
-                Ok(info) => {
-                    vdl_core::applog::info(
-                        "parse",
-                        format!(
-                            "yt-dlp 兜底解析成功 {}「{}」| 画质 {} 档",
-                            info.source,
-                            info.title.chars().take(40).collect::<String>(),
-                            info.quality_options.len()
-                        ),
-                    );
-                    Ok(info)
-                }
-                Err(e) => Err(format!("{detect_err}（yt-dlp 兜底也未成功：{e}）")),
-            };
-        }
-    };
-    let url_opt = extract_first_url(text);
+/// 解析时由上游明确返回的访问限制。
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ParseBlockReason {
+    RateLimited,
+    LoginRequired,
+    VerificationRequired,
+}
 
-    // 抖音已缓存 uifid/网页签名凭证时直接走 Sidecar dyapi（纯 HTTP/2 一次性返回全量清晰度与音质信息），
-    // 跳过无签名分享页预试与二次增强的冗余往返。
-    let mut sidecar_direct_err: Option<String> = None;
-    if platform == Platform::Douyin && ctx.has_douyin_direct_api_creds() {
-        match sidecar::parse_via_python_sidecar(&ctx.base_dir, text, ctx.to_sidecar_json()).await {
-            Ok(info) => {
-                vdl_core::applog::info(
-                    "parse",
-                    format!(
-                        "抖音签名直连解析成功 {}「{}」| 画质 {} 档",
-                        info.source,
-                        info.title.chars().take(40).collect::<String>(),
-                        info.quality_options.len()
-                    ),
-                );
-                return Ok(info);
-            }
-            Err(sc_err) => {
-                vdl_core::applog::warn(
-                    "parse",
-                    format!("抖音签名直连未命中（{sc_err}），切回原生快路径…"),
-                );
-                sidecar_direct_err = Some(sc_err);
-            }
+impl ParseBlockReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate_limited",
+            Self::LoginRequired => "login_required",
+            Self::VerificationRequired => "verification_required",
         }
     }
 
-    let fast_res = match platform {
-        Platform::Bilibili => {
-            let u = url_opt.as_deref().unwrap_or(text);
-            bilibili::parse_bilibili(pool, u, &ctx.bili_cookie).await
+    fn error(self, detail: impl std::fmt::Display) -> String {
+        format!("[{}] {detail}", self.as_str())
+    }
+}
+
+/// 从 `parse_share` 返回的错误字符串提取稳定的阻断原因，供批量调用方暂停提交。
+pub fn parse_block_reason(error: &str) -> Option<ParseBlockReason> {
+    let (code, _) = error.strip_prefix('[')?.split_once("] ")?;
+    match code {
+        "rate_limited" => Some(ParseBlockReason::RateLimited),
+        "login_required" => Some(ParseBlockReason::LoginRequired),
+        "verification_required" => Some(ParseBlockReason::VerificationRequired),
+        _ => None,
+    }
+}
+
+fn check_http_block(resp: &reqwest::Response, platform: Platform) -> Result<(), String> {
+    use reqwest::StatusCode;
+
+    let site = platform_display_label(platform);
+    let status = resp.status();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(ParseBlockReason::RateLimited.error(format_args!("{site} 请求过于频繁（HTTP 429）")));
+    }
+    if resp.headers().get("cf-mitigated").and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("challenge"))
+    {
+        return Err(ParseBlockReason::VerificationRequired.error(format_args!("{site} 返回安全验证页")));
+    }
+    if status == StatusCode::UNAUTHORIZED
+        || (status == StatusCode::FORBIDDEN
+            && resp.headers().contains_key(reqwest::header::WWW_AUTHENTICATE))
+    {
+        return Err(ParseBlockReason::LoginRequired.error(format_args!("{site} 要求登录（HTTP {}）", status.as_u16())));
+    }
+    Ok(())
+}
+
+fn check_cloudflare_page(html: &str, platform: Platform) -> Result<(), String> {
+    if html.contains("/cdn-cgi/challenge-platform/")
+        && (html.contains("window._cf_chl_opt") || html.contains(r#"id="challenge-form""#))
+    {
+        let site = platform_display_label(platform);
+        return Err(ParseBlockReason::VerificationRequired.error(format_args!("{site} 返回安全验证页")));
+    }
+    Ok(())
+}
+
+fn normalize_sidecar_error(error: String) -> String {
+    static HTTP_ERROR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:http(?: error| status)?[ :]+(401|429)|(429) client error)\b").unwrap()
+    });
+    let detail = error.strip_prefix("ParseError: ").unwrap_or(&error);
+    let http_code = HTTP_ERROR.captures(detail).and_then(|cap| {
+        cap.get(1).or_else(|| cap.get(2)).map(|m| m.as_str())
+    });
+    if http_code == Some("429") || detail.starts_with("YouTube 请求过于频繁（429）") {
+        return ParseBlockReason::RateLimited.error("站点请求过于频繁（HTTP 429）");
+    }
+    if detail.starts_with("YouTube 要求登录或人机验证") {
+        return ParseBlockReason::VerificationRequired.error("YouTube 要求登录或完成人机验证");
+    }
+    let reason = if detail.starts_with("Instagram 要求先完成安全验证")
+        || detail.starts_with("小红书按网络出口 IP 拒绝了本次访问")
+        || detail.starts_with("小红书拦截了本次访问（网络环境被判定有风险）")
+    {
+        ParseBlockReason::VerificationRequired
+    } else if http_code == Some("401")
+        || detail.starts_with("HTTP 直连被登录墙拦截")
+        || detail.starts_with("小红书要求登录")
+        || detail.starts_with("该视频有年龄限制，请在「设置 → YouTube」登录后再试")
+        || detail.starts_with("敏感内容需要登录查看")
+        || detail.starts_with("该推文是 X 的敏感/受限内容，需要登录态才能解析")
+    {
+        ParseBlockReason::LoginRequired
+    } else {
+        return error;
+    };
+    reason.error(&error)
+}
+
+async fn parse_sidecar(text: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
+    sidecar::parse_via_python_sidecar(&ctx.base_dir, text, ctx.to_sidecar_json())
+        .await
+        .map_err(normalize_sidecar_error)
+}
+
+fn log_parse_success(path: &str, info: &VideoInfo) {
+    vdl_core::applog::info(
+        "parse",
+        format!(
+            "{path}解析成功 {}「{}」| 画质 {} 档",
+            info.source,
+            info.title.chars().take(40).collect::<String>(),
+            info.quality_options.len()
+        ),
+    );
+}
+
+/// 解析分享文案或链接。原生可用时直接返回，明确限制立即反馈给调用方。
+pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
+    let url = extract_first_url(text);
+    let platform = match detect_platform(text) {
+        Ok(platform) => platform,
+        Err(detect_err) => {
+            if !url.as_deref().is_some_and(is_generic_fallback_candidate) {
+                return Err(detect_err);
+            }
+            vdl_core::applog::info("parse", "未识别平台，交给 yt-dlp 通用兜底解析…");
+            return match parse_sidecar(text, ctx).await {
+                Ok(info) => {
+                    log_parse_success("yt-dlp 兜底", &info);
+                    Ok(info)
+                }
+                Err(error) if parse_block_reason(&error).is_some() => Err(error),
+                Err(error) => Err(format!("{detect_err}（yt-dlp 兜底也未成功：{error}）")),
+            };
         }
-        Platform::Pornhub => {
-            let u = url_opt.as_deref().unwrap_or(text);
-            pornhub::parse_pornhub(pool, u).await
-        }
-        Platform::Douyin => {
-            let u = url_opt.as_deref().unwrap_or(text);
-            douyin::parse_douyin_fast(pool, u, &ctx.cookie).await
-        }
-        Platform::X => {
-            let u = url_opt.as_deref().unwrap_or(text);
-            x::parse_x_fast(pool, u, &ctx.x_cookie).await
-        }
-        Platform::Instagram => {
-            let u = url_opt.as_deref().unwrap_or(text);
-            other_sites::parse_instagram_fast(pool, u, &ctx.ins_cookie).await
-        }
-        Platform::Xiaohongshu => {
-            let u = url_opt.as_deref().unwrap_or(text);
-            other_sites::parse_xiaohongshu_fast(pool, u, &ctx.xhs_cookie).await
-        }
-        Platform::Hanime1 => {
-            let u = url_opt.as_deref().unwrap_or(text);
-            other_sites::parse_hanime1_fast(pool, u).await
-        }
+    };
+    let target = url.as_deref().unwrap_or(text);
+    let native = match platform {
+        Platform::Bilibili => bilibili::parse_bilibili(pool, target, &ctx.bili_cookie).await,
+        Platform::Pornhub => pornhub::parse_pornhub(pool, target).await,
+        Platform::Douyin => douyin::parse_douyin_fast(pool, target, &ctx.cookie).await,
+        Platform::X => x::parse_x_fast(pool, target, &ctx.x_cookie).await,
+        Platform::Instagram => other_sites::parse_instagram_fast(pool, target, &ctx.ins_cookie).await,
+        Platform::Xiaohongshu => other_sites::parse_xiaohongshu_fast(pool, target, &ctx.xhs_cookie).await,
+        Platform::Hanime1 => other_sites::parse_hanime1_fast(pool, target).await,
         Platform::Youtube => Err("YouTube 需通过 yt-dlp JS 签名求解".into()),
         Platform::Jmcomic => Err("禁漫需通过切片反混淆引擎解析".into()),
     };
 
-    match fast_res {
-        Ok(info) => {
-            // 若上面尚未尝试签名直连、且存在 uifid 缓存时才做单档增强，避免无缓存时阻塞启动浏览器
-            if sidecar_direct_err.is_none()
-                && platform == Platform::Douyin
-                && !info.is_image
-                && info.quality_options.len() <= 1
+    match native {
+        Ok(mut info) => {
+            if platform == Platform::Douyin
+                && douyin::can_enrich(&info)
                 && ctx.has_douyin_direct_api_creds()
             {
-                if let Ok(rich) = sidecar::parse_via_python_sidecar(
-                    &ctx.base_dir,
-                    text,
-                    ctx.to_sidecar_json(),
-                )
-                .await
-                {
-                    if rich.quality_options.len() > info.quality_options.len() {
-                        vdl_core::applog::info(
-                            "parse",
-                            format!(
-                                "抖音画质增强完成「{}」| {} → {} 档",
-                                rich.title.chars().take(36).collect::<String>(),
-                                info.quality_options.len(),
-                                rich.quality_options.len()
-                            ),
-                        );
-                        return Ok(rich);
+                match parse_sidecar(text, ctx).await {
+                    Ok(rich) => {
+                        if douyin::merge_enrichment(&mut info, rich) {
+                            log_parse_success("抖音详情增强", &info);
+                            return Ok(info);
+                        }
                     }
+                    Err(error) if parse_block_reason(&error).is_some() => return Err(error),
+                    _ => {}
                 }
             }
-            vdl_core::applog::info(
-                "parse",
-                format!(
-                    "原生解析成功 {}「{}」| 画质 {} 档",
-                    info.source,
-                    info.title.chars().take(40).collect::<String>(),
-                    info.quality_options.len()
-                ),
-            );
+            log_parse_success("原生", &info);
             Ok(info)
         }
+        Err(error) if parse_block_reason(&error).is_some() => Err(error),
         Err(native_err) => {
-            if let Some(sc_err) = sidecar_direct_err {
-                let msg = format!("{native_err}（兜底提示：{sc_err}）");
-                vdl_core::applog::error("parse", &msg);
-                return Err(msg);
-            }
             vdl_core::applog::warn(
                 "parse",
                 format!("原生快路径未命中（{native_err}），切入 Sidecar 引擎解析…"),
             );
-            match sidecar::parse_via_python_sidecar(&ctx.base_dir, text, ctx.to_sidecar_json()).await {
+            match parse_sidecar(text, ctx).await {
                 Ok(info) => {
-                    vdl_core::applog::info(
-                        "parse",
-                        format!(
-                            "Sidecar 解析成功 {}「{}」| 画质 {} 档",
-                            info.source,
-                            info.title.chars().take(40).collect::<String>(),
-                            info.quality_options.len()
-                        ),
-                    );
+                    log_parse_success("Sidecar", &info);
                     Ok(info)
                 }
-                Err(sidecar_err) => {
-                    let msg = format!("{native_err}（兜底提示：{sidecar_err}）");
-                    vdl_core::applog::error("parse", &msg);
-                    Err(msg)
+                Err(error) if parse_block_reason(&error).is_some() => Err(error),
+                Err(error) => {
+                    let message = format!("{native_err}（兜底提示：{error}）");
+                    vdl_core::applog::error("parse", &message);
+                    Err(message)
                 }
             }
         }
@@ -455,6 +472,38 @@ pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_only_explicit_sidecar_blocks() {
+        for (message, reason) in [
+            ("ParseError: X 接口返回 HTTP 429，Cookie 可能已过期", ParseBlockReason::RateLimited),
+            ("HTTPError: 429 Client Error: Too Many Requests", ParseBlockReason::RateLimited),
+            ("ParseError: YouTube 请求过于频繁（429），请稍后或切换节点重试", ParseBlockReason::RateLimited),
+            ("ParseError: 小红书要求登录：请扫码", ParseBlockReason::LoginRequired),
+            ("ParseError: Instagram 要求先完成安全验证", ParseBlockReason::VerificationRequired),
+        ] {
+            let error = normalize_sidecar_error(message.into());
+            assert_eq!(parse_block_reason(&error), Some(reason));
+        }
+        for message in [
+            "HTTP 4290",
+            "HTTP 403",
+            "作品 429 暂不可用，可能需要登录",
+            "ParseError: Hanime1 页面未解析出 mp4 流（可能命中 Cloudflare 验证）",
+            "ParseError: YouTube JS 挑战求解失败，请更新 yt-dlp / yt-dlp-ejs 解析组件",
+        ] {
+            assert_eq!(normalize_sidecar_error(message.into()), message);
+            assert_eq!(parse_block_reason(message), None);
+        }
+    }
+
+    #[test]
+    fn detects_cloudflare_response_without_matching_normal_page_text() {
+        let challenge = r#"<script>window._cf_chl_opt={}</script><script src="/cdn-cgi/challenge-platform/fixture"></script>"#;
+        let error = check_cloudflare_page(challenge, Platform::Hanime1).unwrap_err();
+        assert_eq!(parse_block_reason(&error), Some(ParseBlockReason::VerificationRequired));
+        assert!(check_cloudflare_page("<p>Cloudflare challenge</p>", Platform::Hanime1).is_ok());
+    }
 
     #[test]
     fn route_detection_covers_all_9_platforms() {

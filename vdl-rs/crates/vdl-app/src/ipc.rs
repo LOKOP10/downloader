@@ -2,34 +2,38 @@
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use vdl_core::applog;
 use vdl_core::clipboard::read_clipboard_text;
 use vdl_core::config::{resolve_theme_dark, system_prefers_dark, AppConfig, ConfigStore};
 use vdl_core::domain::platform_of;
+use vdl_core::download_plan::build_download_candidates;
 use vdl_core::downloader::{copy_file_to_clipboard, DownloadCandidate, DownloadManager, EnqueueRequest};
 use vdl_core::http_pool::{read_profile_cookie_cache, HttpPool};
 use vdl_core::library::{
-    check_manga_books, check_videos_health, collect_video_extras, cover_cache_file,
-    discover_books, find_downloaded_cover, import_yiejian_json, is_video_file_entry,
-    load_json_or_default, norm_path_key, remove_manga_entry, remove_video_entry,
-    safe_remove_manga_dir, save_json_atomic, scan_pages, scan_videos, MangaBook,
-    MangaLibraryDoc, VideoEntry, VideoLibraryDoc,
+    find_downloaded_cover, is_video_file_entry, norm_path_key, remove_manga_entry,
+    scan_pages, update_manga, update_videos, MangaBook, VideoEntry,
 };
 use vdl_core::media_proxy::MediaProxyServer;
+
+#[path = "ipc_library.rs"]
+mod library;
+#[path = "library_commands.rs"]
+mod library_commands;
 use vdl_core::media_tools::{
     convert_media_ffmpeg, download_ffmpeg_bundle, download_ffmpeg_bundle_with_progress,
-    export_raw_frames_range, export_video_frames, extract_cover_frame, find_ffmpeg, find_ffprobe,
+    export_raw_frames_range, export_video_frames, find_ffmpeg, find_ffprobe,
     mp4_to_gif, mp4_to_gif_advanced, parse_time_sec, probe_video, Mp4ToGifOptions,
     RawFramesOptions,
 };
 use vdl_core::models::{
-    parse_preview_meta, sanitize_filename_part, scan_downloaded_ids, select_preview_option,
+    parse_preview_meta, sanitize_filename_part, select_preview_option,
     DownloadTaskInfo, DownloadedIndex, TaskStatus, VideoInfo,
 };
 use vdl_core::paths::RuntimePaths;
@@ -63,7 +67,6 @@ pub struct IpcResponse {
     pub error: Option<String>,
 }
 
-#[derive(Clone)]
 pub struct AppState {
     pub config: ConfigStore,
     pub rt_paths: RuntimePaths,
@@ -71,26 +74,94 @@ pub struct AppState {
     pub pool: HttpPool,
     pub downloader: DownloadManager,
     pub media_proxy: MediaProxyServer,
-    pub boot_ms: f64,
-    pub event_tx: tokio::sync::broadcast::Sender<Value>,
-    pub tool_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    pub suppressed_clipboard: Arc<Mutex<Vec<(String, std::time::Instant)>>>,
+    started_at: Instant,
+    ready_ms: OnceLock<f64>,
+    closing: AtomicBool,
+    event_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    progress_tx: tokio::sync::broadcast::Sender<Value>,
+    next_tool_id: std::sync::atomic::AtomicU64,
+    tool_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    parse_slots: tokio::sync::Semaphore,
+    downloaded_index: Mutex<Option<(PathBuf, Instant, DownloadedIndex)>>,
+    suppressed_clipboard: Mutex<Vec<(String, Instant)>>,
 }
 
 impl AppState {
+    pub async fn start(
+        config: ConfigStore,
+        rt_paths: RuntimePaths,
+        started_at: Instant,
+        event_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+        progress_tx: tokio::sync::broadcast::Sender<Value>,
+    ) -> std::io::Result<Self> {
+        let cfg = config.snapshot();
+        let proxy = ProxyManager::new(ProxyMode::parse(&cfg.proxy_mode), &cfg.proxy_value);
+        let pool = HttpPool::new(proxy.clone());
+        let downloader = DownloadManager::new(
+            pool.clone(),
+            rt_paths.app_base_dir.clone(),
+            cfg.max_concurrent,
+            cfg.segment_download,
+            cfg.segment_connections,
+        );
+        let media_proxy = MediaProxyServer::start(pool.isolated_fork()).await?;
+        Ok(Self {
+            config,
+            rt_paths,
+            proxy,
+            pool,
+            downloader,
+            media_proxy,
+            started_at,
+            ready_ms: OnceLock::new(),
+            closing: AtomicBool::new(false),
+            event_tx,
+            progress_tx,
+            next_tool_id: std::sync::atomic::AtomicU64::new(1),
+            tool_cancels: Mutex::new(HashMap::new()),
+            parse_slots: tokio::sync::Semaphore::new(2),
+            downloaded_index: Mutex::new(None),
+            suppressed_clipboard: Mutex::new(Vec::new()),
+        })
+    }
+
     pub fn push_event(&self, kind: &str, mut body: Value) {
         if let Some(obj) = body.as_object_mut() {
             obj.insert("type".into(), Value::String(kind.to_string()));
         }
-        let _ = self.event_tx.send(body);
+        if kind == "tool_progress" {
+            let _ = self.progress_tx.send(body);
+        } else {
+            let _ = self.event_tx.send(body);
+        }
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    pub fn begin_shutdown(&self) -> bool {
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.parse_slots.close();
+        self.downloader.cancel_all();
+        for flag in self.tool_cancels.lock().unwrap().values() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        true
+    }
+
+    pub async fn wait_for_tools(&self) {
+        while !self.tool_cancels.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
     }
 
     pub fn register_tool_cancel(&self, job_id: &str) -> Arc<AtomicBool> {
-        let flag = Arc::new(AtomicBool::new(false));
-        self.tool_cancels
-            .lock()
-            .unwrap()
-            .insert(job_id.to_string(), flag.clone());
+        let mut cancels = self.tool_cancels.lock().unwrap();
+        let flag = Arc::new(AtomicBool::new(self.is_closing()));
+        cancels.insert(job_id.to_string(), flag.clone());
         flag
     }
 
@@ -152,30 +223,24 @@ impl AppState {
 
     /// 单个视频下载完成后：自动入库本地视频库（若非封面）+ 剪贴板复制。
     pub fn on_task_completed(&self, task: &DownloadTaskInfo) {
+        self.downloaded_index.lock().unwrap().take();
         let path = PathBuf::from(&task.save_path);
         if is_video_file_entry(&path, &task.name) && path.is_file() {
-            let lib_path = self.video_lib_path();
-            let mut doc: VideoLibraryDoc = load_json_or_default(&lib_path);
-            let exists = doc
-                .videos
-                .iter()
-                .any(|v| v.path.eq_ignore_ascii_case(&task.save_path));
-            if !exists {
-                let folder = path
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                doc.videos.insert(
-                    0,
-                    VideoEntry {
-                        path: task.save_path.clone(),
-                        title: task.name.clone(),
-                        folder,
-                        ..Default::default()
-                    },
-                );
-                doc.revision += 1;
-                let _ = save_json_atomic(&lib_path, &doc);
+            let result = update_videos(&self.video_lib_path(), |doc| {
+                let key = norm_path_key(&path);
+                if !path.is_file() || doc.videos.iter().any(|v| norm_path_key(Path::new(&v.path)) == key) {
+                    return Ok(((), false));
+                }
+                doc.videos.insert(0, VideoEntry {
+                    path: task.save_path.clone(),
+                    title: task.name.clone(),
+                    folder: path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+                    ..Default::default()
+                });
+                Ok(((), true))
+            });
+            if let Err(err) = result {
+                applog::error("library.video", format!("下载完成，自动入库失败: {err}"));
             }
         }
         if task.convert_to_gif {
@@ -235,7 +300,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
     match cmd {
         "app.init" => {
             let cfg = state.config.snapshot();
-            let (proxy_desc, _) = state.proxy.describe();
+            let proxy_desc = state.proxy.describe_cached();
             let ff = find_ffmpeg(&state.rt_paths.app_base_dir);
             let fp = find_ffprobe(&state.rt_paths.app_base_dir);
             let sidecar_ok = find_sidecar_python(&state.rt_paths.app_base_dir).is_some();
@@ -253,7 +318,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                 .unwrap_or_default();
             Ok(json!({
                 "version": env!("CARGO_PKG_VERSION"),
-                "boot_ms": (state.boot_ms * 100.0).round() / 100.0,
+                "boot_ms": state.ready_ms.get(),
                 "config": cfg,
                 "system_theme": sys_theme,
                 "resolved_theme": res_theme,
@@ -269,11 +334,28 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             }))
         }
 
+        "app.ready" => {
+            let elapsed = state.ready_ms.get_or_init(|| {
+                let ms = (state.started_at.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
+                applog::info("main", format!("首页就绪: {ms:.2}ms"));
+                let state = state.clone();
+                tokio::task::spawn_blocking(move || {
+                    state.proxy.active_proxy();
+                    state.push_event("proxy_ready", json!({ "proxy_desc": state.proxy.describe_cached() }));
+                });
+                ms
+            });
+            Ok(json!({ "boot_ms": elapsed }))
+        }
+
         "parse.share" => {
             let text = params["text"].as_str().unwrap_or("");
+            let permit = state.parse_slots.acquire().await.map_err(|e| e.to_string())?;
             let ctx = state.site_ctx();
-            let t0 = std::time::Instant::now();
-            let info = match parse_share(&state.pool, text, &ctx).await {
+            let t0 = Instant::now();
+            let result = parse_share(&state.pool, text, &ctx).await;
+            drop(permit);
+            let info = match result {
                 Ok(v) => v,
                 Err(e) => {
                     applog::error("parse", format!("解析失败: {e}"));
@@ -294,7 +376,10 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
 
             let plat = platform_of(&info.play_url, &info.source);
             let cookie = plat.map(|p| ctx.cookie_for(p)).unwrap_or("");
-            let (preview_urls, recommended_preview) = build_preview_options_json(&state, &info, cookie, 0);
+            if params["prepare_preview"].as_bool() == Some(false) {
+                return Ok(json!({ "info": info, "elapsed_ms": elapsed_ms }));
+            }
+            let (preview_urls, recommended_preview) = build_preview_options_json(&state, &info, cookie, 0, true);
             let cover_proxy = if let Some(cached) = cached_jm_cover_if_exists(&state.rt_paths.app_base_dir, &info.cover_url) {
                 state.media_proxy.register_local_file(cached)
             } else if !info.cover_url.is_empty() && !info.cover_url.starts_with("jmcover://") {
@@ -330,7 +415,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             let ctx = state.site_ctx();
             let plat = platform_of(&info.play_url, &info.source);
             let cookie = plat.map(|p| ctx.cookie_for(p)).unwrap_or("");
-            let (_, rec) = build_preview_options_json(&state, &info, cookie, idx);
+            let (_, rec) = build_preview_options_json(&state, &info, cookie, idx, false);
             Ok(rec)
         }
 
@@ -436,118 +521,59 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                     format!("jmcomic://{kind}/{jm_id}")
                 };
                 let folder_name = build_jmcomic_folder_name(&info, &jm_id);
-                let staging_dir = target_dir.join(format!(
-                    ".jm_tmp_{}_{}",
-                    folder_name,
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0)
-                ));
-                let _ = fs::remove_dir_all(&staging_dir);
-                let staging_str = staging_dir.to_string_lossy().into_owned();
-                let ext_task = state.downloader.insert_external_task(
-                    &info.safe_title(48),
-                    "禁漫本子",
-                    &spec,
-                );
-                applog::info("jmcomic", format!("入队禁漫下载: {} ({spec})", info.safe_title(40)));
-                let tid = ext_task.task_id.clone();
-                let st = state.clone();
-                let title_snap = info.title.clone();
-                let jm_cookie = ctx.jm_cookie.clone();
-                let proxy_mode = cfg.proxy_mode.clone();
-                let proxy_value = cfg.proxy_value.clone();
-                let cancel_tok = state.downloader.external_cancel_token(&tid);
-
-                tokio::spawn(async move {
-                    struct StagingCleanup(PathBuf, bool);
-                    impl Drop for StagingCleanup {
-                        fn drop(&mut self) {
-                            if !self.1 {
-                                let _ = fs::remove_dir_all(&self.0);
-                            }
-                        }
-                    }
-                    let mut guard = StagingCleanup(staging_dir.clone(), false);
-                    let dl = st.downloader.clone();
-                    let tid_p = tid.clone();
-                    let out_res = call_sidecar_streaming(
-                        &st.rt_paths.app_base_dir,
-                        "download_jmcomic",
-                        json!({
-                            "spec": spec,
-                            "save_dir": staging_str,
-                            "jm_cookie": jm_cookie,
-                            "proxy_mode": proxy_mode,
-                            "proxy_value": proxy_value,
-                        }),
-                        cancel_tok.clone(),
-                        move |done, total, _| {
-                            dl.update_external_progress(&tid_p, done, total);
-                        },
-                    )
-                    .await;
-                    let cancelled = cancel_tok.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
-                    if cancelled {
-                        drop(guard);
-                        applog::warn("jmcomic", format!("禁漫下载已取消并清理暂存目录 ({tid})"));
-                        st.downloader.finish_external_task(&tid, None, Some("已取消"));
-                        return;
-                    }
-                    match out_res {
-                        Ok(_) => {
-                            let final_dir = unique_dir_path(&target_dir.join(&folder_name));
-                            if let Err(e) = fs::rename(&staging_dir, &final_dir) {
-                                drop(guard);
-                                let msg = format!("提交禁漫目录失败: {e}");
-                                applog::error("jmcomic", format!("{msg} ({tid})"));
-                                st.downloader.finish_external_task(&tid, None, Some(&msg));
-                                return;
-                            }
-                            guard.1 = true;
-                            let folder = final_dir.to_string_lossy().into_owned();
-                            let lib_path = st.manga_lib_path();
-                            let mut doc: MangaLibraryDoc = load_json_or_default(&lib_path);
-                            let folder_key = norm_path_key(&final_dir);
-                            if !doc.books.iter().any(|b| norm_path_key(Path::new(&b.folder)) == folder_key) {
-                                let pages = scan_pages(&final_dir).map(|v| v.len()).unwrap_or(0);
-                                doc.books.insert(
-                                    0,
-                                    MangaBook {
-                                        folder: folder.clone(),
-                                        title: if title_snap.trim().is_empty() {
-                                            final_dir
-                                                .file_name()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or("禁漫本子")
-                                                .to_string()
-                                        } else {
-                                            title_snap
-                                        },
-                                        page_count: pages,
-                                        ..Default::default()
-                                    },
-                                );
-                                doc.revision += 1;
-                                let _ = save_json_atomic(&lib_path, &doc);
-                            }
-                            applog::info("jmcomic", format!("本子下载完成并已入书架：{folder}"));
-                            st.downloader.finish_external_task(&tid, Some(&folder), None);
-                        }
-                        Err(e) => {
-                            drop(guard);
-                            applog::error("jmcomic", format!("禁漫下载失败 ({tid}): {e}"));
-                            st.downloader.finish_external_task(&tid, None, Some(&e));
-                        }
-                    }
+                let weak_state = Arc::downgrade(&state);
+                let app_dir = state.rt_paths.app_base_dir.clone();
+                let lib_path = state.manga_lib_path();
+                let title = info.title.clone();
+                let args = json!({
+                    "spec": spec,
+                    "jm_cookie": ctx.jm_cookie,
+                    "proxy_mode": cfg.proxy_mode,
+                    "proxy_value": cfg.proxy_value,
                 });
+                let target = target_dir.join(folder_name);
+                let ext_task = state.downloader.enqueue_external(
+                    &info.safe_title(48), "禁漫本子", &spec,
+                    move |task_id, cancel| {
+                        let weak_state = weak_state.clone();
+                        let app_dir = app_dir.clone();
+                        let lib_path = lib_path.clone();
+                        let title = title.clone();
+                        let target = target.clone();
+                        let mut params = args.clone();
+                        async move {
+                            let staging = StagedManga::create(&target)?;
+                            params["save_dir"] = json!(staging.path.to_string_lossy());
+                            call_sidecar_streaming(
+                                &app_dir, "download_jmcomic", params, Some(cancel.clone()),
+                                move |done, total, _| {
+                                    if let Some(state) = weak_state.upgrade() {
+                                        state.downloader.update_external_progress(&task_id, done, total);
+                                    }
+                                },
+                            ).await?;
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err("已取消".into());
+                            }
+                            let final_dir = staging.publish(&target)?;
+                            let folder = final_dir.to_string_lossy().into_owned();
+                            let shelf = tokio::task::spawn_blocking(move || {
+                                add_downloaded_manga(&lib_path, &final_dir, title)
+                            }).await.map_err(|e| e.to_string()).and_then(|r| r);
+                            match shelf {
+                                Ok(()) => applog::info("jmcomic", format!("本子下载完成并已入书架：{folder}")),
+                                Err(err) => applog::error("jmcomic", format!("本子已保存，加入书架失败：{err}")),
+                            }
+                            Ok(folder)
+                        }
+                    },
+                );
                 return Ok(json!({ "tasks": [ext_task] }));
             }
 
             if info.is_image && !info.image_urls.is_empty() {
                 let dir_name = build_stem(&info, &cfg.naming_rule);
-                let album_dir = target_dir.join(&dir_name);
+                let album_dir = create_album_dir(&target_dir.join(&dir_name))?;
                 let mut tasks = Vec::new();
                 for (i, iu) in info.image_urls.iter().enumerate() {
                     let live_urls = info
@@ -614,11 +640,11 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             let plans = build_download_candidates(&ordered_opts, &info);
 
             let stem = build_stem(&info, &cfg.naming_rule);
-            let save_path = unique_path(&target_dir.join(format!("{stem}.mp4")));
+            let save_path = target_dir.join(format!("{stem}.mp4"));
             let task = state.downloader.enqueue(EnqueueRequest {
                 name: info.safe_title(48),
                 quality: ordered_opts[0].0.clone(),
-                save_path: save_path.clone(),
+                save_path,
                 cookie: cookie.clone(),
                 cover_url: info.cover_url.clone(),
                 convert_to_gif: false,
@@ -631,11 +657,11 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                     "加入下载队列 [{}]: {} -> {}",
                     ordered_opts[0].0,
                     info.safe_title(48),
-                    save_path.display()
+                    task.save_path
                 ),
             );
             if cfg.download_cover && !info.cover_url.is_empty() {
-                let cover_stem = save_path
+                let cover_stem = Path::new(&task.save_path)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or(&stem);
@@ -756,19 +782,24 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                 }
             };
 
-            // 使用 O(1) DownloadedIndex 自动标注已下载项
-            let dl_path = PathBuf::from(&state.config.snapshot().download_path);
-            let stems = scan_downloaded_ids(&dl_path, "douyin");
-            let idx = DownloadedIndex::from_stems(&stems);
-            let mut items_out = Vec::new();
-            if let Some(arr) = data["items"].as_array() {
-                for raw in arr {
-                    if let Ok(info) = serde_json::from_value::<VideoInfo>(raw.clone()) {
-                        let done = idx.contains(&info);
-                        items_out.push(json!({ "info": info, "downloaded": done }));
-                    }
+            let dl_path = PathBuf::from(state.config.snapshot().download_path);
+            let (items_out, data) = tokio::task::spawn_blocking(move || {
+                let mut slot = state.downloaded_index.lock().unwrap();
+                if max_cursor == 0 || slot.as_ref().is_none_or(|(path, scanned_at, _)| {
+                    *path != dl_path || scanned_at.elapsed() >= Duration::from_secs(30)
+                }) {
+                    let index = DownloadedIndex::from_download_dir(&dl_path, "douyin");
+                    *slot = Some((dl_path, Instant::now(), index));
                 }
-            }
+                let (_, _, index) = slot.as_ref().unwrap();
+                let items: Vec<_> = data["items"].as_array().into_iter().flatten()
+                    .filter_map(|raw| serde_json::from_value::<VideoInfo>(raw.clone()).ok())
+                    .map(|info| {
+                        let done = index.contains(&info);
+                        json!({ "info": info, "downloaded": done })
+                    }).collect();
+                (items, data)
+            }).await.map_err(|e| e.to_string())?;
             applog::info(
                 "batch",
                 format!(
@@ -823,34 +854,30 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
         }
 
         "download.delete_file" => {
-            let tid = params["task_id"].as_str().unwrap_or("");
+            let tid = params["task_id"].as_str().unwrap_or("").to_string();
             let path = PathBuf::from(params["path"].as_str().unwrap_or(""));
-            let dl_root = PathBuf::from(&state.config.snapshot().download_path);
-            state.downloader.remove_task(tid);
-            if path.is_dir() {
-                safe_remove_manga_dir(&path, Some(&dl_root))?;
-                let _ = remove_manga_entry(
-                    &state.manga_lib_path(),
-                    None,
-                    &path.to_string_lossy(),
-                    false,
-                );
-                applog::info("download", format!("已从磁盘删除任务目录及书架关联: {}", path.display()));
-                return Ok(json!({ "deleted": true }));
-            }
-            if path.is_file() {
-                fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))?;
-            }
-            cleanup_temp_artifacts(&path);
-            if let Some(cover) = find_downloaded_cover(&path) {
-                let _ = fs::remove_file(cover);
-            }
-            let cover_plain = path.with_extension("jpg");
-            if cover_plain.is_file() && path != cover_plain {
-                let _ = fs::remove_file(cover_plain);
-            }
-            applog::info("download", format!("已从磁盘删除任务源文件: {}", path.display()));
-            Ok(json!({ "deleted": true }))
+            tokio::task::spawn_blocking(move || {
+                let dl_root = PathBuf::from(state.config.snapshot().download_path);
+                if path.is_dir() {
+                    remove_manga_entry(&state.manga_lib_path(), Some(&dl_root), &path.to_string_lossy(), true)?;
+                } else {
+                    if path.is_file() {
+                        fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))?;
+                    }
+                    cleanup_temp_artifacts(&path);
+                    if let Some(cover) = find_downloaded_cover(&path) {
+                        let _ = fs::remove_file(cover);
+                    }
+                    let cover_plain = path.with_extension("jpg");
+                    if cover_plain.is_file() && path != cover_plain {
+                        let _ = fs::remove_file(cover_plain);
+                    }
+                }
+                state.downloader.remove_task(&tid);
+                state.downloaded_index.lock().unwrap().take();
+                applog::info("download", format!("已从磁盘删除任务源文件: {}", path.display()));
+                Ok(json!({ "deleted": true }))
+            }).await.map_err(|e| e.to_string())?
         }
 
         "download.copy_file" => {
@@ -884,325 +911,13 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             Ok(json!({ "ok": true }))
         }
 
-        "library.videos.load" | "library.videos.reload" => Ok(build_videos_load_json(&state)),
-
-        "library.videos.add_files" => {
-            let paths = params["paths"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str()).map(PathBuf::from).collect::<Vec<_>>())
-                .unwrap_or_default();
-            let lib_path = state.video_lib_path();
-            let mut doc: VideoLibraryDoc = load_json_or_default(&lib_path);
-            let mut seen: HashSet<String> = doc
-                .videos
-                .iter()
-                .map(|v| norm_path_key(Path::new(&v.path)))
-                .collect();
-            let ff = find_ffmpeg(&state.rt_paths.app_base_dir);
-            let mut added = 0usize;
-            for raw_p in paths {
-                if raw_p.is_dir() {
-                    if let Ok(scanned) = scan_videos(&raw_p) {
-                        for vp in scanned {
-                            added += insert_video_to_doc(&mut doc, &mut seen, &vp, &state.rt_paths.app_base_dir, ff.as_deref());
-                        }
-                    }
-                } else if raw_p.is_file() {
-                    added += insert_video_to_doc(&mut doc, &mut seen, &raw_p, &state.rt_paths.app_base_dir, ff.as_deref());
-                }
-            }
-            doc.revision += 1;
-            save_json_atomic(&lib_path, &doc).map_err(|e| e.to_string())?;
-            applog::info(
-                "library.video",
-                format!("手动添加本地视频: 新增 {added} 部，当前共 {} 部", doc.videos.len()),
-            );
-            Ok(json!({ "added": added, "total": doc.videos.len() }))
+        "library.videos.cover" => {
+            library::video_cover(&state, params["path"].as_str().unwrap_or("")).await
         }
-
-        "library.videos.check_files" => {
-            let lib_path = state.video_lib_path();
-            let base_dir = state.rt_paths.app_base_dir.clone();
-            let dl_dir = PathBuf::from(&state.config.snapshot().download_path);
-            let ff = find_ffmpeg(&base_dir);
-            let rep = tokio::task::spawn_blocking(move || {
-                check_videos_health(&lib_path, &base_dir, Some(&dl_dir), ff.as_deref())
-            })
-            .await
-            .map_err(|e| e.to_string())??;
-            applog::info(
-                "library.video",
-                format!(
-                    "视频库体检完成: 新增 {} / 移除 {} / 离线跳过 {} / 补封面 {} / 共 {}",
-                    rep.added, rep.removed, rep.offline, rep.updated_covers, rep.total
-                ),
-            );
-            Ok(json!({ "report": rep }))
-        }
-
-        "library.videos.favorite" => {
-            let path = params["path"].as_str().unwrap_or("");
-            let fav = params["favorite"].as_bool();
-            let lib_path = state.video_lib_path();
-            let mut doc: VideoLibraryDoc = load_json_or_default(&lib_path);
-            let key = norm_path_key(Path::new(path));
-            let mut next_fav = false;
-            if let Some(v) = doc.videos.iter_mut().find(|v| norm_path_key(Path::new(&v.path)) == key) {
-                next_fav = fav.unwrap_or(!v.favorite);
-                v.favorite = next_fav;
-                doc.revision += 1;
-                save_json_atomic(&lib_path, &doc).map_err(|e| e.to_string())?;
-            }
-            Ok(json!({ "favorite": next_fav }))
-        }
-
-        "library.videos.scan" => {
-            let folder = PathBuf::from(params["folder"].as_str().unwrap_or(""));
-            let scanned = scan_videos(&folder).map_err(|e| e.to_string())?;
-            let lib_path = state.video_lib_path();
-            let mut doc: VideoLibraryDoc = load_json_or_default(&lib_path);
-            let f_str = folder.to_string_lossy().into_owned();
-            if !doc.folders.iter().any(|x| x.eq_ignore_ascii_case(&f_str)) {
-                doc.folders.push(f_str.clone());
-            }
-            let mut seen: HashSet<String> = doc
-                .videos
-                .iter()
-                .map(|v| norm_path_key(Path::new(&v.path)))
-                .collect();
-            let ff = find_ffmpeg(&state.rt_paths.app_base_dir);
-            let mut added = 0usize;
-            for vp in scanned {
-                added += insert_video_to_doc(&mut doc, &mut seen, &vp, &state.rt_paths.app_base_dir, ff.as_deref());
-            }
-            doc.revision += 1;
-            save_json_atomic(&lib_path, &doc).map_err(|e| e.to_string())?;
-            applog::info(
-                "library.video",
-                format!("扫描文件夹入库 [{}]: 新增 {added} 部，共 {} 部", folder.display(), doc.videos.len()),
-            );
-            Ok(json!({ "added": added, "total": doc.videos.len() }))
-        }
-
-        "library.videos.progress" => {
-            let path = params["path"].as_str().unwrap_or("");
-            let pos = params["position_ms"].as_u64().unwrap_or(0);
-            let dur = params["duration_ms"].as_u64().unwrap_or(0);
-            let lib_path = state.video_lib_path();
-            let mut doc: VideoLibraryDoc = load_json_or_default(&lib_path);
-            if let Some(item) = doc.videos.iter_mut().find(|v| v.path == path) {
-                item.position_ms = pos;
-                if dur > 0 {
-                    item.duration_ms = dur;
-                }
-                item.last_played = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-                doc.revision += 1;
-                let _ = save_json_atomic(&lib_path, &doc);
-            }
-            Ok(json!({}))
-        }
-
-        "library.videos.remove" => {
-            let path = params["path"].as_str().unwrap_or("");
-            let delete_disk = params["delete_disk"].as_bool().unwrap_or(false);
-            let out = remove_video_entry(
-                &state.video_lib_path(),
-                &state.rt_paths.app_base_dir,
-                path,
-                delete_disk,
-            )?;
-            applog::info(
-                "library.video",
-                format!("移出本地视频 (delete_disk={delete_disk}): {path}"),
-            );
-            Ok(json!({
-                "ok": true,
-                "deleted_disk": out.deleted_disk,
-                "removed_extras": out.removed_extras,
-                "cover_warnings": out.cover_warnings,
-            }))
-        }
-
-        "library.videos.prune_missing" => {
-            let lib_path = state.video_lib_path();
-            let mut doc: VideoLibraryDoc = load_json_or_default(&lib_path);
-            let before = doc.videos.len();
-            doc.videos.retain(|v| Path::new(&v.path).is_file());
-            let removed = before.saturating_sub(doc.videos.len());
-            doc.revision += 1;
-            save_json_atomic(&lib_path, &doc).map_err(|e| e.to_string())?;
-            applog::info("library.video", format!("清理失效视频记录: 移除 {removed} 条"));
-            Ok(json!({ "removed": removed }))
-        }
-
-        "library.manga.load" | "library.manga.reload" => {
-            let mut doc: MangaLibraryDoc = load_json_or_default(&state.manga_lib_path());
-            doc.preferences.sanitize();
-            let mut books = Vec::new();
-            for b in doc.books {
-                let p = PathBuf::from(&b.folder);
-                let exists = p.is_dir();
-                let cover = if exists {
-                    scan_pages(&p)
-                        .ok()
-                        .and_then(|v| v.into_iter().next())
-                        .map(|img| state.media_proxy.register_local_file(img))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                books.push(json!({ "book": b, "cover_url": cover, "exists": exists }));
-            }
-            Ok(json!({ "books": books, "preferences": doc.preferences }))
-        }
-
-        "library.manga.add" => {
-            let folder = PathBuf::from(params["folder"].as_str().unwrap_or(""));
-            let as_root = params["library_root"].as_bool().unwrap_or(false);
-            let title_hint = params["title"].as_str().unwrap_or("").trim().to_string();
-            let lib_path = state.manga_lib_path();
-            let mut doc: MangaLibraryDoc = load_json_or_default(&lib_path);
-            let discovered = discover_books(&folder, as_root).map_err(|e| e.to_string())?;
-            if discovered.is_empty() {
-                return Err(if as_root {
-                    "所选目录下没有找到包含图片的子文件夹".into()
-                } else {
-                    "所选目录未找到图片页".into()
-                });
-            }
-            let mut added = 0usize;
-            let mut first_folder = String::new();
-            for (book_dir, pages) in discovered {
-                let f_str = book_dir.to_string_lossy().into_owned();
-                if first_folder.is_empty() {
-                    first_folder = f_str.clone();
-                }
-                let key = norm_path_key(&book_dir);
-                if let Some(existing) = doc.books.iter_mut().find(|b| norm_path_key(Path::new(&b.folder)) == key) {
-                    existing.page_count = pages.len();
-                    if !as_root && !title_hint.is_empty() && existing.title.trim().is_empty() {
-                        existing.title = title_hint.clone();
-                    }
-                } else {
-                    let default_title = if !as_root && !title_hint.is_empty() {
-                        title_hint.clone()
-                    } else {
-                        book_dir
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("漫画")
-                            .to_string()
-                    };
-                    doc.books.insert(
-                        0,
-                        MangaBook {
-                            folder: f_str,
-                            title: default_title,
-                            page_count: pages.len(),
-                            ..Default::default()
-                        },
-                    );
-                    added += 1;
-                }
-            }
-            doc.revision += 1;
-            save_json_atomic(&lib_path, &doc).map_err(|e| e.to_string())?;
-            applog::info(
-                "library.manga",
-                format!("添加漫画目录 [{}]: 新增 {added} 本，书架共 {} 本", folder.display(), doc.books.len()),
-            );
-            Ok(json!({ "added": added, "first_folder": first_folder }))
-        }
-
-        "library.manga.check_files" => {
-            let lib_path = state.manga_lib_path();
-            let rep = tokio::task::spawn_blocking(move || check_manga_books(&lib_path))
-                .await
-                .map_err(|e| e.to_string())??;
-            applog::info(
-                "library.manga",
-                format!(
-                    "漫画书架检查完成: 已刷新 {} / 不可用 {} / 共 {}",
-                    rep.refreshed, rep.unavailable, rep.total
-                ),
-            );
-            Ok(json!({ "report": rep }))
-        }
-
-        "library.manga.import_yiejian" => {
-            let yj = PathBuf::from(params["path"].as_str().unwrap_or(""));
-            let lib_path = state.manga_lib_path();
-            let (added, doc) = tokio::task::spawn_blocking(move || import_yiejian_json(&lib_path, &yj))
-                .await
-                .map_err(|e| e.to_string())??;
-            applog::info(
-                "library.manga",
-                format!("导入页间 library.json: 新增 {added} 本，书架共 {} 本", doc.books.len()),
-            );
-            Ok(json!({ "added": added, "total": doc.books.len() }))
-        }
-
-        "library.manga.preferences" => {
-            let lib_path = state.manga_lib_path();
-            let mut doc: MangaLibraryDoc = load_json_or_default(&lib_path);
-            if let Some(fit) = params["fit"].as_str() {
-                doc.preferences.fit = fit.to_string();
-            }
-            if let Some(rtl) = params["rtl"].as_bool() {
-                doc.preferences.rtl = rtl;
-            }
-            if let Some(paper) = params["paper"].as_bool() {
-                doc.preferences.paper = paper;
-            }
-            doc.preferences.sanitize();
-            doc.revision += 1;
-            save_json_atomic(&lib_path, &doc).map_err(|e| e.to_string())?;
-            Ok(json!({ "preferences": doc.preferences }))
-        }
-
-        "library.manga.remove" => {
-            let folder = params["folder"].as_str().unwrap_or("");
-            let delete_disk = params["delete_disk"].as_bool().unwrap_or(false);
-            let dl_root = PathBuf::from(&state.config.snapshot().download_path);
-            let out = remove_manga_entry(
-                &state.manga_lib_path(),
-                Some(&dl_root),
-                folder,
-                delete_disk,
-            )?;
-            applog::info(
-                "library.manga",
-                format!("移出漫画书架 (delete_disk={delete_disk}): {folder}"),
-            );
-            Ok(json!({ "ok": true, "deleted_disk": out.deleted_disk }))
-        }
-
-        "library.manga.pages" => {
-            let folder = PathBuf::from(params["folder"].as_str().unwrap_or(""));
-            let pages = scan_pages(&folder).map_err(|e| e.to_string())?;
-            let urls: Vec<String> = pages
-                .into_iter()
-                .map(|p| state.media_proxy.register_local_file(p))
-                .collect();
-            Ok(json!({ "pages": urls }))
-        }
-
-        "library.manga.progress" => {
-            let folder = params["folder"].as_str().unwrap_or("");
-            let page_index = params["page_index"].as_u64().unwrap_or(0) as usize;
-            let favorite = params["favorite"].as_bool();
-            let lib_path = state.manga_lib_path();
-            let mut doc: MangaLibraryDoc = load_json_or_default(&lib_path);
-            if let Some(b) = doc.books.iter_mut().find(|b| b.folder == folder) {
-                b.page_index = page_index;
-                if let Some(fav) = favorite {
-                    b.favorite = fav;
-                }
-                b.last_read = Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-                doc.revision += 1;
-                let _ = save_json_atomic(&lib_path, &doc);
-            }
-            Ok(json!({}))
+        cmd if cmd.starts_with("library.") => {
+            let cmd = cmd.to_string();
+            tokio::task::spawn_blocking(move || library_commands::handle(&state, &cmd, params))
+                .await.map_err(|e| e.to_string())?
         }
 
         "tools.probe" => {
@@ -1222,13 +937,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
 
         "tools.start" => {
             let tool = params["tool"].as_str().unwrap_or("").to_string();
-            let job_id = format!(
-                "job_{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            );
+            let job_id = format!("job_{}", state.next_tool_id.fetch_add(1, Ordering::Relaxed));
             let cancel = state.register_tool_cancel(&job_id);
             applog::info("tools", format!("启动工具任务 [{tool}] job_id={job_id}"));
             let st = state.clone();
@@ -1371,6 +1080,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
             state
                 .downloader
                 .update_settings(saved.segment_download, saved.segment_connections);
+            state.downloader.set_max_concurrent(saved.max_concurrent);
             let (proxy_desc, _) = state.proxy.describe();
             applog::info(
                 "settings",
@@ -1591,55 +1301,23 @@ fn pick_files_windows(_filter: &str) -> Vec<String> {
     Vec::new()
 }
 
-pub(crate) fn build_download_candidates(
-    ordered_opts: &[(String, String)],
-    info: &VideoInfo,
-) -> Vec<DownloadCandidate> {
-    let collect_with_backups = |primary: &str| {
-        let mut out = vec![primary.to_string()];
-        for bu in info.audio_backups_of(primary).into_iter().chain(info.backups_of(primary)) {
-            if !out.contains(&bu) {
-                out.push(bu);
-            }
-        }
-        out
-    };
-    ordered_opts
-        .iter()
-        .map(|(_, u)| {
-            let mut v_urls = vec![u.clone()];
-            v_urls.extend(info.backups_of(u));
-            let a_urls = info
-                .audio_map
-                .get(u)
-                .map(|au| collect_with_backups(au))
-                .unwrap_or_default();
-            let audio_upgrade_urls = if a_urls.is_empty() {
-                info.audio_upgrade_map
-                    .get(u)
-                    .filter(|up| up.as_str() != u.as_str())
-                    .map(|up| collect_with_backups(up))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            DownloadCandidate {
-                video_urls: v_urls,
-                audio_urls: a_urls,
-                audio_upgrade_urls,
-            }
-        })
-        .collect()
-}
+
 
 fn build_preview_options_json(
     state: &AppState,
     info: &VideoInfo,
     cookie: &str,
     selected_idx: usize,
+    include_all: bool,
 ) -> (Vec<Value>, Value) {
-    let mut list = Vec::with_capacity(info.quality_options.len());
-    for (lbl, u) in &info.quality_options {
+    let (rec_label, rec_url, downgraded_from) = select_preview_option(info, selected_idx);
+    let rec_idx = info.quality_options.iter().position(|(_, u)| u == &rec_url).unwrap_or(selected_idx);
+    let mut list = Vec::new();
+    let mut selected = None;
+    for (i, (lbl, u)) in info.quality_options.iter().enumerate() {
+        if !include_all && i != rec_idx {
+            continue;
+        }
         let mut cands = vec![u.clone()];
         cands.extend(info.backups_of(u));
         let proxied = state.media_proxy.register(cands, cookie, "video/mp4");
@@ -1656,7 +1334,7 @@ fn build_preview_options_json(
             String::new()
         };
         let (height, fps, is_av1) = parse_preview_meta(lbl);
-        list.push(json!({
+        let option = json!({
             "label": lbl,
             "url": u,
             "preview_url": proxied,
@@ -1664,16 +1342,15 @@ fn build_preview_options_json(
             "height": height,
             "fps": fps,
             "is_av1": is_av1,
-        }));
+        });
+        if i == rec_idx {
+            selected = Some(option.clone());
+        }
+        if include_all {
+            list.push(option);
+        }
     }
-
-    let (rec_label, rec_url, downgraded_from) = select_preview_option(info, selected_idx);
-    let rec_idx = info
-        .quality_options
-        .iter()
-        .position(|(_, u)| u == &rec_url)
-        .unwrap_or(selected_idx);
-    let rec_entry = list.get(rec_idx).cloned().unwrap_or_else(|| {
+    let rec_entry = selected.unwrap_or_else(|| {
         let proxied = if !rec_url.is_empty() && rec_url.starts_with("http") {
             state
                 .media_proxy
@@ -1698,106 +1375,90 @@ fn build_preview_options_json(
     (list, recommended)
 }
 
-fn insert_video_to_doc(
-    doc: &mut VideoLibraryDoc,
-    seen: &mut HashSet<String>,
-    vp: &Path,
-    app_base_dir: &Path,
-    ff: Option<&Path>,
-) -> usize {
-    if !is_video_file_entry(vp, "") {
-        return 0;
-    }
-    let key = norm_path_key(vp);
-    if !seen.insert(key) {
-        return 0;
-    }
-    let p_str = vp.to_string_lossy().into_owned();
-    let cover = if let Some(c) = find_downloaded_cover(vp) {
-        c.to_string_lossy().into_owned()
-    } else if let Some(ffp) = ff {
-        let cache = cover_cache_file(app_base_dir, &p_str);
-        if extract_cover_frame(ffp, vp, &cache).is_ok() && cache.is_file() {
-            cache.to_string_lossy().into_owned()
-        } else {
-            String::new()
+
+
+fn add_downloaded_manga(lib_path: &Path, final_dir: &Path, title: String) -> Result<(), String> {
+    let pages = scan_pages(final_dir).map_err(|e| e.to_string())?;
+    update_manga(lib_path, |doc| {
+        let key = norm_path_key(final_dir);
+        if !final_dir.is_dir() || doc.books.iter().any(|book| norm_path_key(Path::new(&book.folder)) == key) {
+            return Ok(((), false));
         }
-    } else {
-        String::new()
-    };
-    doc.videos.insert(
-        0,
-        VideoEntry {
-            path: p_str,
-            title: vp
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("video")
-                .to_string(),
-            folder: vp
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            cover,
+        let title = if title.trim().is_empty() {
+            final_dir.file_name().and_then(|name| name.to_str()).unwrap_or("禁漫本子").to_string()
+        } else {
+            title
+        };
+        doc.books.insert(0, MangaBook {
+            folder: final_dir.to_string_lossy().into_owned(),
+            title,
+            page_count: pages.len(),
             ..Default::default()
-        },
-    );
-    1
+        });
+        Ok(((), true))
+    })
 }
 
-fn build_videos_load_json(state: &AppState) -> Value {
-    let mut doc: VideoLibraryDoc = load_json_or_default(&state.video_lib_path());
-    let mut items = Vec::new();
-    let ff = find_ffmpeg(&state.rt_paths.app_base_dir);
-    for v in &mut doc.videos {
-        let vp = PathBuf::from(&v.path);
-        let exists = vp.is_file();
-        let file_size = if exists {
-            fs::metadata(&vp).map(|m| m.len()).unwrap_or(0)
-        } else {
-            0
-        };
-        let mut cover_proxy = String::new();
-        let mut extra_cover_count = 0usize;
-        if exists {
-            let cover_file = if let Some(dl_cover) = find_downloaded_cover(&vp) {
-                dl_cover
-            } else if !v.cover.is_empty() {
-                let c = PathBuf::from(&v.cover);
-                if c.is_absolute() {
-                    c
-                } else {
-                    state.rt_paths.app_base_dir.join(c)
-                }
-            } else {
-                cover_cache_file(&state.rt_paths.app_base_dir, &v.path)
-            };
-            if !cover_file.is_file() {
-                if let Some(ref ffp) = ff {
-                    let _ = extract_cover_frame(ffp, &vp, &cover_file);
-                }
+struct StagedManga {
+    path: PathBuf,
+    published: bool,
+}
+
+impl StagedManga {
+    fn create(target: &Path) -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let parent = target.parent().ok_or("漫画目标缺少父目录")?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        loop {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".jm_tmp_{}_{seq}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path, published: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("创建漫画暂存目录失败: {e}")),
             }
-            if cover_file.is_file() {
-                cover_proxy = state.media_proxy.register_local_file(cover_file);
-            }
-            extra_cover_count =
-                collect_video_extras(&state.rt_paths.app_base_dir, &vp, &v.cover).len();
         }
-        let play_proxy = if exists {
-            state.media_proxy.register_local_file(vp)
-        } else {
-            String::new()
-        };
-        items.push(json!({
-            "entry": v,
-            "exists": exists,
-            "file_size": file_size,
-            "extra_cover_count": extra_cover_count,
-            "play_url": play_proxy,
-            "cover_url": cover_proxy,
-        }));
     }
-    json!({ "folders": doc.folders, "items": items })
+
+    fn publish(mut self, target: &Path) -> Result<PathBuf, String> {
+        let destination = publish_download_directory(target, |path| fs::rename(&self.path, path))?;
+        self.published = true;
+        Ok(destination)
+    }
+}
+
+impl Drop for StagedManga {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn create_album_dir(target: &Path) -> Result<PathBuf, String> {
+    let parent = target.parent().ok_or("图集目标缺少父目录")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    publish_download_directory(target, |path| fs::create_dir(path))
+}
+
+fn publish_download_directory(
+    target: &Path,
+    mut publish: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<PathBuf, String> {
+    let parent = target.parent().ok_or("下载目录缺少父目录")?;
+    let name = target.file_name().ok_or("下载目录缺少名称")?.to_string_lossy();
+    for i in 0..1000 {
+        let path = if i == 0 { target.to_path_buf() } else { parent.join(format!("{name}_{i}")) };
+        if path.exists() {
+            continue;
+        }
+        match publish(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || path.exists() => continue,
+            Err(e) => return Err(format!("提交下载目录失败: {e}")),
+        }
+    }
+    Err("同名下载目录过多".into())
 }
 
 async fn run_async_tool_job(
@@ -2227,24 +1888,7 @@ pub(crate) fn build_jmcomic_folder_name(info: &VideoInfo, jm_id: &str) -> String
     }
 }
 
-pub(crate) fn unique_dir_path(cand: &Path) -> PathBuf {
-    if !cand.exists() {
-        return cand.to_path_buf();
-    }
-    let parent = cand.parent().unwrap_or(Path::new("."));
-    let name = cand
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("album");
-    for i in 1..1000 {
-        let next = parent.join(format!("{name}_{i}"));
-        if !next.exists() {
-            return next;
-        }
-    }
-    cand.to_path_buf()
-}
+
 
 fn build_stem(info: &VideoInfo, rule: &str) -> String {
     build_stem_at(info, rule, Local::now())
@@ -2306,6 +1950,7 @@ fn unique_path(cand: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+    use vdl_core::library::{load_json_or_default, save_json_atomic, MangaLibraryDoc};
 
     fn sample_info() -> VideoInfo {
         VideoInfo {
@@ -2366,24 +2011,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vdl_clip_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let cfg = ConfigStore::load_or_default(dir.join("cfg.json"));
-        let proxy = ProxyManager::new(ProxyMode::Off, "");
-        let pool = HttpPool::new(proxy.clone());
-        let downloader = DownloadManager::new(pool.clone(), dir.clone(), 1, false, 1);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let media_proxy = rt.block_on(MediaProxyServer::start(pool.clone())).unwrap();
-        let (event_tx, _) = tokio::sync::broadcast::channel(8);
-        let state = AppState {
-            config: cfg,
-            rt_paths,
-            proxy,
-            pool,
-            downloader,
-            media_proxy,
-            boot_ms: 1.0,
-            event_tx,
-            tool_cancels: Arc::new(Mutex::new(HashMap::new())),
-            suppressed_clipboard: Arc::new(Mutex::new(Vec::new())),
-        };
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (progress_tx, _) = tokio::sync::broadcast::channel(8);
+        let state = rt.block_on(AppState::start(cfg, rt_paths, Instant::now(), event_tx, progress_tx)).unwrap();
         let url = "https://v.douyin.com/rGSuBvJJtOk/";
         let link = extract_sniffable_link(url).unwrap();
         state.suppress_clipboard_text(url);
@@ -2408,26 +2039,22 @@ mod tests {
         let cfg = ConfigStore::load_or_default(rt_paths.config_path.clone());
         cfg.update(|c| c.download_path = dl_root.to_string_lossy().into_owned()).unwrap();
 
-        let proxy = ProxyManager::new(ProxyMode::Off, "");
-        let pool = HttpPool::new(proxy.clone());
-        let downloader = DownloadManager::new(pool.clone(), dir.clone(), 1, false, 1);
-        let ext_task = downloader.insert_external_task("董卓 上+下", "禁漫本子", "jmcomic://album/350234");
-        downloader.finish_external_task(&ext_task.task_id, Some(&book_dir.to_string_lossy()), None);
-
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let media_proxy = rt.block_on(MediaProxyServer::start(pool.clone())).unwrap();
-        let (event_tx, _) = tokio::sync::broadcast::channel(8);
-        let state = Arc::new(AppState {
-            config: cfg,
-            rt_paths,
-            proxy,
-            pool,
-            downloader,
-            media_proxy,
-            boot_ms: 1.0,
-            event_tx,
-            tool_cancels: Arc::new(Mutex::new(HashMap::new())),
-            suppressed_clipboard: Arc::new(Mutex::new(Vec::new())),
+        let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (progress_tx, _) = tokio::sync::broadcast::channel(8);
+        let state = rt.block_on(AppState::start(cfg, rt_paths, Instant::now(), event_tx, progress_tx)).unwrap();
+        let state = Arc::new(state);
+        let ext_task = rt.block_on(async {
+            let (completed, mut events) = tokio::sync::mpsc::unbounded_channel();
+            state.downloader.set_completion_sender(completed);
+            let folder = book_dir.to_string_lossy().into_owned();
+            let task = state.downloader.enqueue_external("董卓 上+下", "禁漫本子", "jmcomic://album/350234", move |_, _| {
+                let folder = folder.clone();
+                async move { Ok(folder) }
+            });
+            let done = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap().unwrap();
+            assert_eq!(done.task_id, task.task_id);
+            task
         });
 
         let lib_path = state.manga_lib_path();
@@ -2478,7 +2105,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let first = dir.join("Vol.1");
         fs::create_dir_all(&first).unwrap();
-        let next = unique_dir_path(&first);
+        let next = create_album_dir(&first).unwrap();
         assert_eq!(next.file_name().and_then(|s| s.to_str()), Some("Vol.1_1"));
 
         // 空标题兜底 JM 车号

@@ -1,7 +1,6 @@
 //! 应用配置持久化（100% 兼容现有 `config.json` 字段与原子写语义）。
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -163,34 +162,17 @@ impl ConfigStore {
     }
 
     pub fn update(&self, mutate: impl FnOnce(&mut AppConfig)) -> Result<AppConfig, std::io::Error> {
-        let updated = {
-            let mut guard = self.inner.write().expect("config lock poisoned");
-            mutate(&mut guard);
-            guard.sanitize();
-            guard.clone()
-        };
+        let mut guard = self.inner.write().expect("config lock poisoned");
+        let mut updated = guard.clone();
+        mutate(&mut updated);
+        updated.sanitize();
         self.save_snapshot(&updated)?;
+        *guard = updated.clone();
         Ok(updated)
     }
 
     pub fn save_snapshot(&self, cfg: &AppConfig) -> Result<(), std::io::Error> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let payload = serde_json::to_string_pretty(cfg)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let mut tmp = self.path.as_os_str().to_os_string();
-        tmp.push(".tmp");
-        let tmp_path = PathBuf::from(tmp);
-        {
-            let mut f = fs::File::create(&tmp_path)?;
-            f.write_all(payload.as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp_path, &self.path)?;
-        Ok(())
+        crate::library::save_json_atomic(&self.path, cfg)
     }
 
     pub fn base_dir(&self) -> PathBuf {

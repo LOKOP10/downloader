@@ -2,11 +2,14 @@
 use crate::http_pool::HttpPool;
 use chrono::NaiveDateTime;
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, RANGE};
+use reqwest::header::{
+    HeaderMap, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    RANGE, WWW_AUTHENTICATE,
+};
 use reqwest::{Client, StatusCode};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -57,7 +60,8 @@ pub fn temp_mux_path(dst: &Path) -> PathBuf {
     }
 }
 
-/// 清理目标文件同前缀关联的全部下载/合并临时碎片。
+/// 清理目标文件同前缀的旧版下载碎片与合并临时文件。
+/// 单次传输的独占 `.part` 文件由持有者在退出时清理。
 pub fn cleanup_temp_artifacts(target: &Path) {
     let base = target.to_string_lossy();
     for suffix in TEMP_PATH_SUFFIXES.iter().skip(1) {
@@ -75,6 +79,10 @@ pub enum TransportError {
     Cancelled,
     #[error("链接时效签名已过期，请重新解析")]
     SignedUrlExpired,
+    #[error("上游请求受限（HTTP 429），请稍后再试")]
+    RateLimited,
+    #[error("上游要求身份验证或安全验证: {0}")]
+    VerificationRequired(String),
     #[error("路径被同名文件夹占用: {0}")]
     PathOccupiedByDir(String),
     #[error("权限或路径错误: {0}")]
@@ -85,6 +93,12 @@ pub enum TransportError {
     InvalidContent(String),
     #[error("下载未完整 ({got}/{expected} 字节)")]
     Incomplete { got: u64, expected: u64 },
+}
+
+impl TransportError {
+    pub fn stops_automatic_retries(&self) -> bool {
+        matches!(self, Self::RateLimited | Self::VerificationRequired(_))
+    }
 }
 
 pub fn prepare_target_path(save_path: &Path) -> Result<PathBuf, TransportError> {
@@ -157,6 +171,62 @@ pub fn content_range_total(header_val: &str) -> u64 {
     tail.trim().parse::<u64>().unwrap_or(0)
 }
 
+fn parse_http_decimal(text: &str) -> Option<u64> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn response_range_total(headers: &HeaderMap, start: u64, end: u64) -> Option<u64> {
+    let mut values = headers.get_all(CONTENT_RANGE).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (unit, rest) = value.trim().split_once(' ')?;
+    let (range, total) = rest.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    let total = parse_http_decimal(total)?;
+    if !unit.eq_ignore_ascii_case("bytes")
+        || parse_http_decimal(first)? != start
+        || parse_http_decimal(last)? != end
+        || end >= total
+    {
+        return None;
+    }
+    if headers.get_all(CONTENT_ENCODING).iter().any(|value| {
+        !value.to_str().is_ok_and(|encoding| encoding.eq_ignore_ascii_case("identity"))
+    }) || headers.get(CONTENT_TYPE).and_then(|value| value.to_str().ok()).is_some_and(|value| {
+        value.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("multipart/byteranges")
+    }) {
+        return None;
+    }
+    if let Some(length) = headers.get(CONTENT_LENGTH) {
+        if parse_http_decimal(length.to_str().ok()?)? != end - start + 1 {
+            return None;
+        }
+    }
+    Some(total)
+}
+
+fn check_upstream_access(status: StatusCode, headers: &HeaderMap) -> Result<(), TransportError> {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return Err(TransportError::RateLimited);
+    }
+    if headers.get("cf-mitigated").and_then(|value| value.to_str().ok()).is_some_and(|value| {
+        value.eq_ignore_ascii_case("challenge")
+    }) {
+        return Err(TransportError::VerificationRequired("安全验证页".into()));
+    }
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        || (status == StatusCode::FORBIDDEN && headers.contains_key(WWW_AUTHENTICATE))
+    {
+        return Err(TransportError::VerificationRequired(format!("HTTP {}", status.as_u16())));
+    }
+    Ok(())
+}
+
 pub fn should_reconnect_slow_chunk(
     got: u64,
     length: u64,
@@ -227,6 +297,7 @@ async fn probe_once(
     cancel: &AtomicBool,
 ) -> Result<ProbeResult, TransportError> {
     let mut headers = HttpPool::media_headers(url, cookie);
+    headers.insert(ACCEPT_ENCODING, "identity".parse().unwrap());
     headers.insert(RANGE, "bytes=0-0".parse().unwrap());
     let resp = match await_with_cancel(PROBE_TIMEOUT, cancel, client.get(url).headers(headers).send()).await? {
         WaitOutcome::Ready(r) => r.map_err(|e| {
@@ -239,20 +310,14 @@ async fn probe_once(
         }
     };
 
+    check_upstream_access(resp.status(), resp.headers())?;
     if resp.status() == StatusCode::PARTIAL_CONTENT {
-        let total = resp
-            .headers()
-            .get("Content-Range")
-            .and_then(|v| v.to_str().ok())
-            .map(content_range_total)
-            .unwrap_or(0);
-        if total > 0 {
-            pool.health.report_good(url);
-            return Ok(ProbeResult {
-                total,
-                supports_range: true,
-            });
-        }
+        let total = response_range_total(resp.headers(), 0, 0).unwrap_or(0);
+        pool.health.report_good(url);
+        return Ok(ProbeResult {
+            total,
+            supports_range: total > 0,
+        });
     }
     if resp.status().is_success() {
         let total = resp
@@ -285,13 +350,13 @@ pub async fn probe_total_with_cancel(
     let client = pool.client_for(url)?;
     match probe_once(pool, &client, url, cookie, cancel).await {
         Ok(res) => Ok(res),
-        Err(TransportError::Cancelled) => Err(TransportError::Cancelled),
+        Err(err) if matches!(&err, TransportError::Cancelled) || err.stops_automatic_retries() => Err(err),
         Err(first_err) => {
             // 默认池（可能复用 H2 预览/挂起通道）遇瞬时错/超时后，自动切换独立 HTTP/1.1 通道兜底探测一次。
             let h1_client = pool.http1_client_for(url)?;
             match probe_once(pool, &h1_client, url, cookie, cancel).await {
                 Ok(res) => Ok(res),
-                Err(TransportError::Cancelled) => Err(TransportError::Cancelled),
+                Err(err) if matches!(&err, TransportError::Cancelled) || err.stops_automatic_retries() => Err(err),
                 Err(_) => Err(first_err),
             }
         }
@@ -314,6 +379,63 @@ struct SegmentChunk {
     attempts: u32,
 }
 
+enum SegmentOutcome {
+    Complete,
+    RangeMismatch,
+}
+
+struct PartFile {
+    // 先关闭文件句柄，再运行路径清理守卫。
+    file: File,
+    guard: PartPathGuard,
+}
+
+struct PartPathGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for PartPathGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+impl PartFile {
+    fn create(target: &Path) -> io::Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = target.with_file_name(format!(".vdl-{pid:x}-{timestamp:x}-{id:x}.part"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    return Ok(Self {
+                        file,
+                        guard: PartPathGuard { path, committed: false },
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn commit(self, target: &Path) -> io::Result<()> {
+        let Self { file, mut guard } = self;
+        drop(file);
+        fs::rename(&guard.path, target)?;
+        guard.committed = true;
+        Ok(())
+    }
+}
+
 pub async fn download_to_file<F>(
     pool: &HttpPool,
     url: &str,
@@ -334,29 +456,12 @@ where
         return Err(TransportError::SignedUrlExpired);
     }
     let clean_target = prepare_target_path(target_path)?;
-    let part_path = PathBuf::from(format!("{}.part", clean_target.display()));
-
-    struct PartFileGuard<'a> {
-        path: &'a Path,
-        keep: bool,
-    }
-    impl Drop for PartFileGuard<'_> {
-        fn drop(&mut self) {
-            if !self.keep {
-                let _ = fs::remove_file(self.path);
-            }
-        }
-    }
-    let mut part_guard = PartFileGuard {
-        path: &part_path,
-        keep: false,
-    };
 
     let conns = connections.clamp(1, 32);
     let probe = if segment_enabled && conns > 1 {
         match probe_total_with_cancel(pool, url, cookie, &cancel).await {
             Ok(p) => p,
-            Err(TransportError::Cancelled) => return Err(TransportError::Cancelled),
+            Err(err) if matches!(&err, TransportError::Cancelled) || err.stops_automatic_retries() => return Err(err),
             Err(_) => ProbeResult {
                 total: 0,
                 supports_range: false,
@@ -369,28 +474,35 @@ where
         }
     };
 
-    let progress_cb = Arc::new(on_progress);
-    let total_written = if segment_enabled && probe.supports_range && probe.total >= SEGMENT_MIN_SIZE && conns > 1 {
-        stream_segmented(
-            pool,
-            url,
-            cookie,
-            &part_path,
-            probe.total,
-            conns,
-            cancel.clone(),
-            progress_cb.clone(),
+    let part = Arc::new(PartFile::create(&clean_target)?);
+    let progress_cb: Arc<dyn Fn(u64, u64, f64) + Send + Sync> = Arc::new(on_progress);
+    let use_segments = segment_enabled && conns > 1 && probe.supports_range && probe.total >= SEGMENT_MIN_SIZE;
+    let total_written = if use_segments
+        && matches!(
+            stream_segmented(
+                pool,
+                url,
+                cookie,
+                &part,
+                probe.total,
+                conns,
+                cancel.clone(),
+                progress_cb.clone(),
+            )
+            .await?,
+            SegmentOutcome::Complete
         )
-        .await?
+    {
+        probe.total
     } else {
         stream_single(
             pool,
             url,
             cookie,
-            &part_path,
+            &part.file,
             probe.total,
             cancel.clone(),
-            progress_cb.clone(),
+            progress_cb,
         )
         .await?
     };
@@ -398,11 +510,9 @@ where
     if cancel.load(Ordering::Relaxed) {
         return Err(TransportError::Cancelled);
     }
-    if clean_target.exists() {
-        let _ = fs::remove_file(&clean_target);
-    }
-    fs::rename(&part_path, &clean_target)?;
-    part_guard.keep = true;
+    Arc::into_inner(part)
+        .ok_or_else(|| io::Error::other("分段写盘尚未结束"))?
+        .commit(&clean_target)?;
     Ok(total_written)
 }
 
@@ -423,11 +533,11 @@ async fn stream_single_once(
     client: &Client,
     url: &str,
     cookie: &str,
-    part_path: &Path,
+    file: &File,
     known_total: u64,
     cancel: &AtomicBool,
     progress_cb: &Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
-) -> Result<(u64, bool), TransportError> {
+) -> Result<u64, TransportError> {
     let headers = HttpPool::media_headers(url, cookie);
     let resp = match await_with_cancel(
         CONNECT_TIMEOUT + FIRST_BYTE_TIMEOUT,
@@ -446,10 +556,17 @@ async fn stream_single_once(
         }
     };
 
-    if !resp.status().is_success() {
+    check_upstream_access(resp.status(), resp.headers())?;
+    if !resp.status().is_success() || resp.status() == StatusCode::PARTIAL_CONTENT {
         pool.health.report_bad(url);
         return Err(TransportError::InvalidContent(format!(
             "HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    if resp.headers().contains_key(CONTENT_RANGE) {
+        return Err(TransportError::InvalidContent(format!(
+            "HTTP {} 返回了未请求的 Content-Range",
             resp.status().as_u16()
         )));
     }
@@ -465,7 +582,10 @@ async fn stream_single_once(
         progress_cb(0, expected, 0.0);
     }
 
-    let mut file = File::create(part_path)?;
+    // 回退和单流重试都从本次传输的空文件开始。
+    let mut file = file;
+    file.set_len(0)?;
+    file.rewind()?;
     let mut stream = resp.bytes_stream();
     let mut got: u64 = 0;
     let started = Instant::now();
@@ -508,14 +628,14 @@ async fn stream_single_once(
     let secs = started.elapsed().as_secs_f64().max(0.001);
     progress_cb(got, expected.max(got), got as f64 / secs);
     pool.health.report_good(url);
-    Ok((got, false))
+    Ok(got)
 }
 
 async fn stream_single(
     pool: &HttpPool,
     url: &str,
     cookie: &str,
-    part_path: &Path,
+    file: &File,
     known_total: u64,
     cancel: Arc<AtomicBool>,
     progress_cb: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
@@ -526,15 +646,15 @@ async fn stream_single(
         &default_client,
         url,
         cookie,
-        part_path,
+        file,
         known_total,
         &cancel,
         &progress_cb,
     )
     .await
     {
-        Ok((got, _)) => Ok(got),
-        Err(TransportError::Cancelled) => Err(TransportError::Cancelled),
+        Ok(got) => Ok(got),
+        Err(err) if matches!(&err, TransportError::Cancelled) || err.stops_automatic_retries() => Err(err),
         Err(first_err) => {
             if cancel.load(Ordering::Relaxed) {
                 return Err(TransportError::Cancelled);
@@ -549,18 +669,17 @@ async fn stream_single(
                 return Err(first_err);
             }
             let h1_client = pool.http1_client_for(url)?;
-            let (got, _) = stream_single_once(
+            stream_single_once(
                 pool,
                 &h1_client,
                 url,
                 cookie,
-                part_path,
+                file,
                 known_total,
                 &cancel,
                 &progress_cb,
             )
-            .await?;
-            Ok(got)
+            .await
         }
     }
 }
@@ -609,27 +728,21 @@ async fn stream_segmented(
     pool: &HttpPool,
     url: &str,
     cookie: &str,
-    part_path: &Path,
+    part: &Arc<PartFile>,
     total: u64,
     connections: usize,
     cancel: Arc<AtomicBool>,
     progress_cb: Arc<dyn Fn(u64, u64, f64) + Send + Sync>,
-) -> Result<u64, TransportError> {
+) -> Result<SegmentOutcome, TransportError> {
     // 预分配临时文件，之后每个工作线程凭 Win32 Overlapped seek_write 无锁直写偏移。
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(part_path)?;
-    file.set_len(total)?;
-    let shared_file = Arc::new(file);
+    part.file.set_len(total)?;
     progress_cb(0, total, 0.0);
 
     let chunk_size = (total / (connections as u64 * 2)).clamp(SEGMENT_CHUNK_MIN, SEGMENT_CHUNK_MAX);
     let mut initial_queue = VecDeque::new();
     let mut offset = 0u64;
     while offset < total {
-        let end = (offset + chunk_size - 1).min(total - 1);
+        let end = offset.saturating_add(chunk_size - 1).min(total - 1);
         initial_queue.push_back(SegmentChunk {
             start: offset,
             end,
@@ -646,13 +759,13 @@ async fn stream_segmented(
 
     let worker_cancel = Arc::new(AtomicBool::new(false));
     let worker_count = connections.min(queue.lock().unwrap().len()).max(1);
-    let mut set: JoinSet<Result<(), TransportError>> = JoinSet::new();
+    let mut set: JoinSet<Result<SegmentOutcome, TransportError>> = JoinSet::new();
 
     for _ in 0..worker_count {
         let pool = pool.clone();
         let url = url.to_string();
         let cookie = cookie.to_string();
-        let file = shared_file.clone();
+        let part = Arc::clone(part);
         let queue = queue.clone();
         let done_bytes = done_bytes.clone();
         let best_bps_bits = best_bps_bits.clone();
@@ -670,7 +783,7 @@ async fn stream_segmented(
                 }
                 let next_chunk = { queue.lock().unwrap().pop_front() };
                 let Some(seg) = next_chunk else {
-                    return Ok(());
+                    return Ok(SegmentOutcome::Complete);
                 };
                 let client = if seg.attempts == 0 {
                     &h1_client
@@ -679,6 +792,7 @@ async fn stream_segmented(
                 };
                 let length = seg.end - seg.start + 1;
                 let mut headers = HttpPool::media_headers(&url, &cookie);
+                headers.insert(ACCEPT_ENCODING, "identity".parse().unwrap());
                 headers.insert(
                     RANGE,
                     format!("bytes={}-{}", seg.start, seg.end).parse().unwrap(),
@@ -706,13 +820,22 @@ async fn stream_segmented(
                     }
                 };
 
-                if resp.status() != StatusCode::PARTIAL_CONTENT && resp.status() != StatusCode::OK {
+                check_upstream_access(resp.status(), resp.headers())?;
+                if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+                    return Ok(SegmentOutcome::RangeMismatch);
+                }
+                if !matches!(resp.status(), StatusCode::PARTIAL_CONTENT | StatusCode::OK) {
                     return Err(TransportError::InvalidContent(format!(
                         "分段 HTTP {}",
                         resp.status().as_u16()
                     )));
                 }
                 validate_media_headers(resp.headers())?;
+                if resp.status() != StatusCode::PARTIAL_CONTENT
+                    || response_range_total(resp.headers(), seg.start, seg.end) != Some(total)
+                {
+                    return Ok(SegmentOutcome::RangeMismatch);
+                }
 
                 let mut stream = resp.bytes_stream();
                 let mut pos = seg.start;
@@ -748,16 +871,17 @@ async fn stream_segmented(
                             return Err(TransportError::Http(e));
                         }
                     };
-                    let remain = (seg.end - pos + 1) as usize;
-                    let slice = &buf[..buf.len().min(remain)];
-                    if slice.is_empty() {
-                        break;
+                    let received = buf.len() as u64;
+                    if received > length - chunk_got {
+                        return Ok(SegmentOutcome::RangeMismatch);
                     }
-                    write_at(&file, pos, slice)?;
-                    pos += slice.len() as u64;
-                    chunk_got += slice.len() as u64;
-                    let total_got = done_bytes.fetch_add(slice.len() as u64, Ordering::Relaxed)
-                        + slice.len() as u64;
+                    if received == 0 {
+                        continue;
+                    }
+                    write_at(&part.file, pos, &buf)?;
+                    pos += received;
+                    chunk_got += received;
+                    let total_got = done_bytes.fetch_add(received, Ordering::Relaxed) + received;
 
                     let elapsed_ms = started.elapsed().as_millis() as u64;
                     let prev_ms = last_progress_ms.load(Ordering::Relaxed);
@@ -788,9 +912,6 @@ async fn stream_segmented(
                             }
                         }
                     }
-                    if pos > seg.end {
-                        break;
-                    }
                 }
                 if !requeued && pos <= seg.end {
                     if !requeue_if_budget(&queue, pos, seg.end, seg.attempts) {
@@ -807,46 +928,41 @@ async fn stream_segmented(
     let mut cancel_tick = tokio::time::interval(CANCEL_POLL_INTERVAL);
     cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     cancel_tick.tick().await;
-    loop {
+    let mut outcome = loop {
         if cancel.load(Ordering::Relaxed) {
-            worker_cancel.store(true, Ordering::Relaxed);
-            set.abort_all();
-            while set.join_next().await.is_some() {}
-            drop(shared_file);
-            return Err(TransportError::Cancelled);
+            break Err(TransportError::Cancelled);
         }
         tokio::select! {
             biased;
             next = set.join_next() => {
-                let Some(res) = next else {
-                    break;
-                };
-                match res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        worker_cancel.store(true, Ordering::Relaxed);
-                        set.abort_all();
-                        while set.join_next().await.is_some() {}
-                        drop(shared_file);
-                        return Err(e);
-                    }
-                    Err(e) => {
-                        worker_cancel.store(true, Ordering::Relaxed);
-                        set.abort_all();
-                        while set.join_next().await.is_some() {}
-                        drop(shared_file);
-                        return Err(TransportError::InvalidContent(format!("任务线程异常: {e}")));
-                    }
+                match next {
+                    Some(Ok(Ok(SegmentOutcome::Complete))) => {}
+                    Some(Ok(outcome)) => break outcome,
+                    Some(Err(err)) => break Err(TransportError::InvalidContent(format!("任务线程异常: {err}"))),
+                    None => break Ok(SegmentOutcome::Complete),
                 }
             }
             _ = cancel_tick.tick() => {}
         }
+    };
+
+    if !matches!(&outcome, Ok(SegmentOutcome::Complete)) {
+        worker_cancel.store(true, Ordering::Relaxed);
+        set.abort_all();
+        while let Some(result) = set.join_next().await {
+            // 已收到的限流和验证信号优先于协议回退及其他候选切换。
+            if let Ok(Err(err)) = result {
+                if err.stops_automatic_retries() && !cancel.load(Ordering::Relaxed) {
+                    outcome = Err(err);
+                }
+            }
+        }
+        return outcome;
     }
 
-    shared_file.sync_all()?;
-    drop(shared_file);
+    part.file.sync_all()?;
     let final_got = done_bytes.load(Ordering::Relaxed);
-    if final_got < total {
+    if final_got != total {
         return Err(TransportError::Incomplete {
             got: final_got,
             expected: total,
@@ -855,7 +971,7 @@ async fn stream_segmented(
     let secs = started.elapsed().as_secs_f64().max(0.001);
     progress_cb(total, total, total as f64 / secs);
     pool.health.report_good(url);
-    Ok(total)
+    Ok(SegmentOutcome::Complete)
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QualityOption {
@@ -259,48 +259,43 @@ impl DownloadTaskInfo {
     }
 }
 
-/// 扫描下载目录及一层作者子目录，收集已有文件的无扩展名 stem（供增量去重）。
+/// 扫描下载目录及一层作者子目录，收集已提交视频的文件名（供增量去重）。
 pub fn scan_downloaded_ids(base_dir: &Path, source: &str) -> HashSet<String> {
+    scan_download_entries(base_dir, source).0
+}
+
+fn scan_download_entries(base_dir: &Path, source: &str) -> (HashSet<String>, HashMap<String, Vec<PathBuf>>) {
     let mut found = HashSet::new();
-    if !base_dir.is_dir() {
-        return found;
-    }
-    let prefix = if source.is_empty() {
-        String::new()
-    } else {
-        format!("{source}_")
-    };
-
-    let mut take = |name: &str| {
-        let stem = Path::new(name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if stem.is_empty() {
+    let mut galleries: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let prefix = (!source.is_empty()).then(|| format!("{source}_"));
+    let mut take = |entry: &fs::DirEntry| {
+        let Ok(kind) = entry.file_type() else { return; };
+        let path = entry.path();
+        let key = if kind.is_dir() { path.file_name() } else { path.file_stem() };
+        let Some(stem) = key.and_then(|s| s.to_str()) else { return; };
+        if prefix.as_ref().is_some_and(|prefix| !stem.starts_with(prefix)) {
             return;
         }
-        if !prefix.is_empty() && !stem.starts_with(&prefix) {
-            return;
+        if kind.is_file() && crate::library::is_video_file_entry(&path, "") {
+            found.insert(stem.to_string());
+        } else if kind.is_dir() {
+            let mut parts = stem.splitn(3, '_');
+            if let (Some(site), Some(id)) = (parts.next(), parts.next()) {
+                galleries.entry(format!("{site}_{id}")).or_default().push(path);
+            }
         }
-        found.insert(stem.to_string());
     };
-
-    let Ok(entries) = fs::read_dir(base_dir) else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        take(&name_str);
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if let Ok(sub) = fs::read_dir(entry.path()) {
-                for sub_entry in sub.flatten() {
-                    take(&sub_entry.file_name().to_string_lossy());
+    if let Ok(entries) = fs::read_dir(base_dir) {
+        for entry in entries.flatten() {
+            take(&entry);
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                if let Ok(children) = fs::read_dir(entry.path()) {
+                    children.flatten().for_each(|child| take(&child));
                 }
             }
         }
     }
-    found
+    (found, galleries)
 }
 
 /// 预先提取 `<source>_<id>` 前缀索引，把批量判重从 O(N*M) 降至 O(1) 哈希查找。
@@ -308,6 +303,7 @@ pub fn scan_downloaded_ids(base_dir: &Path, source: &str) -> HashSet<String> {
 pub struct DownloadedIndex {
     stems: HashSet<String>,
     two_part_prefixes: HashSet<String>,
+    galleries: HashMap<String, Vec<PathBuf>>,
 }
 
 impl DownloadedIndex {
@@ -325,6 +321,7 @@ impl DownloadedIndex {
         Self {
             stems: existing.clone(),
             two_part_prefixes,
+            galleries: HashMap::new(),
         }
     }
 
@@ -346,8 +343,26 @@ impl DownloadedIndex {
         false
     }
 
+    pub fn from_download_dir(base_dir: &Path, source: &str) -> Self {
+        let (stems, galleries) = scan_download_entries(base_dir, source);
+        let mut index = Self::from_stems(&stems);
+        index.galleries = galleries;
+        index
+    }
+
     pub fn contains(&self, info: &VideoInfo) -> bool {
-        self.contains_uid(&info.unique_id())
+        let uid = info.unique_id();
+        if !info.is_image {
+            return self.contains_uid(&uid);
+        }
+        !info.image_urls.is_empty() && self.galleries.get(&uid).is_some_and(|folders| {
+            folders.iter().any(|folder| (1..=info.image_urls.len()).all(|page| {
+                ["jpg", "jpeg", "png", "webp", "gif", "mp4"].iter().any(|ext| {
+                    let path = folder.join(format!("{page:03}.{ext}"));
+                    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+                })
+            }))
+        })
     }
 }
 
@@ -592,6 +607,31 @@ mod tests {
         };
         assert!(!is_already_downloaded(&a, &set));
         assert!(is_already_downloaded(&b, &set));
+    }
+
+    #[test]
+    fn downloaded_index_accepts_complete_albums_and_ignores_transient_files() {
+        let path = std::env::temp_dir().join(format!("vdl_downloaded_index_{}", std::process::id()));
+        let album = path.join("author").join("douyin_3_gallery");
+        fs::create_dir_all(&album).unwrap();
+        fs::write(path.join("douyin_1_title.mp4"), b"video").unwrap();
+        fs::write(path.join("douyin_2_title_cover.jpg"), b"cover").unwrap();
+        fs::write(path.join("douyin_2_title.mp4.part"), b"partial").unwrap();
+        fs::write(album.join("001.jpg"), b"first").unwrap();
+        let gallery = VideoInfo {
+            source: "douyin".into(),
+            aweme_id: "3".into(),
+            is_image: true,
+            image_urls: vec!["first".into(), "second".into()],
+            ..Default::default()
+        };
+        let index = DownloadedIndex::from_download_dir(&path, "douyin");
+        assert!(index.contains_uid("douyin_1"));
+        assert!(!index.contains_uid("douyin_2"));
+        assert!(!index.contains(&gallery));
+        fs::write(album.join("002.gif"), b"second").unwrap();
+        assert!(index.contains(&gallery));
+        fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]

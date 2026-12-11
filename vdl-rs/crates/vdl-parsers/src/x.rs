@@ -1,9 +1,10 @@
 //! X (Twitter) 单作品解析（Syndication / Guest Token + 多 GraphQL queryId 轮询 + 兜底）。
+use crate::{check_http_block, ParseBlockReason};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
-use vdl_core::domain::DEFAULT_USER_AGENT;
+use vdl_core::domain::{host_is, Platform, DEFAULT_USER_AGENT};
 use vdl_core::http_pool::HttpPool;
 use vdl_core::models::{clean_cookie, VideoInfo};
 
@@ -128,19 +129,23 @@ fn extract_author_uid_from_node(node: &Value) -> String {
         .to_string()
 }
 
-async fn fetch_guest_token(pool: &HttpPool) -> Option<String> {
+async fn fetch_guest_token(pool: &HttpPool) -> Result<Option<String>, String> {
     let url = "https://api.x.com/1.1/guest/activate.json";
-    let client = pool.client_for(url).ok()?;
-    let resp = client
+    let Ok(client) = pool.client_for(url) else {
+        return Ok(None);
+    };
+    let Ok(resp) = client
         .post(url)
         .header("User-Agent", DEFAULT_USER_AGENT)
         .header("Authorization", format!("Bearer {TW_BEARER}"))
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .ok()?;
-    let v: Value = resp.json().await.ok()?;
-    v["guest_token"].as_str().map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    Ok(read_x_json(resp).await?
+        .and_then(|data| data["guest_token"].as_str().map(str::to_string)))
 }
 
 pub fn parse_tweet_media_json(tweet_id: &str, data: &Value) -> Option<VideoInfo> {
@@ -312,40 +317,70 @@ pub fn parse_tweet_graphql_result(tweet_id: &str, raw_result: &Value) -> Option<
     Some(info)
 }
 
-async fn fetch_x_syndication(pool: &HttpPool, tid: &str) -> Option<VideoInfo> {
+fn check_x_api_errors(data: &Value) -> Result<(), String> {
+    if data["errors"].as_array().is_some_and(|errors| {
+        errors.iter().any(|error| error["code"].as_i64() == Some(88))
+    }) {
+        return Err(ParseBlockReason::RateLimited.error("X 请求过于频繁（接口错误 88）"));
+    }
+    let result = &data["data"]["tweetResult"]["result"];
+    if result["__typename"].as_str() == Some("TweetUnavailable")
+        && result["reason"].as_str().is_some_and(|reason| reason.contains("Nsfw"))
+    {
+        return Err(ParseBlockReason::LoginRequired.error("X 要求登录查看受限推文"));
+    }
+    Ok(())
+}
+
+async fn read_x_json(resp: reqwest::Response) -> Result<Option<Value>, String> {
+    check_http_block(&resp, Platform::X)?;
+    let url = resp.url();
+    let host = url.host_str().unwrap_or_default();
+    if (host_is(host, "x.com") || host_is(host, "twitter.com"))
+        && matches!(url.path().trim_end_matches('/'), "/login" | "/i/flow/login")
+    {
+        return Err(ParseBlockReason::LoginRequired.error("X 要求登录"));
+    }
+    let success = resp.status().is_success();
+    let Ok(data) = resp.json::<Value>().await else {
+        return Ok(None);
+    };
+    check_x_api_errors(&data)?;
+    Ok(success.then_some(data))
+}
+
+async fn fetch_x_syndication(pool: &HttpPool, tid: &str) -> Result<Option<VideoInfo>, String> {
     let syn_url = format!(
         "https://cdn.syndication.twimg.com/tweet-result?id={tid}&token={}",
         syndication_token(tid)
     );
-    let client = pool.client_for(&syn_url).ok()?;
-    let resp = client
+    let Ok(client) = pool.client_for(&syn_url) else {
+        return Ok(None);
+    };
+    let Ok(resp) = client
         .get(&syn_url)
         .header("User-Agent", DEFAULT_USER_AGENT)
         .header("Referer", "https://platform.twitter.com/")
         .timeout(Duration::from_secs(10))
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    else {
+        return Ok(None);
+    };
+    let Some(data) = read_x_json(resp).await? else {
+        return Ok(None);
+    };
+    if data["__typename"].as_str() == Some("TweetTombstone") {
+        return Ok(None);
     }
-    let val = resp.json::<Value>().await.ok()?;
-    if val["__typename"].as_str() == Some("TweetTombstone") {
-        return None;
-    }
-    parse_tweet_media_json(tid, &val)
+    Ok(parse_tweet_media_json(tid, &data))
 }
 
-async fn fetch_x_graphql(pool: &HttpPool, tid: &str, ck: &str) -> Option<VideoInfo> {
-    let has_auth = ck.split(';').any(|p| {
-        p.trim()
-            .split_once('=')
-            .is_some_and(|(k, v)| k.trim() == "auth_token" && !v.trim().is_empty())
-    });
+async fn fetch_x_graphql(pool: &HttpPool, tid: &str, ck: &str, has_auth: bool) -> Result<Option<VideoInfo>, String> {
     let guest = if has_auth {
         None
     } else {
-        fetch_guest_token(pool).await
+        fetch_guest_token(pool).await?
     };
     let csrf = ck
         .split(';')
@@ -399,94 +434,85 @@ async fn fetch_x_graphql(pool: &HttpPool, tid: &str, ck: &str) -> Option<VideoIn
             req = req.header("x-guest-token", gt);
         }
         if let Ok(resp) = req.send().await {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    let result = &v["data"]["tweetResult"]["result"];
-                    if let Some(info) = parse_tweet_graphql_result(tid, result) {
-                        return Some(info);
-                    }
+            if let Some(data) = read_x_json(resp).await? {
+                let result = &data["data"]["tweetResult"]["result"];
+                if let Some(info) = parse_tweet_graphql_result(tid, result) {
+                    return Ok(Some(info));
                 }
             }
         }
     }
-    None
+    Ok(None)
 }
 
-pub async fn fill_real_x_quality_sizes(pool: &HttpPool, info: &mut VideoInfo) {
-    let urls: Vec<String> = info
-        .quality_options
-        .iter()
-        .map(|(_, u)| u.clone())
-        .filter(|u| !u.is_empty())
-        .collect();
-    if urls.is_empty() {
-        return;
-    }
-
+pub async fn fill_real_x_quality_sizes(pool: &HttpPool, info: &mut VideoInfo) -> Result<(), String> {
+    let mut seen = HashSet::new();
     let mut set = tokio::task::JoinSet::new();
-    for u in urls {
-        let p = pool.clone();
+    for (_, url) in &info.quality_options {
+        if url.is_empty() || !seen.insert(url.as_str()) {
+            continue;
+        }
+        let pool = pool.clone();
+        let url = url.clone();
         set.spawn(async move {
-            let sz = probe_single_url_size(&p, &u).await;
-            (u, sz)
+            let size = probe_single_url_size(&pool, &url).await;
+            (url, size)
         });
     }
 
-    while let Some(res) = set.join_next().await {
-        if let Ok((u, Some(real_sz))) = res {
-            if real_sz > 0 {
-                info.quality_sizes.insert(u, real_sz);
+    while let Some(result) = set.join_next().await {
+        if let Ok((url, size)) = result {
+            if let Some(real_size) = size? {
+                info.quality_sizes.insert(url, real_size);
             }
         }
     }
+    Ok(())
 }
 
-async fn probe_single_url_size(pool: &HttpPool, url: &str) -> Option<u64> {
-    let client = pool.http1_client_for(url).ok()?;
+async fn probe_single_url_size(pool: &HttpPool, url: &str) -> Result<Option<u64>, String> {
+    let Ok(client) = pool.http1_client_for(url) else {
+        return Ok(None);
+    };
     let headers = HttpPool::media_headers(url, "");
-    let head_res = tokio::time::timeout(
+    let Ok(head) = tokio::time::timeout(
         Duration::from_millis(2000),
         client.head(url).headers(headers.clone()).send(),
-    )
-    .await
-    .ok()?
-    .ok();
-
-    if let Some(resp) = head_res {
+    ).await else {
+        return Ok(None);
+    };
+    if let Ok(resp) = head {
+        check_http_block(&resp, Platform::X)?;
         if resp.status().is_success() {
-            if let Some(cl) = resp
-                .headers()
-                .get("Content-Length")
+            if let Some(size) = resp.headers()
+                .get(reqwest::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .filter(|&n| n > 0)
             {
-                return Some(cl);
+                return Ok(Some(size));
             }
         }
     }
 
     let mut range_headers = headers;
     range_headers.insert(reqwest::header::RANGE, "bytes=0-0".parse().unwrap());
-    let get_resp = tokio::time::timeout(
+    let Ok(Ok(resp)) = tokio::time::timeout(
         Duration::from_millis(2000),
         client.get(url).headers(range_headers).send(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if get_resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-        let total = get_resp
-            .headers()
-            .get("Content-Range")
+    ).await else {
+        return Ok(None);
+    };
+    check_http_block(&resp, Platform::X)?;
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        let total = resp.headers()
+            .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .map(vdl_core::transport::content_range_total)
             .unwrap_or(0);
-        if total > 0 {
-            return Some(total);
-        }
+        return Ok((total > 0).then_some(total));
     }
-    None
+    Ok(None)
 }
 
 pub async fn parse_x_fast(pool: &HttpPool, url: &str, cookie: &str) -> Result<VideoInfo, String> {
@@ -499,21 +525,19 @@ pub async fn parse_x_fast(pool: &HttpPool, url: &str, cookie: &str) -> Result<Vi
     });
 
     let mut parsed = if has_auth {
-        match fetch_x_graphql(pool, &tid, &ck).await {
-            Some(i) => Some(i),
-            None => fetch_x_syndication(pool, &tid).await,
+        match fetch_x_graphql(pool, &tid, &ck, has_auth).await? {
+            Some(info) => Some(info),
+            None => fetch_x_syndication(pool, &tid).await?,
         }
     } else {
-        match fetch_x_syndication(pool, &tid).await {
-            Some(i) => Some(i),
-            None => fetch_x_graphql(pool, &tid, &ck).await,
+        match fetch_x_syndication(pool, &tid).await? {
+            Some(info) => Some(info),
+            None => fetch_x_graphql(pool, &tid, &ck, has_auth).await?,
         }
     };
-
-    if let Some(ref mut info) = parsed {
-        fill_real_x_quality_sizes(pool, info).await;
+    if let Some(info) = &mut parsed {
+        fill_real_x_quality_sizes(pool, info).await?;
     }
-
     parsed.ok_or_else(|| "X 纯 HTTP 快路径未能提取媒体（可能需要登录 Cookie 或刷新 queryId）".into())
 }
 
@@ -599,6 +623,51 @@ mod tests {
         assert!(!tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphanumeric() && c != '0'));
     }
 
+    #[test]
+    fn graphql_distinguishes_restrictions_from_a_missing_result() {
+        let error = check_x_api_errors(&json!({"errors": [{"code": 88}]})).unwrap_err();
+        assert_eq!(crate::parse_block_reason(&error), Some(ParseBlockReason::RateLimited));
+        let restricted = json!({"data": {"tweetResult": {"result": {
+            "__typename": "TweetUnavailable", "reason": "NsfwLoggedOut"
+        }}}});
+        let error = check_x_api_errors(&restricted).unwrap_err();
+        assert_eq!(crate::parse_block_reason(&error), Some(ParseBlockReason::LoginRequired));
+        assert!(check_x_api_errors(&json!({"__typename": "TweetTombstone"})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn rate_limited_head_does_not_send_a_range_request() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use vdl_core::proxy::{ProxyManager, ProxyMode};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/clip.mp4", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("HEAD "));
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            socket.shutdown().await.unwrap();
+            listener
+        });
+        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+        let error = probe_single_url_size(&pool, &url).await.unwrap_err();
+        assert_eq!(crate::parse_block_reason(&error), Some(ParseBlockReason::RateLimited));
+        let listener = server.await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+
     #[tokio::test]
     async fn fill_real_x_quality_sizes_replaces_bitrate_estimate_with_real_length() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -649,7 +718,7 @@ mod tests {
         };
 
         let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
-        fill_real_x_quality_sizes(&pool, &mut info).await;
+        fill_real_x_quality_sizes(&pool, &mut info).await.unwrap();
         assert_eq!(info.quality_sizes[&u_hd], 8_999_099);
         assert_eq!(info.quality_sizes[&u_sd], 4_499_541);
     }

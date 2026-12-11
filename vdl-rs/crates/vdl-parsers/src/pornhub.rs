@@ -1,8 +1,9 @@
 //! Pornhub 视频解析（纯原生 HTTP + 花括号配对 JSON 状态机 + get_media）。
+use crate::{check_cloudflare_page, check_http_block, ParseBlockReason};
 use regex::Regex;
 use serde_json::Value;
 use std::time::Duration;
-use vdl_core::domain::DEFAULT_USER_AGENT;
+use vdl_core::domain::{host_is, Platform, DEFAULT_USER_AGENT};
 use vdl_core::http_pool::HttpPool;
 use vdl_core::models::VideoInfo;
 
@@ -55,6 +56,17 @@ pub fn extract_flashvars(html: &str) -> Option<Value> {
     None
 }
 
+fn check_pornhub_response(resp: &reqwest::Response) -> Result<(), String> {
+    check_http_block(resp, Platform::Pornhub)?;
+    let url = resp.url();
+    if host_is(url.host_str().unwrap_or_default(), "pornhub.com")
+        && url.path().trim_end_matches('/') == "/login"
+    {
+        return Err(ParseBlockReason::LoginRequired.error("Pornhub 要求登录"));
+    }
+    Ok(())
+}
+
 pub async fn parse_pornhub(pool: &HttpPool, url_or_key: &str) -> Result<VideoInfo, String> {
     let vk = pornhub_viewkey(url_or_key);
     if vk.is_empty() {
@@ -75,7 +87,9 @@ pub async fn parse_pornhub(pool: &HttpPool, url_or_key: &str) -> Result<VideoInf
             .send()
             .await
             .map_err(|e| format!("Pornhub 请求失败: {e}"))?;
+        check_pornhub_response(&resp)?;
         html = resp.text().await.map_err(|e| format!("读取页面失败: {e}"))?;
+        check_cloudflare_page(&html, Platform::Pornhub)?;
         fv_opt = extract_flashvars(&html);
         if fv_opt.is_some() {
             break;
@@ -107,6 +121,7 @@ pub async fn parse_pornhub(pool: &HttpPool, url_or_key: &str) -> Result<VideoInf
                 .send()
                 .await
             {
+                check_pornhub_response(&r)?;
                 if let Ok(arr) = r.json::<Vec<Value>>().await {
                     for q in arr {
                         let qurl = q["videoUrl"].as_str().unwrap_or("");

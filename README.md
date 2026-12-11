@@ -5,12 +5,12 @@
 <h1 align="center">VDL MK.II — 精密多平台媒体工作站</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Rust-1.85%2B-orange?style=flat-square&logo=rust" alt="Rust 1.85+" />
+  <img src="https://img.shields.io/badge/Rust-1.88%2B-orange?style=flat-square&logo=rust" alt="Rust 1.88+" />
   <img src="https://img.shields.io/badge/Windows-Win32_%2B_WebView2-0078D4?style=flat-square&logo=windows" alt="Windows Win32 + WebView2" />
   <img src="https://img.shields.io/badge/Engine-Tokio_%2B_HTTP%2F2-2B7AE4?style=flat-square" alt="Tokio + HTTP/2" />
   <img src="https://img.shields.io/badge/Android-Flutter_3.47-02569B?style=flat-square&logo=flutter" alt="Flutter 3.47" />
   <img src="https://img.shields.io/badge/Platforms-9_Sites-0E8A58?style=flat-square" alt="9 Platforms" />
-  <img src="https://img.shields.io/badge/Version-v2.1.1-141820?style=flat-square" alt="v2.1.1" />
+  <img src="https://img.shields.io/badge/Version-v2.2.0-141820?style=flat-square" alt="v2.2.0" />
   <img src="https://img.shields.io/badge/License-GPL--3.0-3B4F66?style=flat-square" alt="GPL-3.0 License" />
 </p>
 
@@ -18,7 +18,7 @@
 
 ## 界面一览
 
-> **Gunmetal Dark 工业暗黑主控制台** · 无边框 Win11 Mica 窗口 · `80.30 MiB` 单文件发布（已内置 FFmpeg 首次运行自动释出） · 十位数毫秒级冷启动与实时硬件遥测状态栏
+> **Gunmetal Dark 工业暗黑主控制台** · 无边框 Win11 Mica 窗口 · 单文件直跑版（首次运行自动释出内置 FFmpeg） · 首页就绪后显示启动用时
 
 ![VDL MK.II 首页解析控制台](docs/assets/shot-home.png)
 
@@ -32,7 +32,7 @@
 
 ## 架构与核心特性
 
-桌面端采用 **原生 Rust 主路径 + 轻量化无 GUI Python Sidecar 兜底** 的混合架构：常见站点直接由 Rust 异步连接池完成毫秒级解析与高并发传输；仅在遇到复杂前端 JS 挑战（YouTube 签名、禁漫切片反混淆、Edge 网页扫码登录与深层风控增强）时按需调度本地 `vdl-rs/sidecar/`。
+桌面端优先使用 **原生 Rust** 解析和下载。YouTube、禁漫、Edge 网页登录及部分媒体处理能力按需启动 Python Sidecar。批量解析限制并发，检测到明确限流、登录要求或安全验证时暂停后续提交。
 
 ```mermaid
 flowchart LR
@@ -92,20 +92,23 @@ flowchart LR
 
 ### Windows 桌面端 (`vdl-rs`)
 
-环境要求：Windows 10 / 11（内置 WebView2）、Rust 1.85+、MSVC 工具链、本机 Microsoft Edge；若需使用风控过盾、Edge 网页登录、YouTube、禁漫与动态 WebP 合成，需配置 Python 3.10+ 虚拟环境并安装 Sidecar 依赖。
+源码构建需要 Windows 10 / 11 x64、WebView2 Runtime、Rust 1.88.0 或更高的 MSVC 工具链，以及带 Windows SDK 的 Visual Studio Build Tools。网页登录和风控增强会使用本机 Microsoft Edge。
 
 ```powershell
-# 1. 可选：初始化 Sidecar 运行时虚拟环境
-cd vdl-rs/sidecar
-python -m venv .venv
-.\.venv\Scripts\pip install -r requirements.txt
-
-# 2. 运行测试并编译 Release 桌面端与 CLI
-cd ..
-cargo test --workspace
-cargo build --release -p vdl-app -p vdl-cli
-.\target\release\vdl-app.exe
+Set-Location vdl-rs
+cargo test --workspace --locked
+cargo build --release --locked -p vdl-app -p vdl-cli
+./target/release/vdl-app.exe
 ```
+
+从源码使用风控增强、Edge 网页登录、YouTube、禁漫或动态 WebP 合成时，在 `vdl-rs/` 下用 Python 3.10+ 初始化 Sidecar。YouTube JS 挑战使用 Playwright 随附的 Node.js（至少 20）。
+
+```powershell
+python -m venv ./sidecar/.venv
+./sidecar/.venv/Scripts/python.exe -m pip install -r ./sidecar/requirements.txt
+```
+
+Windows 提供单文件直跑版（可选轻量构建）、完整绿色便携包和手工 NSIS 安装包。完整绿色便携包已带 FFmpeg、FFprobe、CLI、Python、Playwright 和 Node.js。分发内容、离线组装和 SHA256 校验见 [Windows 发布与打包](docs/windows-release.md)。
 
 - **媒体合并组件**：音视频合流、MP4 转 GIF 与导出原始帧依赖 `ffmpeg.exe` 与 `ffprobe.exe`（可置于 `vdl-rs/tools/` 或在应用「账号与设置」页内一键在线下载）。
 - **本地运行时目录**：`config.json`、`logs/`、`profiles/`、`tools/`、`.venv/`、本地媒体库记录与 `target/` 均已通过 `.gitignore` 排除，不会泄露个人登录凭据。

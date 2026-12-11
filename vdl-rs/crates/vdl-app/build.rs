@@ -55,19 +55,20 @@ fn main() {
     };
 
     let res_file = out_dir.join("vdl_app_res.res");
-    let rc_input = if let Some(ref zip_path) = embedded_zip {
-        let base_rc = fs::read_to_string(&rc_file).unwrap_or_default();
+    let base_rc = fs::read_to_string(&rc_file).unwrap_or_default();
+    let versioned = versioned_resource(&base_rc);
+    let combined = if let Some(ref zip_path) = embedded_zip {
         let escaped = zip_path.to_string_lossy().replace('\\', "\\\\");
-        let combined = format!("{base_rc}\r\n101 RCDATA \"{escaped}\"\r\n");
-        let combined_rc = out_dir.join("vdl_app_combined.rc");
-        if let Err(e) = fs::write(&combined_rc, combined) {
-            println!("cargo:warning=生成组合 .rc 失败，将回退仅编译基础图标资源: {e}");
-            rc_file.clone()
-        } else {
-            combined_rc
-        }
+        format!("{versioned}\r\n101 RCDATA \"{escaped}\"\r\n")
     } else {
+        versioned
+    };
+    let combined_rc = out_dir.join("vdl_app_combined.rc");
+    let rc_input = if let Err(e) = fs::write(&combined_rc, combined) {
+        println!("cargo:warning=生成带版本号的 .rc 失败，将回退基础资源: {e}");
         rc_file.clone()
+    } else {
+        combined_rc
     };
     let has_embed_in_rc = embedded_zip.is_some() && rc_input != rc_file;
 
@@ -104,6 +105,40 @@ fn main() {
             );
         }
     }
+}
+
+
+/// 把 app.rc 的 VERSIONINFO 版本改成 Cargo 包版本，避免每次发版手改资源文件。
+fn versioned_resource(source: &str) -> String {
+    let parts: Vec<u32> = env::var("CARGO_PKG_VERSION")
+        .unwrap_or_else(|_| "0.0.0".into())
+        .split('.')
+        .map(|p| p.parse().unwrap_or(0))
+        .collect();
+    let major = parts.first().copied().unwrap_or(0);
+    let minor = parts.get(1).copied().unwrap_or(0);
+    let patch = parts.get(2).copied().unwrap_or(0);
+    let dotted = format!("{major}.{minor}.{patch}.0");
+    let comma = format!("{major},{minor},{patch},0");
+    source
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let indent = &line[..line.len() - trimmed.len()];
+            if trimmed.starts_with("FILEVERSION ") {
+                format!("{indent}FILEVERSION {comma}")
+            } else if trimmed.starts_with("PRODUCTVERSION ") {
+                format!("{indent}PRODUCTVERSION {comma}")
+            } else if trimmed.starts_with("VALUE \"FileVersion\"") {
+                format!("{indent}VALUE \"FileVersion\", \"{dotted}\"")
+            } else if trimmed.starts_with("VALUE \"ProductVersion\"") {
+                format!("{indent}VALUE \"ProductVersion\", \"{dotted}\"")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\r\n")
 }
 
 fn modified_time(path: &Path) -> Option<SystemTime> {

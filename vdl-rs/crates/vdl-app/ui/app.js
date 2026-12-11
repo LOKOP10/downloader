@@ -78,7 +78,7 @@
     resolvedTheme: "dark",
     systemTheme: "dark",
     accounts: {},
-    tasks: [],
+    tasks: new Map(),
     removedTaskIds: new Set(),
     completedToastSeen: new Set(),
     currentInfo: null,
@@ -131,7 +131,12 @@
     return new Promise((resolve, reject) => {
       const id = seq++;
       pending.set(id, { resolve, reject });
-      window.ipc.postMessage(JSON.stringify({ id, cmd, params }));
+      try {
+        window.ipc.postMessage(JSON.stringify({ id, cmd, params }));
+      } catch (e) {
+        pending.delete(id);
+        reject(e);
+      }
     });
   }
 
@@ -143,6 +148,8 @@
         if (msg.ok) p.resolve(msg.data);
         else p.reject(new Error(msg.error || "未知错误"));
       }
+    } else if (msg.type === "task_snapshot") {
+      onTaskSnapshotEvent(msg.tasks);
     } else if (msg.type === "task_update") {
       onTaskUpdateEvent(msg.task);
     } else if (msg.type === "tool_progress") {
@@ -153,6 +160,8 @@
       onClipboardLinkEvent(msg);
     } else if (msg.type === "ffmpeg_ready") {
       onFfmpegReadyEvent(msg);
+    } else if (msg.type === "proxy_ready") {
+      if (!ignoreStartupProxyReady) applyProxyDescription(msg.proxy_desc);
     }
   };
 
@@ -376,13 +385,16 @@
     const pxTxt = document.getElementById("railTxtProxy");
     if (pxLed && pxTxt) {
       const mode = state.config?.proxy_mode || "system";
-      const desc = String(state.proxyDesc || "");
+      const desc = state.proxyDesc;
       if (mode === "off") {
         pxLed.className = "led-dot";
         pxTxt.textContent = "DIRECT";
       } else if (mode === "manual") {
         pxLed.className = "led-dot live";
         pxTxt.textContent = "MANUAL";
+      } else if (!desc || desc.includes("正在检测")) {
+        pxLed.className = "led-dot";
+        pxTxt.textContent = "AUTO";
       } else if (desc.includes("未检测") || desc.includes("直连")) {
         pxLed.className = "led-dot";
         pxTxt.textContent = "DIRECT";
@@ -391,6 +403,16 @@
         pxTxt.textContent = "ACTIVE";
       }
     }
+  }
+
+  let proxyDescRevision = 0;
+  let ignoreStartupProxyReady = false;
+  function applyProxyDescription(desc) {
+    if (typeof desc !== "string") return;
+    state.proxyDesc = desc;
+    proxyDescRevision++;
+    document.getElementById("proxyDescLabel").textContent = desc;
+    updateRailTelemetry();
   }
 
   function applyVisualConfig(cfg) {
@@ -445,7 +467,11 @@
     if (target === "videos") loadVideoLibrary();
     if (target === "manga") loadMangaLibrary();
     if (target === "batch") checkBatchClipboardPrefill();
-    if (target === "tasks" && document.getElementById("logDrawer").style.display !== "none") pollLogs();
+    if (target === "settings" && !coreStatusLoaded && !coreStatusRequest) refreshCoreStatus();
+    if (target === "tasks") {
+      flushTaskUpdates();
+      if (document.getElementById("logDrawer").style.display !== "none") pollLogs();
+    }
   }
 
   const syncNativeFullscreen = () => {
@@ -512,26 +538,32 @@
   };
 
   // ==================== 1. 首页解析 & DASH伴音同步 & 禁漫在线预览 ====================
+  let homeParseRequest = 0;
   async function doParse(textOverride) {
     const inp = document.getElementById("shareInput");
     const text = (textOverride ?? inp.value).trim();
     if (!text) return toast("请输入链接或分享文案");
+    const request = ++homeParseRequest;
+    const proxyRevision = proxyDescRevision;
     const st = document.getElementById("parseStatus");
     st.textContent = "正在解析...";
     const invokeOnce = () => rpc("parse.share", { text });
     try {
       let res = await invokeOnce();
+      if (request !== homeParseRequest) return;
       const emptyPlay = !res.info.play_url && !(res.info.image_urls || []).length && res.info.source !== "jmcomic";
       if (emptyPlay) {
         st.textContent = "首次返回为空，正在自动重试一次...";
         res = await invokeOnce();
+        if (request !== homeParseRequest) return;
       }
       state.currentInfo = res.info;
       state.previewOptions = res.preview_options || [];
-      if (res.proxy_desc) { state.proxyDesc = res.proxy_desc; updateRailTelemetry(); }
+      if (res.proxy_desc && proxyRevision === proxyDescRevision) applyProxyDescription(res.proxy_desc);
       st.textContent = `解析成功 [${res.info.source}] · 用时 ${res.elapsed_ms} ms`;
       renderParseResult(res);
     } catch (e) {
+      if (request !== homeParseRequest) return;
       st.textContent = `解析失败：${e.message}`;
       toast(e.message);
     }
@@ -570,10 +602,11 @@
     });
   }
 
-  function bindDashAudioSync(videoEl, audioUrl) {
+  function bindDashAudioSync(videoEl, audioUrl, isCurrent) {
     const audioEl = document.getElementById("previewAudio");
     stopHomePreviewAudio();
     if (!audioUrl) return;
+    const whileCurrent = fn => () => { if (isCurrent()) fn(); };
     audioEl.src = audioUrl;
     audioEl.volume = videoEl.muted ? 0 : videoEl.volume;
     audioEl.playbackRate = videoEl.playbackRate;
@@ -583,29 +616,31 @@
         audioEl.currentTime = videoEl.currentTime || 0;
       }
     };
-    videoEl.onplay = () => { syncPos(); audioEl.play().catch(() => {}); };
-    videoEl.onpause = () => audioEl.pause();
-    videoEl.onseeking = () => { audioEl.currentTime = videoEl.currentTime || 0; };
-    videoEl.onseeked = () => {
+    videoEl.onplay = whileCurrent(() => { syncPos(); audioEl.play().catch(() => {}); });
+    videoEl.onpause = whileCurrent(() => audioEl.pause());
+    videoEl.onseeking = whileCurrent(() => { audioEl.currentTime = videoEl.currentTime || 0; });
+    videoEl.onseeked = whileCurrent(() => {
       audioEl.currentTime = videoEl.currentTime || 0;
       if (!videoEl.paused && audioEl.paused) audioEl.play().catch(() => {});
-    };
-    videoEl.onratechange = () => { audioEl.playbackRate = videoEl.playbackRate; };
-    videoEl.onvolumechange = () => { audioEl.muted = videoEl.muted; audioEl.volume = videoEl.volume; };
-    videoEl.onwaiting = () => audioEl.pause();
-    videoEl.onplaying = () => { syncPos(); if (!videoEl.paused) audioEl.play().catch(() => {}); };
-    videoEl.ontimeupdate = () => {
+    });
+    videoEl.onratechange = whileCurrent(() => { audioEl.playbackRate = videoEl.playbackRate; });
+    videoEl.onvolumechange = whileCurrent(() => { audioEl.muted = videoEl.muted; audioEl.volume = videoEl.volume; });
+    videoEl.onwaiting = whileCurrent(() => audioEl.pause());
+    videoEl.onplaying = whileCurrent(() => { syncPos(); if (!videoEl.paused) audioEl.play().catch(() => {}); });
+    videoEl.ontimeupdate = whileCurrent(() => {
       if (!videoEl.paused && audioEl.paused && audioEl.readyState >= 2) {
         syncPos();
         audioEl.play().catch(() => {});
       } else if (!videoEl.paused && Math.abs((audioEl.currentTime || 0) - (videoEl.currentTime || 0)) > 0.35) {
         audioEl.currentTime = videoEl.currentTime || 0;
       }
-    };
+    });
   }
 
   function loadHomePreviewVideo(videoEl, previewInfo, posterUrl) {
     if (!previewInfo) return;
+    const info = state.currentInfo;
+    const isCurrent = () => videoEl.isConnected && state.currentInfo === info && videoEl.onerror === onStreamError;
     const hintBar = document.getElementById("previewHintBar");
     const baseSrc = previewInfo.preview_url || "";
     const baseHints = [];
@@ -617,6 +652,7 @@
     }
 
     const renderHintBar = (msg, withRetry = false) => {
+      if (!isCurrent()) return;
       if (!msg && !baseHints.length) {
         hintBar.style.display = "none";
         hintBar.innerHTML = "";
@@ -640,18 +676,19 @@
 
     let autoRetried = false;
     const attachStream = (manual = false) => {
+      if (!isCurrent()) return;
       if (manual) autoRetried = false;
       const sep = baseSrc.includes("?") ? "&" : "?";
       videoEl.src = manual || autoRetried ? `${baseSrc}${sep}t=${Date.now()}` : baseSrc;
       if (posterUrl) videoEl.poster = posterUrl;
-      bindDashAudioSync(videoEl, previewInfo.audio_preview_url || "");
+      bindDashAudioSync(videoEl, previewInfo.audio_preview_url || "", isCurrent);
       renderHintBar(manual ? "正在重新连接预览流…" : "", false);
       if (manual) videoEl.load();
     };
 
     videoEl.onloadedmetadata = () => renderHintBar("", false);
-    videoEl.onerror = () => {
-      if (!baseSrc) return;
+    const onStreamError = () => {
+      if (!isCurrent() || !baseSrc) return;
       if (!autoRetried) {
         autoRetried = true;
         renderHintBar("预览流连接波动，正在自动重连…", false);
@@ -662,6 +699,7 @@
       }
     };
 
+    videoEl.onerror = onStreamError;
     attachStream(false);
   }
 
@@ -678,6 +716,7 @@
     toggleTitleBtn.textContent = "展开全文 ▾";
     toggleTitleBtn.style.display = "none";
     requestAnimationFrame(() => {
+      if (state.currentInfo !== info) return;
       const overflowed = titleEl.scrollHeight > titleEl.clientHeight + 2;
       toggleTitleBtn.style.display = overflowed ? "inline-block" : "none";
     });
@@ -737,6 +776,7 @@
     const sel = document.getElementById("qualitySelect");
     const fpsBadge = document.getElementById("qualityFpsBadge");
     sel.innerHTML = "";
+    sel.onchange = null;
     const opts = res.preview_options || [];
     opts.forEach((o, i) => {
       const op = document.createElement("option");
@@ -762,6 +802,9 @@
 
     // 重置禁漫与预览循环状态
     state.jmSessionId = "";
+    const openJmPreview = document.getElementById("btnJmOpenPreview");
+    openJmPreview.disabled = false;
+    openJmPreview.textContent = "在线预览本子";
     document.getElementById("jmChapterSel").style.display = "none";
     document.getElementById("jmPageNav").style.display = "none";
     document.getElementById("btnPreviewLoop").style.display = "none";
@@ -778,7 +821,11 @@
       stage.innerHTML = "";
       const img = document.createElement("img");
       img.src = src;
-      img.onerror = () => setStageNote(fallbackText || "封面暂时无法加载（可直接在线预览或下载）");
+      img.onerror = () => {
+        if (state.currentInfo === info && img.parentNode === stage) {
+          setStageNote(fallbackText || "封面暂时无法加载（可直接在线预览或下载）");
+        }
+      };
       stage.appendChild(img);
     };
 
@@ -807,31 +854,32 @@
       document.getElementById("btnPreviewLoop").style.display = "inline-block";
       applyVideoLoopUi();
       loadHomePreviewVideo(video, res.recommended_preview || opts[0], res.cover_proxy);
+      let selection = 0;
       sel.onchange = async () => {
+        const request = ++selection;
         const idx = Number(sel.value);
         const raw = opts[idx];
         if (raw) setFpsBadge(fpsBadge, raw.label);
         try {
           const rec = await rpc("preview.select", { info, quality_index: idx });
-          loadHomePreviewVideo(video, rec, res.cover_proxy);
+          if (state.currentInfo === info && request === selection) loadHomePreviewVideo(video, rec, res.cover_proxy);
         } catch {
-          if (raw) loadHomePreviewVideo(video, raw, res.cover_proxy);
+          if (raw && state.currentInfo === info && request === selection) loadHomePreviewVideo(video, raw, res.cover_proxy);
         }
       };
     } else if (res.cover_proxy) {
       showStageImage(res.cover_proxy, isJm ? "暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）" : "封面加载失败");
     } else if (isJm && (info.cover_url || "").startsWith("jmcover://")) {
       setStageNote("正在拉取本子封面…");
-      const reqId = info.aweme_id;
       rpc("preview.jm_cover", { cover_url: info.cover_url }).then(r => {
-        if (!state.currentInfo || state.currentInfo.aweme_id !== reqId || state.jmSessionId) return;
+        if (state.currentInfo !== info || state.jmSessionId) return;
         if (r?.cover_proxy) {
           showStageImage(r.cover_proxy, "暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）");
         } else {
           setStageNote("暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）");
         }
       }).catch(() => {
-        if (state.currentInfo?.aweme_id === reqId && !state.jmSessionId) {
+        if (state.currentInfo === info && !state.jmSessionId) {
           setStageNote("暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）");
         }
       });
@@ -843,15 +891,21 @@
   }
 
   // 禁漫在线逐话逐页预览
+  let jmPageRequest = 0;
   async function loadJmPreviewPage(chapterIdx, pageIdx) {
-    if (!state.jmSessionId) return;
+    const sessionId = state.jmSessionId;
+    const info = state.currentInfo;
+    if (!sessionId || !info) return;
+    const request = ++jmPageRequest;
+    const isCurrent = () => state.currentInfo === info && state.jmSessionId === sessionId && request === jmPageRequest;
     document.getElementById("jmPageBadge").textContent = "加载中...";
     try {
       const r = await rpc("preview.jm_page", {
-        session_id: state.jmSessionId,
+        session_id: sessionId,
         chapter: chapterIdx,
         page: pageIdx
       });
+      if (!isCurrent()) return;
       state.jmChapterIdx = r.chapter;
       state.jmPageIdx = r.page;
       state.jmPageCount = r.page_count || 1;
@@ -863,16 +917,18 @@
       document.getElementById("jmChapterSel").value = String(state.jmChapterIdx);
       document.getElementById("jmPageBadge").textContent = `${state.jmPageIdx + 1} / ${state.jmPageCount}`;
     } catch (e) {
-      toast(e.message);
+      if (isCurrent()) toast(e.message);
     }
   }
   document.getElementById("btnJmOpenPreview").onclick = async () => {
-    if (!state.currentInfo) return;
+    const info = state.currentInfo;
+    if (info?.source !== "jmcomic") return;
     const btn = document.getElementById("btnJmOpenPreview");
     btn.disabled = true;
     btn.textContent = "打开中...";
     try {
-      const r = await rpc("preview.jm_open", { spec: state.currentInfo.play_url || state.currentInfo.aweme_id });
+      const r = await rpc("preview.jm_open", { spec: info.play_url || info.aweme_id });
+      if (state.currentInfo !== info) return;
       state.jmSessionId = r.session_id;
       state.jmChapters = r.chapters || [];
       const chSel = document.getElementById("jmChapterSel");
@@ -887,10 +943,12 @@
       document.getElementById("jmPageNav").style.display = "flex";
       await loadJmPreviewPage(0, 0);
     } catch (e) {
-      toast(e.message);
+      if (state.currentInfo === info) toast(e.message);
     } finally {
-      btn.disabled = false;
-      btn.textContent = "在线预览本子";
+      if (state.currentInfo === info) {
+        btn.disabled = false;
+        btn.textContent = "在线预览本子";
+      }
     }
   };
   document.getElementById("jmChapterSel").onchange = (e) => loadJmPreviewPage(Number(e.target.value), 0);
@@ -909,6 +967,9 @@
 
   document.getElementById("btnParse").onclick = () => doParse();
   document.getElementById("btnClearInput").onclick = () => {
+    homeParseRequest++;
+    state.currentInfo = null;
+    document.querySelector("#previewStage video")?.pause();
     document.getElementById("shareInput").value = "";
     document.getElementById("parseStatus").textContent = "就绪 — 等待输入媒体分享文本或直链";
     document.getElementById("resultPanel").style.display = "none";
@@ -1156,47 +1217,173 @@
     catch (e) { toast(e.message); }
   };
 
-  document.getElementById("btnBatchRunLinks").onclick = async () => {
-    const lines = document.getElementById("batchInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  document.getElementById("btnBatchRunLinks").onclick = async (event) => {
+    const btn = event.currentTarget;
+    const pasted = document.getElementById("batchInput").value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    const unique = new Map();
+    for (const line of pasted) {
+      const url = line.match(/https?:\/\/[^\s，。"']+/i)?.[0].replace(/[.,;]+$/, "");
+      const key = url || line;
+      if (!unique.has(key)) unique.set(key, line);
+    }
+    const lines = [...unique.values()];
     if (!lines.length) return toast("请输入至少一条链接");
     const logEl = document.getElementById("batchLinksLog");
-    logEl.textContent = `并发解析 ${lines.length} 条链接...`;
-    let ok = 0, fail = 0;
-    await Promise.all(lines.map(async (line) => {
-      try {
-        const r = await rpc("parse.share", { text: line });
-        await rpc("download.enqueue", { info: r.info, quality_index: 0 });
-        ok++;
-      } catch { fail++; }
-    }));
-    logEl.textContent = `完成：成功入队 ${ok} 条，失败 ${fail} 条`;
-    toast(`批量入队完成 (${ok}/${lines.length})`);
+    const duplicates = pasted.length - lines.length;
+    const duplicateNote = duplicates ? `，去重 ${duplicates} 条` : "";
+    logEl.textContent = `正在解析 ${lines.length} 条链接${duplicateNote}...`;
+    btn.disabled = true;
+    let nextIndex = 0;
+    let ok = 0;
+    let fail = 0;
+    const stopPrefixes = ["[rate_limited]", "[verification_required]", "[login_required]"];
+    let stopReason = "";
+    const runNext = async () => {
+      while (!stopReason && nextIndex < lines.length) {
+        const line = lines[nextIndex++];
+        try {
+          const r = await rpc("parse.share", { text: line, input: line, prepare_preview: false });
+          if (stopReason) return;
+          await rpc("download.enqueue", { info: r.info, quality_index: 0 });
+          ok++;
+        } catch (e) {
+          fail++;
+          if (!stopReason && (stopPrefixes.some(prefix => e.message.startsWith(prefix)) ||
+              /\b429\b|rate[\s_-]*limit|too many requests|captcha|cloudflare\s*验证|人机验证|安全验证|验证码|请(?:先|完成|通过)验证|限流|访问频繁|请求(?:过于|太)?频繁/i.test(e.message))) {
+            stopReason = e.message;
+            logEl.textContent = `批量处理已停止继续提交：${stopReason}`;
+          }
+        }
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(2, lines.length) }, runNext));
+      const summary = `成功入队 ${ok} 条，失败 ${fail} 条${duplicateNote}`;
+      if (stopReason) {
+        logEl.textContent = `已停止：${summary}，未处理 ${lines.length - ok - fail} 条。原因：${stopReason}`;
+        toast("批量处理已停止，请查看失败原因");
+      } else {
+        logEl.textContent = `完成：${summary}`;
+        toast(`批量入队完成 (${ok}/${lines.length})`);
+      }
+    } finally {
+      btn.disabled = false;
+    }
   };
 
   // ==================== 3. 下载任务（阅读漫画直达 + 应用内确认删源文件） ====================
-  let renderQueued = false;
+  const cancellingTaskStatuses = new Set(["正在取消", "取消中", "Cancelling"]);
+  const activeTaskStatuses = new Set(["等待中", "下载中", "合并中", ...cancellingTaskStatuses]);
+  const failedTaskStatuses = new Set(["失败", "已取消"]);
+  const taskPage = document.getElementById("page-tasks");
+  const taskList = document.getElementById("taskList");
+  const taskEmptyState = taskList.firstElementChild;
+  const taskRows = new Map();
+  const changedTaskIds = new Set();
+  let activeTaskCount = 0;
+  let taskFrameQueued = false;
+  let taskListNeedsReconcile = true;
+  let taskSnapshotVersion = 0;
+  let pendingTaskClear = null;
+
+  function matchesTaskFilter(t) {
+    if (state.taskFilter === "active") return activeTaskStatuses.has(t.status);
+    if (state.taskFilter === "done") return t.status === "已完成";
+    if (state.taskFilter === "failed") return failedTaskStatuses.has(t.status);
+    return true;
+  }
+
+  function updateTaskBadge() {
+    const badge = document.getElementById("taskBadge");
+    badge.style.display = activeTaskCount > 0 ? "inline-block" : "none";
+    badge.textContent = activeTaskCount;
+    document.getElementById("statusLeft").textContent = activeTaskCount > 0 ? `正在下载 ${activeTaskCount} 个任务` : "就绪";
+    document.getElementById("statusLed")?.classList.add("live");
+  }
+
+  function queueTaskRender() {
+    if (taskFrameQueued || !taskPage.classList.contains("active")) return;
+    taskFrameQueued = true;
+    requestAnimationFrame(() => {
+      taskFrameQueued = false;
+      flushTaskUpdates();
+    });
+  }
+
+  function markTaskChanged(id, task) {
+    changedTaskIds.add(id);
+    if (taskRows.has(id) !== (task !== undefined && matchesTaskFilter(task))) taskListNeedsReconcile = true;
+    queueTaskRender();
+  }
+
+  function replaceTasks(tasks, updates) {
+    const next = new Map();
+    // Map 按旧到新保存，任务页仍将新任务显示在最上方。
+    for (const t of tasks.slice().reverse()) {
+      if (t?.task_id && !state.removedTaskIds.has(t.task_id)) next.set(t.task_id, t);
+    }
+    if (updates) {
+      for (const [id, t] of updates) {
+        if (!state.removedTaskIds.has(id)) next.set(id, t);
+      }
+    }
+    state.tasks = next;
+    activeTaskCount = 0;
+    changedTaskIds.clear();
+    for (const [id, t] of next) {
+      changedTaskIds.add(id);
+      if (activeTaskStatuses.has(t.status)) activeTaskCount++;
+      if (t.status === "已完成") state.completedToastSeen.add(id);
+    }
+    taskListNeedsReconcile = true;
+    updateTaskBadge();
+    queueTaskRender();
+  }
+
+  function onTaskSnapshotEvent(tasks) {
+    if (!Array.isArray(tasks)) return;
+    taskSnapshotVersion++;
+    pendingTaskClear?.clear();
+    replaceTasks(tasks);
+  }
+
   function onTaskUpdateEvent(t) {
-    if (!t || state.removedTaskIds.has(t.task_id)) return;
-    const idx = state.tasks.findIndex(x => x.task_id === t.task_id);
-    if (idx >= 0) state.tasks[idx] = t;
-    else state.tasks.unshift(t);
-    if (t.status === "已完成" && !state.completedToastSeen.has(t.task_id)) {
-      state.completedToastSeen.add(t.task_id);
+    if (!t?.task_id || state.removedTaskIds.has(t.task_id)) return;
+    const id = t.task_id;
+    const wasActive = activeTaskStatuses.has(state.tasks.get(id)?.status);
+    const isActive = activeTaskStatuses.has(t.status);
+    state.tasks.set(id, t);
+    pendingTaskClear?.set(id, t);
+    if (wasActive !== isActive) {
+      activeTaskCount += isActive ? 1 : -1;
+      updateTaskBadge();
+    }
+    if (t.status === "已完成" && !state.completedToastSeen.has(id)) {
+      state.completedToastSeen.add(id);
       if (state.config.auto_copy_file && /\.(mp4|mkv|webm|mov|gif)$/i.test(t.save_path || "")) {
         toast(`下载完成并已复制到剪贴板：${t.name}`);
       }
     }
-    if (!renderQueued) {
-      renderQueued = true;
-      requestAnimationFrame(() => { renderQueued = false; renderTasks(); });
+    markTaskChanged(id, t);
+  }
+
+  function removeTaskFromList(id) {
+    state.removedTaskIds.add(id);
+    const task = state.tasks.get(id);
+    if (!state.tasks.delete(id)) return;
+    if (activeTaskStatuses.has(task.status)) {
+      activeTaskCount--;
+      updateTaskBadge();
     }
+    markTaskChanged(id);
   }
 
   document.querySelectorAll("#taskFilterTabs .seg-tab").forEach(btn => {
     btn.onclick = () => {
       state.taskFilter = btn.dataset.filter;
       document.querySelectorAll("#taskFilterTabs .seg-tab").forEach(b => b.classList.toggle("active", b === btn));
-      renderTasks();
+      taskListNeedsReconcile = true;
+      flushTaskUpdates();
     };
   });
 
@@ -1224,8 +1411,9 @@
       ops.appendChild(b);
       return b;
     };
-    if (["等待中", "下载中", "合并中"].includes(t.status)) {
-      const btnCancel = addOp("取消", async () => {
+    if (activeTaskStatuses.has(t.status)) {
+      const cancelling = cancellingTaskStatuses.has(t.status);
+      const btnCancel = addOp(cancelling ? "取消中…" : "取消", async () => {
         btnCancel.disabled = true;
         btnCancel.textContent = "取消中…";
         try {
@@ -1236,8 +1424,9 @@
           toast(e.message);
         }
       });
+      btnCancel.disabled = cancelling;
     }
-    if (["失败", "已取消"].includes(t.status)) {
+    if (failedTaskStatuses.has(t.status)) {
       addOp("重试", () => rpc("download.retry", { task_id: t.task_id }).catch(e => toast(e.message)));
     }
     if (t.status === "已完成") {
@@ -1256,17 +1445,13 @@
         try {
           if (isJm || isImgGallery) releaseMangaReaderIfOpen(t.save_path);
           await rpc("download.delete_file", { task_id: t.task_id, path: t.save_path });
-          state.removedTaskIds.add(t.task_id);
-          state.tasks = state.tasks.filter(x => x.task_id !== t.task_id);
-          renderTasks();
+          removeTaskFromList(t.task_id);
           toast((isJm || isImgGallery) ? "已从磁盘删除本子目录及关联记录" : "已从磁盘删除源文件");
         } catch (e) { toast(e.message); }
       }, "btn-danger");
     }
     const btnRemove = addOp("移除", () => {
-      state.removedTaskIds.add(t.task_id);
-      state.tasks = state.tasks.filter(x => x.task_id !== t.task_id);
-      renderTasks();
+      removeTaskFromList(t.task_id);
       rpc("download.remove", { task_id: t.task_id }).catch(() => {});
     });
     btnRemove.title = "仅从下载任务列表移除记录（不删除已下载源文件）";
@@ -1275,8 +1460,8 @@
   function patchTaskRow(row, t) {
     const pct = t.total > 0 ? Math.min(100, Math.round((t.downloaded * 100) / t.total)) : (t.status === "已完成" ? 100 : 0);
     const isDone = t.status === "已完成";
-    const isErr = ["失败", "已取消"].includes(t.status);
-    const isRun = ["等待中", "下载中", "合并中"].includes(t.status);
+    const isErr = failedTaskStatuses.has(t.status);
+    const isRun = activeTaskStatuses.has(t.status);
     row.className = "task-row " + (isDone ? "is-done" : (isErr ? "is-err" : (isRun ? "is-run" : "")));
     const pillTag = isDone ? "DONE" : (t.status === "失败" ? "FAIL" : (t.status === "已取消" ? "VOID" : "RUN"));
     row.querySelector(".task-pill").textContent = pillTag;
@@ -1296,64 +1481,78 @@
     }
   }
 
-  function renderTasks() {
-    const activeCount = state.tasks.filter(t => ["等待中", "下载中", "合并中"].includes(t.status)).length;
-    const badge = document.getElementById("taskBadge");
-    badge.style.display = activeCount > 0 ? "inline-block" : "none";
-    badge.textContent = activeCount;
-    document.getElementById("statusLeft").textContent = activeCount > 0 ? `正在下载 ${activeCount} 个任务` : "就绪";
-    const stLed = document.getElementById("statusLed");
-    if (stLed) stLed.className = "led-dot " + (activeCount > 0 ? "live" : "live");
-
-    const listEl = document.getElementById("taskList");
-    const filtered = state.tasks.filter(t => {
-      if (state.taskFilter === "active") return ["等待中", "下载中", "合并中"].includes(t.status);
-      if (state.taskFilter === "done") return t.status === "已完成";
-      if (state.taskFilter === "failed") return ["失败", "已取消"].includes(t.status);
-      return true;
-    });
-    if (!filtered.length) {
-      listEl.innerHTML = `<div class="empty-state"><svg class="empty-ico" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M20 7v17M13 18l7 7 7-7"/><rect x="6" y="27" width="28" height="6" rx="1.5"/></svg><div>当前筛选下暂无任务</div></div>`;
-      return;
+  function reconcileTaskRows() {
+    for (const [id, row] of taskRows) {
+      const t = state.tasks.get(id);
+      if (!t || !matchesTaskFilter(t)) {
+        row.remove();
+        taskRows.delete(id);
+      }
     }
 
-    // Keyed 复用行节点：下载中高频刷新进度时绝不销毁按钮 DOM，防止吞掉“取消/移除”点击
-    const existingById = new Map();
-    Array.from(listEl.children).forEach(el => {
-      const tid = el.dataset?.taskId;
-      if (tid) existingById.set(tid, el);
-      else el.remove();
-    });
-    const keepIds = new Set(filtered.map(t => t.task_id));
-    existingById.forEach((el, tid) => {
-      if (!keepIds.has(tid)) el.remove();
-    });
-
-    filtered.forEach((t, idx) => {
-      let row = existingById.get(t.task_id);
+    let index = 0;
+    for (const t of [...state.tasks.values()].reverse()) {
+      if (!matchesTaskFilter(t)) continue;
+      if (index === 0) taskEmptyState.remove();
+      let row = taskRows.get(t.task_id);
       if (!row) {
         row = document.createElement("div");
         row.dataset.taskId = t.task_id;
         row.innerHTML = `<div style="min-width:0"><div class="task-name"><span class="task-pill"></span><span class="task-title-txt"></span></div><div class="task-sub"></div><div class="progress-track"><div class="progress-fill" style="width:0%"></div></div></div><div class="row"></div>`;
+        taskRows.set(t.task_id, row);
+        patchTaskRow(row, t);
+      } else if (changedTaskIds.has(t.task_id)) {
+        patchTaskRow(row, t);
       }
-      patchTaskRow(row, t);
-      const currentAtIdx = listEl.children[idx];
-      if (currentAtIdx !== row) {
-        listEl.insertBefore(row, currentAtIdx || null);
+      const current = taskList.children[index++];
+      if (current !== row) taskList.insertBefore(row, current || null);
+    }
+    if (index === 0) {
+      taskEmptyState.lastElementChild.textContent = state.taskFilter === "all" ? "传输总线空闲 — 暂无下载任务" : "当前筛选下暂无任务";
+      if (!taskEmptyState.isConnected) taskList.appendChild(taskEmptyState);
+    }
+  }
+
+  function flushTaskUpdates() {
+    if (!taskPage.classList.contains("active")) return;
+    if (taskListNeedsReconcile) {
+      reconcileTaskRows();
+      taskListNeedsReconcile = false;
+    } else {
+      for (const id of changedTaskIds) {
+        const row = taskRows.get(id);
+        if (row) patchTaskRow(row, state.tasks.get(id));
       }
-    });
+    }
+    changedTaskIds.clear();
   }
 
   document.getElementById("btnRetryAllFailed").onclick = async () => { const r = await rpc("download.retry_failed"); toast(`已重试 ${r.retried} 个失败任务`); };
-  document.getElementById("btnClearFinished").onclick = async () => {
-    const finTasks = state.tasks.filter(t => ["已完成", "已取消"].includes(t.status));
-    if (!finTasks.length) return toast("暂无已结束任务");
-    const ok = await openConfirm("清理已结束列表", `仅从当前任务列表中移除 ${finTasks.length} 条已完成/已取消记录（不删除磁盘文件）`, "清理列表");
-    if (!ok) return;
-    finTasks.forEach(t => state.removedTaskIds.add(t.task_id));
-    const r = await rpc("download.clear_finished");
-    state.tasks = (r.tasks || []).filter(t => !state.removedTaskIds.has(t.task_id));
-    renderTasks();
+  document.getElementById("btnClearFinished").onclick = async (event) => {
+    const btn = event.currentTarget;
+    const finishedCount = [...state.tasks.values()].filter(t => ["已完成", "已取消"].includes(t.status)).length;
+    if (!finishedCount) return toast("暂无已结束任务");
+    const ok = await openConfirm("清理已结束列表", `仅从当前任务列表中移除 ${finishedCount} 条已完成/已取消记录（不删除磁盘文件）`, "清理列表");
+    if (!ok || pendingTaskClear) return;
+    btn.disabled = true;
+    const before = [...state.tasks.keys()];
+    const snapshotVersion = taskSnapshotVersion;
+    const updates = new Map();
+    pendingTaskClear = updates;
+    try {
+      const { tasks } = await rpc("download.clear_finished");
+      const remaining = new Set(tasks.map(t => t.task_id));
+      for (const id of before) {
+        if (!remaining.has(id)) state.removedTaskIds.add(id);
+      }
+      const snapshot = snapshotVersion === taskSnapshotVersion ? tasks : [...state.tasks.values()].reverse();
+      replaceTasks(snapshot, updates);
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      pendingTaskClear = null;
+      btn.disabled = false;
+    }
   };
   document.getElementById("btnOpenDlDir").onclick = () => rpc("system.open", { target: state.config.download_path });
 
@@ -1509,9 +1708,50 @@
     }
   }
 
+  let playingVideo = null;
+  let videoProgressSave = Promise.resolve();
+
+  function saveVideoProgress(force = false, ended = false) {
+    const playback = playingVideo;
+    if (!playback || (!ended && vidEl.readyState < 1)) return;
+    const now = performance.now();
+    if (!force && (vidEl.paused || now - playback.savedAt < 10_000)) return;
+    const position = ended || vidEl.ended ? 0 : Math.round((vidEl.currentTime || 0) * 1000);
+    const duration = Number.isFinite(vidEl.duration) ? Math.round(vidEl.duration * 1000) : 0;
+    if (playback.lastSave?.position_ms === position && playback.lastSave.duration_ms === duration) return;
+    const { entry } = playback.item;
+    const currentEntry = videoItemsByPath.get(entry.path)?.entry || entry;
+    entry.position_ms = currentEntry.position_ms = position;
+    if (duration > 0) entry.duration_ms = currentEntry.duration_ms = duration;
+    const progress = { path: entry.path, position_ms: position, duration_ms: duration };
+    playback.savedAt = now;
+    playback.lastSave = progress;
+    // 等前一次的落盘回执，避免较早的进度覆盖完播写入的 0。
+    videoProgressSave = videoProgressSave.then(() => rpc("library.videos.progress", progress)).catch(() => {
+      if (playback.lastSave === progress) playback.lastSave = null;
+    });
+  }
+
+  vidEl.ontimeupdate = () => {
+    syncPlayerUi();
+    saveVideoProgress();
+  };
+  vidEl.onplay = syncPlayerUi;
+  vidEl.onpause = () => {
+    syncPlayerUi();
+    if (vidEl.paused) saveVideoProgress(true);
+  };
+  vidEl.onloadedmetadata = syncPlayerUi;
+  vidEl.onended = () => {
+    syncPlayerUi();
+    saveVideoProgress(true, true);
+  };
+
   function playVideoAt(idx, forceRestart = false) {
     const item = state.filteredVideos[idx];
     if (!item || !item.exists) return toast("源文件不存在");
+    saveVideoProgress(true);
+    playingVideo = { item, savedAt: performance.now(), lastSave: null };
     state.playingIdx = idx;
     document.getElementById("videoPlayerPanel").style.display = "block";
     document.getElementById("playingTitle").textContent = item.entry.title || "视频";
@@ -1537,24 +1777,6 @@
       resumeBanner.style.display = "none";
     }
 
-    vidEl.ontimeupdate = () => {
-      syncPlayerUi();
-      if (vidEl._saveTick && Date.now() - vidEl._saveTick < 3000) return;
-      vidEl._saveTick = Date.now();
-      const posNow = Math.round((vidEl.currentTime || 0) * 1000);
-      const durNow = Math.round((vidEl.duration || 0) * 1000);
-      item.entry.position_ms = posNow;
-      if (durNow > 0) item.entry.duration_ms = durNow;
-      rpc("library.videos.progress", { path: item.entry.path, position_ms: posNow, duration_ms: durNow }).catch(() => {});
-    };
-    vidEl.onplay = syncPlayerUi;
-    vidEl.onpause = syncPlayerUi;
-    vidEl.onloadedmetadata = syncPlayerUi;
-    vidEl.onended = () => {
-      item.entry.position_ms = 0;
-      rpc("library.videos.progress", { path: item.entry.path, position_ms: 0, duration_ms: Math.round((vidEl.duration || 0) * 1000) }).catch(() => {});
-      syncPlayerUi();
-    };
     vidEl.play().catch(() => {});
     syncPlayerUi();
   }
@@ -1621,6 +1843,64 @@
     ["Esc", "退出全屏或关闭播放器"]
   ]);
 
+  let videoItemsByPath = new Map();
+  let videoLibraryLoadRequest = 0;
+  const videoCoverTargets = new Map();
+  const visibleVideoCovers = new Set();
+  const videoCoverInFlight = new Set();
+  const videoCoverObserver = new IntersectionObserver(entries => {
+    for (const { target, isIntersecting, intersectionRatio } of entries) {
+      const path = target.dataset.coverPath;
+      if (videoCoverTargets.get(path) !== target) continue;
+      if (isIntersecting && intersectionRatio > 0) visibleVideoCovers.add(path);
+      else visibleVideoCovers.delete(path);
+    }
+    loadVisibleVideoCovers();
+  }, { threshold: 0.01 });
+
+  function loadVisibleVideoCovers() {
+    if (!document.getElementById("page-videos").classList.contains("active")) return;
+    for (const path of visibleVideoCovers) {
+      if (videoCoverInFlight.size >= 2) return;
+      if (videoCoverInFlight.has(path)) continue;
+      visibleVideoCovers.delete(path);
+      videoCoverInFlight.add(path);
+      fetchVideoCover(path);
+    }
+  }
+
+  async function fetchVideoCover(path) {
+    let url = "";
+    try {
+      const result = await rpc("library.videos.cover", { path });
+      url = result.cover_url || "";
+    } catch {
+      // 保留占位，重新加载视频库后可按需再试。
+    }
+    const item = videoItemsByPath.get(path);
+    if (item?.needs_cover && !item.cover_url) {
+      item.needs_cover = false;
+      item.cover_url = url;
+    }
+    const placeholder = videoCoverTargets.get(path);
+    if (placeholder) {
+      videoCoverObserver.unobserve(placeholder);
+      videoCoverTargets.delete(path);
+      visibleVideoCovers.delete(path);
+      if (item?.cover_url) {
+        const img = document.createElement("img");
+        img.className = "media-thumb";
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.alt = "";
+        img.src = item.cover_url;
+        placeholder.replaceWith(img);
+      }
+    }
+    videoCoverInFlight.delete(path);
+    loadVisibleVideoCovers();
+  }
+
   function filterAndSortVideos() {
     const q = (document.getElementById("videoSearchInput").value || "").trim().toLowerCase();
     const sortBy = document.getElementById("videoSortSelect").value;
@@ -1639,6 +1919,10 @@
     });
     state.filteredVideos = items;
     const grid = document.getElementById("videoGrid");
+    videoCoverObserver.disconnect();
+    videoCoverObserver.takeRecords();
+    videoCoverTargets.clear();
+    visibleVideoCovers.clear();
     if (!items.length) {
       grid.innerHTML = `<div class="empty-state">${state.videoItems.length ? "没有匹配搜索词的视频" : "暂无入库视频，点击上方「添加视频」或拖入视频文件"}</div>`;
       return;
@@ -1649,7 +1933,7 @@
       const card = document.createElement("div");
       card.className = "media-card";
       const thumbHtml = item.cover_url
-        ? `<img class="media-thumb" src="${item.cover_url}" />`
+        ? `<img class="media-thumb" loading="lazy" decoding="async" alt="" src="${item.cover_url}" />`
         : `<div class="media-thumb-empty"><svg viewBox="0 0 36 36" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="4" y="7" width="28" height="22" rx="2"/><polygon points="15,13 24,18 15,23" fill="currentColor" fill-opacity="0.25"/></svg></div>`;
       card.innerHTML = `<div class="media-thumb-wrap">${thumbHtml}${pct > 0 ? `<div class="card-progress-track"><div class="card-progress-fill" style="width:${pct}%"></div></div>` : ""}</div><div class="media-card-body"><div class="media-card-title"></div><div class="media-card-meta"></div><div class="row-wrap"><button class="btn btn-sm btn-restart" title="从头播放">重头播</button><button class="btn btn-sm btn-star ${item.entry.favorite ? "fav" : ""}">${item.entry.favorite ? "★" : "☆"}</button><button class="btn btn-sm btn-dir">目录</button><button class="btn btn-sm btn-del btn-danger">删除</button></div></div>`;
       card.querySelector(".media-card-title").textContent = item.entry.title || "视频";
@@ -1666,16 +1950,27 @@
       card.querySelector(".btn-dir").onclick = () => rpc("system.open", { target: item.entry.path, select: true });
       card.querySelector(".btn-del").onclick = () => openDeleteVideoPrompt(item);
       grid.appendChild(card);
+      if (item.exists && item.needs_cover && !item.cover_url && item.entry.path) {
+        const placeholder = card.querySelector(".media-thumb-empty");
+        placeholder.dataset.coverPath = item.entry.path;
+        videoCoverTargets.set(item.entry.path, placeholder);
+        videoCoverObserver.observe(placeholder);
+      }
     });
   }
 
   async function loadVideoLibrary() {
+    const request = ++videoLibraryLoadRequest;
     try {
       const res = await rpc("library.videos.load");
+      if (request !== videoLibraryLoadRequest) return;
       state.videoItems = res.items || [];
+      videoItemsByPath = new Map(state.videoItems.map(item => [item.entry.path, item]));
       document.getElementById("videoLibStatus").textContent = `共 ${state.videoItems.length} 个视频 · 支持拖放视频或文件夹`;
       filterAndSortVideos();
-    } catch (e) { toast(e.message); }
+    } catch (e) {
+      if (request === videoLibraryLoadRequest) toast(e.message);
+    }
   }
 
   document.getElementById("videoSearchInput").oninput = filterAndSortVideos;
@@ -1727,9 +2022,11 @@
   });
 
   function releaseLocalPlayerIfPlaying(targetPath) {
-    const cur = state.playingIdx >= 0 ? state.filteredVideos[state.playingIdx] : null;
+    const cur = playingVideo?.item;
     if (!cur || (targetPath && cur.entry.path !== targetPath)) return false;
     if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+    saveVideoProgress(true);
+    playingVideo = null;
     vidEl.pause();
     vidEl.removeAttribute("src");
     vidEl.load();
@@ -1945,7 +2242,7 @@
       const card = document.createElement("div");
       card.className = "media-card";
       const thumbHtml = cover_url
-        ? `<img class="media-thumb" src="${cover_url}" />`
+        ? `<img class="media-thumb" loading="lazy" decoding="async" alt="" src="${cover_url}" />`
         : `<div class="media-thumb-empty"><svg viewBox="0 0 36 36" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M6 8h10a2.5 2.5 0 012.5 2.5v17.5a2 2 0 00-2-2H6V8zM30 8H20a2.5 2.5 0 00-2.5 2.5v17.5a2 2 0 012-2H30V8z"/></svg></div>`;
       card.innerHTML = `<div class="media-thumb-wrap">${thumbHtml}<div class="card-progress-track"><div class="card-progress-fill" style="width:${pct}%"></div></div></div><div class="media-card-body"><div class="media-card-title"></div><div class="media-card-meta"></div><div class="row-wrap"><button class="btn btn-sm btn-star ${book.favorite ? "fav" : ""}">${book.favorite ? "★" : "☆"}</button><button class="btn btn-sm btn-dir">目录</button><button class="btn btn-sm btn-del btn-danger">移出</button></div></div>`;
       card.querySelector(".media-card-title").textContent = book.title || "漫画";
@@ -2231,7 +2528,7 @@
     document.getElementById("webpProgressText").textContent = "启动 WebP 引擎...";
     document.getElementById("webpResults").style.display = "none";
     try {
-      const r = await rpc("tools.start", {
+      await startToolJob({
         tool: "webp_convert",
         sources: state.webpQueue,
         merge: document.getElementById("webpMode").value === "merge",
@@ -2241,7 +2538,6 @@
         out_dir: document.getElementById("webpOutDir").value,
         overwrite: document.getElementById("chkWebpOverwrite").checked
       });
-      state.activeJobs.webp = r.job_id;
     } catch (e) {
       document.getElementById("btnWebpRun").disabled = false;
       document.getElementById("btnWebpCancel").style.display = "none";
@@ -2270,7 +2566,7 @@
     document.getElementById("gifProgressText").textContent = "启动 GIF 调色板编码...";
     document.getElementById("gifResults").style.display = "none";
     try {
-      const r = await rpc("tools.start", {
+      await startToolJob({
         tool: "mp4_to_gif",
         sources: state.gifQueue,
         fps: Number(document.getElementById("gifFps").value),
@@ -2283,7 +2579,6 @@
         overwrite: document.getElementById("chkGifOverwrite").checked,
         out_dir: document.getElementById("gifOutDir").value
       });
-      state.activeJobs.gif = r.job_id;
     } catch (e) {
       document.getElementById("btnGifRun").disabled = false;
       document.getElementById("btnGifCancel").style.display = "none";
@@ -2610,7 +2905,7 @@
     document.getElementById("frmProgressFill").style.width = "0%";
     document.getElementById("frmProgressText").textContent = "开始精确导帧...";
     try {
-      const r = await rpc("tools.start", {
+      await startToolJob({
         tool: "raw_frames",
         input,
         out_dir: document.getElementById("frmOutDir").value.trim(),
@@ -2619,7 +2914,6 @@
         format: document.getElementById("frmFmt").value,
         compression_level: Number(document.getElementById("frmLevel").value) || 1
       });
-      state.activeJobs.frames = r.job_id;
     } catch (e) {
       document.getElementById("btnFrmExport").disabled = false;
       document.getElementById("btnFrmCancel").style.display = "none";
@@ -2695,9 +2989,35 @@
     }
   }
 
+  const toolJobSlots = new Map([
+    ["webp_convert", "webp"], ["mp4_to_gif", "gif"],
+    ["raw_frames", "frames"], ["download_ffmpeg", "ffmpeg"]
+  ]);
+  const startingToolJobs = new Map();
+
+  async function startToolJob(params) {
+    const slot = toolJobSlots.get(params.tool);
+    const earlyDone = new Map();
+    startingToolJobs.set(params.tool, earlyDone);
+    try {
+      const { job_id } = await rpc("tools.start", params);
+      state.activeJobs[slot] = job_id;
+      const terminal = earlyDone.get(job_id);
+      if (terminal) onToolDoneEvent(terminal);
+    } finally {
+      startingToolJobs.delete(params.tool);
+    }
+  }
+
   function onToolDoneEvent(ev) {
+    const slot = toolJobSlots.get(ev.tool);
+    if (!slot || !ev.job_id) return;
+    if (state.activeJobs[slot] !== ev.job_id) {
+      startingToolJobs.get(ev.tool)?.set(ev.job_id, ev);
+      return;
+    }
+    state.activeJobs[slot] = "";
     if (ev.tool === "webp_convert") {
-      state.activeJobs.webp = "";
       document.getElementById("btnWebpRun").disabled = false;
       document.getElementById("btnWebpCancel").style.display = "none";
       if (!ev.ok) {
@@ -2711,7 +3031,6 @@
         toast("WebP 转 MP4 完成");
       }
     } else if (ev.tool === "mp4_to_gif") {
-      state.activeJobs.gif = "";
       document.getElementById("btnGifRun").disabled = false;
       document.getElementById("btnGifCancel").style.display = "none";
       if (!ev.ok) {
@@ -2725,7 +3044,6 @@
         toast("MP4 转 GIF 完成");
       }
     } else if (ev.tool === "raw_frames") {
-      state.activeJobs.frames = "";
       document.getElementById("btnFrmExport").disabled = false;
       document.getElementById("btnFrmCancel").style.display = "none";
       if (!ev.ok) {
@@ -2739,7 +3057,6 @@
         openFrameSequencePlayer(ev.data);
       }
     } else if (ev.tool === "download_ffmpeg") {
-      state.activeJobs.ffmpeg = "";
       document.getElementById("btnDownloadFfmpeg").disabled = false;
       document.getElementById("btnCancelFfmpeg").style.display = "none";
       const wrap = document.getElementById("ffmpegProgressWrap");
@@ -2908,7 +3225,8 @@
     document.getElementById("aboutLogDesc").textContent = state.logPath ? `${state.logPath}（解析与下载的关键节点都在这里）` : "日志目录可用";
   }
 
-  async function persistSettings(silent = false) {
+  let settingsSave = Promise.resolve();
+  function persistSettings(silent = false) {
     const next = {
       ...state.config,
       theme: document.getElementById("cfgTheme").value,
@@ -2926,18 +3244,19 @@
       proxy_mode: document.getElementById("cfgProxyMode").value,
       proxy_value: document.getElementById("cfgProxyVal").value.trim(),
     };
-    try {
+    settingsSave = settingsSave.then(async () => {
       const r = await rpc("settings.update", { config: next });
       state.config = r.config;
       if (r.system_theme) state.systemTheme = r.system_theme;
       if (r.resolved_theme) state.resolvedTheme = r.resolved_theme;
       state.accounts = r.accounts || state.accounts;
-      state.proxyDesc = r.proxy_desc || state.proxyDesc;
+      ignoreStartupProxyReady = true;
+      applyProxyDescription(r.proxy_desc);
       applyVisualConfig(state.config);
-      document.getElementById("proxyDescLabel").textContent = r.proxy_desc;
       renderAccounts();
       if (!silent) toast("设置已保存并立即生效");
-    } catch (e) { toast(e.message); }
+    }).catch(e => toast(e.message));
+    return settingsSave;
   }
 
   // 即时保存绑定
@@ -2949,12 +3268,22 @@
     const r = await rpc("system.pick_folder", { initial: document.getElementById("cfgDownloadPath").value });
     if (r.path) { document.getElementById("cfgDownloadPath").value = r.path; await persistSettings(false); }
   };
-  document.getElementById("btnReprobeProxy").onclick = async () => {
-    const r = await rpc("settings.probe_proxy");
-    state.proxyDesc = r.proxy_desc || "";
-    document.getElementById("proxyDescLabel").textContent = r.proxy_desc;
-    updateRailTelemetry();
-    toast("代理探活完成");
+  document.getElementById("btnReprobeProxy").onclick = async (event) => {
+    const btn = event.currentTarget;
+    btn.disabled = true;
+    const saved = settingsSave;
+    try {
+      await saved;
+      const r = await rpc("settings.probe_proxy");
+      if (saved !== settingsSave) return;
+      ignoreStartupProxyReady = true;
+      applyProxyDescription(r.proxy_desc);
+      toast("代理探活完成");
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      btn.disabled = false;
+    }
   };
   document.getElementById("btnDownloadFfmpeg").onclick = async () => {
     const dlBtn = document.getElementById("btnDownloadFfmpeg");
@@ -2970,8 +3299,7 @@
     txt.textContent = "正在启动下载任务...";
     document.getElementById("ffmpegPathDesc").textContent = "正在后台下载并解压 ffmpeg 组件...";
     try {
-      const r = await rpc("tools.start", { tool: "download_ffmpeg" });
-      state.activeJobs.ffmpeg = r.job_id;
+      await startToolJob({ tool: "download_ffmpeg" });
       await pollLogs();
       syncLogPollingTimer();
     } catch (err) {
@@ -3021,15 +3349,24 @@
   // ==================== 启动初始化 ====================
   initAccentSwatches();
   // ==================== 解析内核热更新 ====================
+  let coreStatusRequest = null;
+  let coreStatusLoaded = false;
   async function refreshCoreStatus() {
     const el = document.getElementById("coreVerDesc");
-    if (!el) return;
+    el.textContent = "检测中...";
+    coreStatusLoaded = false;
+    const request = rpc("core.status");
+    coreStatusRequest = request;
     try {
-      const s = await rpc("core.status");
+      const s = await request;
+      if (coreStatusRequest !== request) return;
       const parts = (s.packages || []).map(p => `${p.name} ${p.installed || "未安装"}`);
       el.textContent = `Python ${s.python} · ${parts.join(" · ")}${s.override_exists ? "（已启用覆盖版本）" : ""}`;
+      coreStatusLoaded = true;
     } catch (e) {
-      el.textContent = "读取失败：" + (e.message || e);
+      if (coreStatusRequest === request) el.textContent = "读取失败：" + (e.message || e);
+    } finally {
+      if (coreStatusRequest === request) coreStatusRequest = null;
     }
   }
 
@@ -3099,25 +3436,38 @@
     }
   };
 
+  function updateBootTime(result) {
+    if (Number.isFinite(result?.boot_ms)) {
+      document.getElementById("bootPill").textContent = `BOOT ${result.boot_ms} ms`;
+    }
+  }
+
+  const initialProxyRevision = proxyDescRevision;
   rpc("app.init").then(data => {
-    refreshCoreStatus();
-    state.version = data.version || "2.1.1";
+    state.version = data.version || "2.2.0";
+    const aboutVersion = document.getElementById("aboutVersionLabel");
+    if (aboutVersion) aboutVersion.textContent = `视频下载器 v${state.version}`;
+    const statusVersion = document.getElementById("statusRight");
+    if (statusVersion) statusVersion.textContent = `v${state.version}`;
     state.config = data.config || {};
     state.systemTheme = data.system_theme || "dark";
     state.resolvedTheme = data.resolved_theme || "dark";
     state.accounts = data.accounts || {};
-    state.tasks = data.tasks || [];
+    if (taskSnapshotVersion === 0 && Array.isArray(data.tasks)) replaceTasks(data.tasks, state.tasks);
     state.logPath = data.log_path || "";
     state.logDir = data.log_dir || "";
     state.sidecarReady = !!data.sidecar_ready;
-    state.ffmpegPath = data.ffmpeg_path || "";
-    state.proxyDesc = data.proxy_desc || "";
-    document.getElementById("bootPill").textContent = `BOOT ${data.boot_ms} ms`;
+    state.ffmpegPath = state.ffmpegPath || data.ffmpeg_path || "";
+    if (initialProxyRevision === proxyDescRevision) applyProxyDescription(data.proxy_desc);
+    updateBootTime(data);
     applyVisualConfig(state.config);
-    fillSettingsForm(state.config, data.proxy_desc, data.ffmpeg_path);
+    fillSettingsForm(state.config, state.proxyDesc, state.ffmpegPath);
     renderAccounts();
-    renderTasks();
+    flushTaskUpdates();
     applyVideoLoopUi();
     pollLogs();
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => rpc("app.ready").then(updateBootTime).catch(() => {}));
+    });
   }).catch(e => toast("初始化失败: " + e.message));
 })();

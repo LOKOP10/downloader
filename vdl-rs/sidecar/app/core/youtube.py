@@ -56,19 +56,9 @@ def _node_path() -> str:
                 cand = os.path.join(root, rel)
                 if os.path.isfile(cand):
                     return cand
-    # 2) 开发期：Playwright 自带的 node（版本新，EJS 要求 ≥ 20）
     try:
-        import playwright
-        cand = os.path.join(os.path.dirname(playwright.__file__),
-                            "driver", "node.exe")
-        if os.path.isfile(cand):
-            return cand
-    except Exception:  # noqa: BLE001 - 没装 playwright 就走下一层
-        pass
-    # 3) 复用小红书签名那套定位（exe 同目录 / 项目根 / 系统 PATH）
-    try:
-        from .xhsapi._node import get_node_cmd
-        return get_node_cmd()
+        from .xhsapi._node import find_playwright_node, get_node_cmd
+        return find_playwright_node() or get_node_cmd()
     except Exception:  # noqa: BLE001 - 找不到就不传 runtime，由 yt-dlp 自行降级
         return ""
 

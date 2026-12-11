@@ -1,10 +1,11 @@
 //! Instagram / 小红书 / Hanime1 / YouTube / 禁漫 原生快路径与识别规则。
 use crate::douyin::find_key_recursive;
+use crate::{check_cloudflare_page, check_http_block, ParseBlockReason};
 use regex::Regex;
 use serde_json::Value;
 use std::time::Duration;
 use url::Url;
-use vdl_core::domain::{DEFAULT_USER_AGENT, MOBILE_USER_AGENT};
+use vdl_core::domain::{host_is, platform_of_host, Platform, DEFAULT_USER_AGENT, MOBILE_USER_AGENT};
 use vdl_core::http_pool::HttpPool;
 use vdl_core::models::{clean_cookie, VideoInfo};
 
@@ -17,7 +18,7 @@ pub fn html_unescape(raw: &str) -> String {
         .replace("&#x27;", "'")
 }
 
-/// Hanime1 ID 提取与原生页面解析（如遇 Cloudflare 拦截则由调度层回退到 Sidecar）。
+/// Hanime1 ID 提取与原生页面解析。
 pub fn hanime1_video_id(text: &str) -> String {
     let raw = text.trim();
     if let Some(cap) = Regex::new(r"(?i)/watch\?v=([A-Za-z0-9_\-]+)").unwrap().captures(raw) {
@@ -45,10 +46,13 @@ pub async fn parse_hanime1_fast(pool: &HttpPool, text: &str) -> Result<VideoInfo
         .send()
         .await
         .map_err(|e| format!("Hanime1 请求被断开（可能需要浏览器 TLS 指纹）: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Hanime1 返回 HTTP {}", resp.status().as_u16()));
-    }
+    check_http_block(&resp, Platform::Hanime1)?;
+    let status = resp.status();
     let html = resp.text().await.map_err(|e| e.to_string())?;
+    check_cloudflare_page(&html, Platform::Hanime1)?;
+    if !status.is_success() {
+        return Err(format!("Hanime1 返回 HTTP {}", status.as_u16()));
+    }
     let tag_re = Regex::new(r"(?i)<source\b[^>]*>").unwrap();
     let src_re = Regex::new(r#"(?i)src="([^"]+)""#).unwrap();
     let size_re = Regex::new(r#"(?i)size="(\d+)""#).unwrap();
@@ -118,6 +122,22 @@ pub fn try_parse_jm(text: &str) -> Option<(&'static str, String)> {
     None
 }
 
+fn check_instagram_landing(url: &Url) -> Result<(), String> {
+    if !host_is(url.host_str().unwrap_or_default(), "instagram.com") {
+        return Ok(());
+    }
+    let path = url.path().trim_end_matches('/');
+    if path == "/accounts/login" {
+        return Err(ParseBlockReason::LoginRequired.error("Instagram 要求登录"));
+    }
+    if matches!(path, "/challenge" | "/checkpoint" | "/accounts/suspended")
+        || path.starts_with("/challenge/")
+    {
+        return Err(ParseBlockReason::VerificationRequired.error("Instagram 要求安全验证"));
+    }
+    Ok(())
+}
+
 /// Instagram shortcode 快路径（Embed JSON / Meta）。
 pub async fn parse_instagram_fast(
     pool: &HttpPool,
@@ -140,7 +160,10 @@ pub async fn parse_instagram_fast(
         req = req.header("Cookie", &ck);
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
+    check_http_block(&resp, Platform::Instagram)?;
+    check_instagram_landing(resp.url())?;
     let html = resp.text().await.map_err(|e| e.to_string())?;
+    check_cloudflare_page(&html, Platform::Instagram)?;
 
     if let Some(cap) = Regex::new(r#""video_url"\s*:\s*"([^"]+)""#).unwrap().captures(&html) {
         let vurl = cap[1]
@@ -179,13 +202,41 @@ pub async fn parse_xiaohongshu_fast(
         req = req.header("Cookie", ck);
     }
     let resp = req.send().await.map_err(|e| e.to_string())?;
-    let final_url = resp.url().to_string();
+    check_http_block(&resp, Platform::Xiaohongshu)?;
+    let final_url = resp.url().clone();
+    let html = resp.text().await.map_err(|e| e.to_string())?;
+    check_cloudflare_page(&html, Platform::Xiaohongshu)?;
+
+    // 部分小红书限制落地页仍携带完整笔记数据，先使用本次响应中的可用 SSR。
+    let parsed = parse_xiaohongshu_page(&final_url, &html);
+    if parsed.is_err() {
+        check_xiaohongshu_landing(&final_url)?;
+    }
+    parsed
+}
+
+fn check_xiaohongshu_landing(url: &Url) -> Result<(), String> {
+    if platform_of_host(url.as_str()) != Some(Platform::Xiaohongshu) {
+        return Ok(());
+    }
+    let path = url.path().trim_end_matches('/');
+    if path == "/website-login/error"
+        || url.query_pairs().any(|(key, value)| key == "error_code" && value == "300012")
+    {
+        return Err(ParseBlockReason::VerificationRequired.error("小红书因网络风险拒绝本次访问"));
+    }
+    if path.ends_with("/login") || path == "/website-login" {
+        return Err(ParseBlockReason::LoginRequired.error("小红书要求登录"));
+    }
+    Ok(())
+}
+
+fn parse_xiaohongshu_page(final_url: &Url, html: &str) -> Result<VideoInfo, String> {
     let note_id = Regex::new(r"([0-9a-fA-F]{24})")
         .unwrap()
-        .captures(&final_url)
+        .captures(final_url.as_str())
         .map(|c| c[1].to_string())
         .unwrap_or_else(|| "xhs_note".into());
-    let html = resp.text().await.map_err(|e| e.to_string())?;
     let marker = "window.__INITIAL_STATE__=";
     let start = html
         .find(marker)
