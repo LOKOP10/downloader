@@ -116,10 +116,9 @@ def _parse_share(text: str, ctx: SiteContext = None, **legacy) -> VideoInfo:
         kind, jmid = try_parse_jm(url)
         if jmid:
             return _parse_jmcomic(url, ctx.jm_cookie)
-        raise ParseError(
-            f"暂不支持该链接（{urllib.parse.urlparse(url).netloc}）。目前支持 "
-            "抖音 / X / Instagram / B站 / 小红书 / YouTube / Pornhub / "
-            "hanime1 / 禁漫")
+        # 都不是：交给 yt-dlp 通用兜底（覆盖上千个站点）
+        from .youtube import parse_generic
+        return parse_generic(url, ctx.yt_cookie, ctx.yt_profile_dir)
     kind, jmid = try_parse_jm(text)
     if jmid:
         return _parse_jmcomic(text, ctx.jm_cookie)

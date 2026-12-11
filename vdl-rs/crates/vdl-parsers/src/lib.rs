@@ -160,6 +160,14 @@ pub fn platform_display_label(p: Platform) -> &'static str {
     }
 }
 
+/// 未知站点是否值得交给 yt-dlp 兜底：只放行普通网页链接，直链媒体/图片直接拒绝。
+fn is_generic_fallback_candidate(url: &str) -> bool {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return false;
+    }
+    !is_direct_cdn_or_asset_url(url)
+}
+
 fn is_direct_cdn_or_asset_url(url: &str) -> bool {
     const CDN_ONLY_HOSTS: &[&str] = &[
         "douyinvod.com",
@@ -272,7 +280,42 @@ pub fn extract_sniffable_link(text: &str) -> Option<SniffedLink> {
 
 /// 解析分享文案或链接：优先走原生零进程毫秒级 Rust 快路径；遇 JS 挑战/登录风控自动落至 Sidecar。
 pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
-    let platform = detect_platform(text)?;
+    // 未内置解析器的站点不直接判死：交给 Sidecar 的 yt-dlp 通用兜底试一次。
+    let platform = match detect_platform(text) {
+        Ok(p) => p,
+        Err(detect_err) => {
+            let candidate = extract_first_url(text)
+                .filter(|u| is_generic_fallback_candidate(u));
+            let Some(_url) = candidate else {
+                return Err(detect_err);
+            };
+            vdl_core::applog::info(
+                "parse",
+                "未识别平台，交给 yt-dlp 通用兜底解析…".to_string(),
+            );
+            return match sidecar::parse_via_python_sidecar(
+                &ctx.base_dir,
+                text,
+                ctx.to_sidecar_json(),
+            )
+            .await
+            {
+                Ok(info) => {
+                    vdl_core::applog::info(
+                        "parse",
+                        format!(
+                            "yt-dlp 兜底解析成功 {}「{}」| 画质 {} 档",
+                            info.source,
+                            info.title.chars().take(40).collect::<String>(),
+                            info.quality_options.len()
+                        ),
+                    );
+                    Ok(info)
+                }
+                Err(e) => Err(format!("{detect_err}（yt-dlp 兜底也未成功：{e}）")),
+            };
+        }
+    };
     let url_opt = extract_first_url(text);
 
     // 抖音已缓存 uifid/网页签名凭证时直接走 Sidecar dyapi（纯 HTTP/2 一次性返回全量清晰度与音质信息），

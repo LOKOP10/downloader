@@ -169,23 +169,33 @@ def _label(fmt: dict) -> str:
     return label
 
 
-def _best_by_height(formats: List[dict]) -> List[dict]:
-    """同一高度只留最优一条（先帧率，再编码），按画质从高到低排序"""
+def _best_by_height(formats: List[dict], allow_unknown: bool = False) -> List[dict]:
+    """同一高度只留最优一条（先帧率，再编码），按画质从高到低排序。
+
+    allow_unknown=True 时把没有分辨率信息的档位也收进来（通用兜底常见），
+    按文件大小从大到小排在已知分辨率之后。
+    """
     best: Dict[int, dict] = {}
+    unknown: List[dict] = []
     for fmt in formats:
         height = _height(fmt)
         if height <= 0:
+            if allow_unknown:
+                unknown.append(fmt)
             continue
         cur = best.get(height)
         if cur is None or ((_fps(fmt), _codec_rank(fmt))
                            > (_fps(cur), _codec_rank(cur))):
             best[height] = fmt
-    return sorted(best.values(),
-                  key=lambda f: (_height(f), _fps(f), _codec_rank(f)),
-                  reverse=True)
+    ordered = sorted(best.values(),
+                     key=lambda f: (_height(f), _fps(f), _codec_rank(f)),
+                     reverse=True)
+    if allow_unknown:
+        ordered.extend(sorted(unknown, key=_size, reverse=True))
+    return ordered
 
 
-def select_formats(formats) -> List[dict]:
+def select_formats(formats, loose: bool = False) -> List[dict]:
     """从 yt-dlp formats 里挑出可下载档位
 
     返回 [{"label", "url", "size", "audio"}]，按画质从高到低：
@@ -205,6 +215,11 @@ def select_formats(formats) -> List[dict]:
         elif vcodec != "none" and acodec != "none":
             if ext in _VIDEO_EXTS:
                 singles.append(fmt)
+        elif vcodec == "none" and acodec == "none" and loose:
+            # 通用兜底：yt-dlp 的 generic 提取器不解析编码信息，这类条目
+            # 实际是完整音视频文件，按「一体文件」处理，否则会被全部丢弃。
+            if ext in _VIDEO_EXTS:
+                singles.append(fmt)
         elif vcodec == "none" and acodec != "none":
             if ext in _AUDIO_EXTS:
                 audios.append(fmt)
@@ -217,7 +232,7 @@ def select_formats(formats) -> List[dict]:
             "url": str(fmt["url"]),
             "size": _size(fmt) + _size(audio),
             "audio": str(audio["url"]),
-        } for fmt in _best_by_height(videos)]
+        } for fmt in _best_by_height(videos, loose)]
     if not picks:
         # 没有可配对的音轨：退回音视频一体的 mp4，避免下出无声视频
         picks = [{
@@ -225,7 +240,7 @@ def select_formats(formats) -> List[dict]:
             "url": str(fmt["url"]),
             "size": _size(fmt),
             "audio": "",
-        } for fmt in _best_by_height(singles)]
+        } for fmt in _best_by_height(singles, loose)]
     return picks
 
 
@@ -248,14 +263,14 @@ def _best_thumbnail(data: dict) -> str:
 # --------------------------------------------------------------------- #
 # 解析入口
 # --------------------------------------------------------------------- #
-def build_video_info(data: dict) -> VideoInfo:
+def build_video_info(data: dict, source: str = "youtube", loose: bool = False) -> VideoInfo:
     """把 yt-dlp 的 info dict 转成 VideoInfo（不联网，便于单测）"""
-    picks = select_formats(data.get("formats") or [])
+    picks = select_formats(data.get("formats") or [], loose)
     if not picks:
         raise ParseError("这个视频没有可直接下载的 MP4 格式"
                          "（可能只有 WebM，或需要登录/会员）")
     info = VideoInfo()
-    info.source = "youtube"
+    info.source = source
     info.aweme_id = str(data.get("id") or "")
     info.title = (data.get("title") or "").strip() or info.aweme_id
     info.author = (data.get("uploader") or data.get("channel") or "").strip()
@@ -523,3 +538,78 @@ def parse_youtube(url: str, cookie: str = "", profile_dir: str = "",
     except ParseError as e:
         _raise_with_diagnostics(
             e, ydl_logger.messages, "yt-dlp 无可用格式日志", always_friendly=False)
+
+
+_GENERIC_ASSET_EXTS = (".mp4", ".m3u8", ".flv", ".webm", ".mkv", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp3", ".m4a")
+
+
+def _looks_like_media_asset(url: str) -> bool:
+    """直链媒体文件不该送去 yt-dlp 展开（会白发一次请求）。"""
+    path = (url or "").split("?", 1)[0].split("#", 1)[0].lower()
+    return path.endswith(_GENERIC_ASSET_EXTS)
+
+
+def parse_generic(url: str, cookie: str = "", profile_dir: str = "",
+                  timeout: int = 60) -> VideoInfo:
+    """用 yt-dlp 解析任意站点（未内置解析器时的通用兜底）。
+
+    与 parse_youtube 共用 yt-dlp 选项与格式筛选，差别只有：
+    - source 记为站点域名，便于界面显示来源；
+    - 错误提示不带「YouTube」前缀，避免误导。
+    """
+    if _looks_like_media_asset(url):
+        raise ParseError("这是直接的媒体文件地址，无需解析，可直接下载")
+    _reject_unsupported(url)
+    try:
+        from yt_dlp import YoutubeDL
+        from yt_dlp.utils import DownloadError
+    except ImportError as e:
+        raise ParseError("缺少通用解析组件（yt-dlp），请安装完整版本后再试") from e
+
+    _install_player_js_disk_cache()
+    cookie_file = _prepare_cookie_file(cookie, profile_dir)
+    ydl_logger = _QuietLogger()
+    try:
+        opts = _ydl_options(timeout, cookie_file=cookie_file, logger=ydl_logger)
+        with YoutubeDL(opts) as ydl:
+            data = ydl.extract_info(url, download=False)
+    except DownloadError as e:
+        hint = _friendly_error(e, ydl_logger.messages).replace("YouTube", "目标站点")
+        raise ParseError(hint) from e
+    except Exception as e:  # noqa: BLE001 - yt-dlp 内部异常类型很杂
+        raise ParseError(f"解析失败：{e}") from e
+    finally:
+        if cookie_file and os.path.isfile(cookie_file):
+            try:
+                os.remove(cookie_file)
+            except OSError:
+                pass
+
+    if not isinstance(data, dict):
+        raise ParseError("没有返回视频信息，请确认链接有效")
+    if data.get("_type") == "playlist":
+        # 通用兜底常遇到「一个网页里多个视频」：取第一个，而不是直接判失败
+        entries = [e for e in (data.get("entries") or []) if isinstance(e, dict)]
+        if not entries:
+            raise ParseError("这是空列表或频道链接，没有可下载的视频")
+        first = entries[0]
+        if not first.get("formats"):
+            target = first.get("webpage_url") or first.get("url") or ""
+            if target:
+                try:
+                    with YoutubeDL(opts) as ydl2:
+                        detail = ydl2.extract_info(target, download=False)
+                    if isinstance(detail, dict) and detail.get("_type") != "playlist":
+                        first = detail
+                except Exception:  # noqa: BLE001 - 展开失败就退回条目本身
+                    pass
+        data = first
+    if data.get("is_live"):
+        raise ParseError("暂不支持直播，请换成普通视频链接")
+
+    host = ""
+    try:
+        host = (url.split("://", 1)[-1].split("/", 1)[0] or "").lower()
+    except Exception:  # noqa: BLE001
+        host = ""
+    return build_video_info(data, source=host or "generic", loose=True)
