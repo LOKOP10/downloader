@@ -54,7 +54,9 @@ struct ProxyState {
 }
 
 const SYSTEM_TTL: Duration = Duration::from_secs(30);
-const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+// 探活是 TCP 握手，400ms 在系统繁忙或代理节点切换时很容易超时，
+// 一旦误判就会让整个请求退回直连（YouTube 这类站必挂），故放宽到 1.5s。
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 impl Default for ProxyManager {
     fn default() -> Self {
@@ -92,9 +94,9 @@ impl ProxyManager {
         self.inner.write().expect("proxy lock poisoned").cache = None;
     }
 
-    /// 返回当前生效的代理 URL（例如 `http://127.0.0.1:7897`），直连或不可达返回 `None`。
+    /// 返回当前生效的代理 URL（例如 `http://127.0.0.1:7897`），本地回环或 PCDN 直连节点返回 `None`。
     pub fn active_proxy_for(&self, target_url: &str) -> Option<String> {
-        if is_loopback(target_url) {
+        if is_loopback(target_url) || is_pcdn_url(target_url) {
             return None;
         }
         self.active_proxy()
@@ -116,18 +118,29 @@ impl ProxyManager {
                 }
             }
             ProxyMode::System => {
-                if let Some(c) = cached {
+                if let Some(c) = cached.as_ref() {
                     if c.checked_at.elapsed() < SYSTEM_TTL {
-                        return c.url;
+                        return c.url.clone();
                     }
                 }
-                let probed = read_windows_system_proxy().filter(|u| probe_reachable(u));
+                let registered = read_windows_system_proxy();
+                let probed = registered.clone().filter(|u| probe_reachable(u));
+                // 关键：探活失败时绝不立刻退回直连。
+                // 优先级：探测成功 > 上次成功的代理 > 注册表里登记的值 > 直连。
+                // 否则一次握手抖动（Clash 切节点、系统忙）就会让 YouTube 这类请求走直连而必挂。
+                let effective = match probed {
+                    Some(u) => Some(u),
+                    None => cached
+                        .as_ref()
+                        .and_then(|c| c.url.clone())
+                        .or(registered),
+                };
                 let mut g = self.inner.write().expect("proxy lock poisoned");
                 g.cache = Some(SystemCache {
-                    url: probed.clone(),
+                    url: effective.clone(),
                     checked_at: Instant::now(),
                 });
-                probed
+                effective
             }
         }
     }
@@ -202,6 +215,30 @@ pub fn is_loopback(raw_url: &str) -> bool {
         || host == "[::1]"
         || host == "0.0.0.0"
         || host.starts_with("127.")
+}
+
+/// 识别 B 站等国内家宽 PCDN / MCDN 边缘节点：这类节点经由系统本地代理往往直接超时，强制走直连。
+pub fn is_pcdn_url(raw_url: &str) -> bool {
+    let host = crate::domain::host_of(raw_url);
+    if host.contains(".mcdn.")
+        || ((host.starts_with("cn-") || host.starts_with("mcdn-")) && host.contains("bilivideo"))
+    {
+        return true;
+    }
+    // PCDN / MCDN 节点普遍跑在 8082、4483 这类非标准端口上，官方 CDN 走 443；
+    // 显式端口不是 80/443 的一律按边缘节点处理，免得经由本地代理直接超时。
+    if let Ok(parsed) = url::Url::parse(raw_url) {
+        if matches!(parsed.port(), Some(p) if p != 80 && p != 443) {
+            return true;
+        }
+    }
+    if let Some((_, q)) = raw_url.split_once('?') {
+        let ql = q.to_ascii_lowercase();
+        if ql.contains("os=bcache") || ql.contains("os=mcdn") {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn probe_reachable(proxy_url: &str) -> bool {
@@ -292,6 +329,21 @@ mod tests {
         assert!(is_loopback("http://127.0.0.1:54321/media?id=1"));
         assert!(is_loopback("http://localhost:8080/a"));
         assert!(!is_loopback("https://www.youtube.com/watch?v=1"));
+        assert!(is_pcdn_url("https://cn-jsnj-fx-02-02.bilivideo.com/upgcxcode/a.m4s?os=bcache"));
+        assert!(is_pcdn_url("https://xy123.mcdn.bilivideo.cn/b.m4s"));
+        assert!(!is_pcdn_url("https://upos-sz-mirrorhwo1.bilivideo.com/upgcxcode/a.m4s"));
+        // 非标准端口即边缘节点：8082 / 4483 是 PCDN 常用端口
+        assert!(is_pcdn_url("https://x.bilivideo.cn:8082/b.m4s"));
+        assert!(is_pcdn_url("https://cn-jsnj-fx-02-02.bilivideo.com:4483/a.m4s"));
+        assert!(!is_pcdn_url("https://upos-sz-mirrorhwo1.bilivideo.com:443/upgcxcode/a.m4s"));
+        // 非标准端口即边缘节点：8082 / 4483 是 PCDN 常用端口
+        assert!(is_pcdn_url("https://x.bilivideo.cn:8082/b.m4s"));
+        assert!(is_pcdn_url("https://cn-jsnj-fx-02-02.bilivideo.com:4483/a.m4s"));
+        assert!(!is_pcdn_url("https://upos-sz-mirrorhwo1.bilivideo.com:443/upgcxcode/a.m4s"));
+
+        let pm = ProxyManager::new(ProxyMode::Manual, "127.0.0.1:7897");
+        assert_eq!(pm.active_proxy_for("https://www.youtube.com/watch?v=1").as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(pm.active_proxy_for("https://cn-jsnj-fx-02-02.bilivideo.com/a.m4s"), None);
     }
 
     #[test]
@@ -306,3 +358,4 @@ mod tests {
         );
     }
 }
+
