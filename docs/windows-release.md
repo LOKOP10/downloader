@@ -1,17 +1,18 @@
 # Windows 构建和分发
 
-使用 MSVC Rust 工具链与 Windows SDK。桌面程序依赖 Microsoft Edge WebView2 Runtime 和系统媒体组件。构建时将HTML、CSS、JavaScript、通信站插画、图标及版本信息内嵌进可执行文件，不需要单独复制前端目录。
+使用 MSVC Rust 工具链与 Windows SDK。桌面程序依赖 Microsoft Edge WebView2 Runtime 和系统媒体组件。构建时将 HTML、CSS、JavaScript、通信站插画、图标及版本信息内嵌进可执行文件，不需要单独复制前端目录。
 
 ## 从源码构建
 
 ```powershell
 Set-Location vdl-rs
 cargo test --locked --workspace
-cargo build --release --locked -p vdl-app -p vdl-cli
+cargo build --release --locked -p vdl-app
 cargo build --release --locked -p vdl-cli --example package_vdl
 ./target/release/vdl-app.exe --smoke-test
-./target/release/vdl-cli.exe media --help
 ```
+
+`package_vdl` 是构建时使用的打包工具。桌面便携包只分发 `vdl-app.exe` 和 `yt-dlp.exe`。命令行程序可另行编译。
 
 `--smoke-test` 检查内嵌启动资源和本地服务。要在独立数据目录中实际渲染深浅两个主题并检查批量停止，可在支持 WebView2 的 Windows 桌面会话中运行以下测试。
 
@@ -32,7 +33,7 @@ cargo test --locked -p vdl-app webview_renders_original_pages -- --ignored --tes
 
 ## 获取内核
 
-可以在应用设置页安装，也可以执行 `./target/release/vdl-cli.exe core install`。程序仅在自身目录及其 `tools` 子目录查找 Windows 独立版本，不使用系统 PATH 中的小型启动器。独立版包含上游运行所需的解释器，不需要安装系统 Python。
+可在应用设置页安装内核，或从官方发行页取得独立版本。应用在自身目录及其 `tools` 子目录查找 `yt-dlp.exe`，不使用系统 PATH 中的小型启动器。独立版包含上游运行所需的解释器，无需安装系统 Python。
 
 ## 打包
 
@@ -43,6 +44,8 @@ $sha = '4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6'
 ./target/release/examples/package_vdl.exe ./target/release ./target/release/yt-dlp.exe $sha ./dist/2.2.1/VideoDownloader-2.2.1-portable
 ```
 
-打包工具只允许 `vdl-app.exe`、`vdl-cli.exe`、`yt-dlp.exe` 三个文件进入新目录。目标已存在时拒绝覆盖。打包前后逐文件核对摘要，发布前还应在干净目录运行桌面自检与 `vdl-cli.exe core status`。
+打包工具逐文件校验摘要，目标目录已存在时拒绝覆盖。即使编译目录中还有命令行程序、配置或日志，输出也只包含桌面主程序和独立内核。
+
+将输出目录压缩为 ZIP，再解压到新的临时目录。核对文件清单后运行其中的 `vdl-app.exe --smoke-test`，确认 `ok` 与 `kernel_ready` 均为 `true`。为最终 ZIP 生成 `SHA256SUMS.txt`，两者一并发布。
 
 首次运行会在当前程序目录建立本地数据。不要分发使用过的运行目录。更新时请保留个人配置、日志与书架，按需手动迁移到新版。

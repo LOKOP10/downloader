@@ -1,4 +1,4 @@
-//! 用法见 docs/windows-release.md。只收取已知的三个可执行文件。
+//! 桌面便携版仅包含主程序和解析内核。用法见 docs/windows-release.md。
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -29,13 +29,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let kernel = PathBuf::from(&args[1]);
     let dest = PathBuf::from(&args[3]);
     let expected = args[2].to_str().ok_or("无效的 SHA256")?;
-    if !digest(&kernel)?.eq_ignore_ascii_case(expected) || kernel.metadata()?.len() < 1024 * 1024 {
+    package(&bin, &kernel, expected, &dest)
+}
+
+fn package(
+    bin: &Path,
+    kernel: &Path,
+    expected: &str,
+    dest: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !digest(kernel)?.eq_ignore_ascii_case(expected) || kernel.metadata()?.len() < 1024 * 1024 {
         return Err("内核摘要或文件大小异常".into());
     }
     let files = [
         (bin.join("vdl-app.exe"), "vdl-app.exe"),
-        (bin.join("vdl-cli.exe"), "vdl-cli.exe"),
-        (kernel, "yt-dlp.exe"),
+        (kernel.to_owned(), "yt-dlp.exe"),
     ];
     let parent = dest.parent().ok_or("无效的输出路径")?;
     fs::create_dir_all(parent)?;
@@ -60,7 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("{hash}  {name}");
         }
-        fs::rename(&staging, &dest)
+        fs::rename(&staging, dest)
     })();
     if result.is_err() {
         for (_, file) in files {
@@ -70,4 +78,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     result?;
     Ok(())
+}
+
+#[test]
+fn portable_contains_only_desktop_and_kernel() {
+    let root = env::temp_dir().join(format!("_tmp_vdl_package_{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let kernel = root.join("yt-dlp.exe");
+    fs::write(&kernel, vec![42u8; 1024 * 1024]).unwrap();
+    let sha = digest(&kernel).unwrap();
+    fs::write(root.join("vdl-app.exe"), b"desktop").unwrap();
+    fs::write(root.join("config.json"), b"{}").unwrap();
+    for case in ["without-cli", "with-cli"] {
+        if case == "with-cli" {
+            fs::write(root.join("vdl-cli.exe"), b"optional").unwrap();
+        }
+        let dest = root.join(case);
+        package(&root, &kernel, &sha, &dest).unwrap();
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 2);
+        assert_eq!(fs::read(dest.join("vdl-app.exe")).unwrap(), b"desktop");
+        assert_eq!(digest(&dest.join("yt-dlp.exe")).unwrap(), sha);
+    }
+    fs::remove_dir_all(root).unwrap();
 }

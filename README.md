@@ -2,7 +2,7 @@
 
 [下载 Windows x64 便携版 v2.2.1](https://github.com/LOKOP10/downloader/releases/download/v2.2.1/VideoDownloader-2.2.1-portable.zip) · [查看发布说明和校验值](https://github.com/LOKOP10/downloader/releases/tag/v2.2.1)
 
-解压到可写目录，双击 `vdl-app.exe`。保留同目录内的另外两个程序。首次运行前无需单独安装 Python、Node.js 或 FFmpeg。
+便携版只包含 `vdl-app.exe` 和 `yt-dlp.exe`。将两者解压到同一可写目录，双击 `vdl-app.exe`。无需另装 Python、Node.js 或 FFmpeg。
 
 ## 桌面界面
 
@@ -38,16 +38,18 @@
 ```powershell
 Set-Location vdl-rs
 cargo test --workspace --locked
-cargo build --release --locked -p vdl-app -p vdl-cli
-./target/release/vdl-cli.exe core install
+cargo build --release --locked -p vdl-app
 ./target/release/vdl-app.exe
 ```
 
-只有需要 YouTube 或通用公开页面解析时才需要内核。安装命令从官方发布获取 x64 版本，验证长度、SHA256 和版本号。也可从官方发行页获取同名独立文件。
+从源码构建后，可在「账号与设置」的「解析内核」中安装 `yt-dlp.exe`，用于 YouTube 和通用公开网页。也可以从官方发行页下载独立版本，放在主程序旁。
 
-## 命令行
+## 可选命令行工具
+
+`vdl-cli.exe` 供终端和脚本使用，默认便携包不附带。需要时在 `vdl-rs` 目录单独编译。
 
 ```powershell
+cargo build --release --locked -p vdl-cli
 ./target/release/vdl-cli.exe core status
 ./target/release/vdl-cli.exe media --help
 ./target/release/vdl-cli.exe media probe clip.mp4
