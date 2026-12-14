@@ -1,4 +1,4 @@
-//! 域名、平台识别与反钓鱼标签边界匹配（与 Python 版 `domain.py` / `http_headers.py` 对齐）。
+//! 域名、站点识别与域名边界匹配。
 use url::Url;
 
 pub const DEFAULT_USER_AGENT: &str =
@@ -311,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn referer_and_cookie_rules_match_python() {
+    fn referer_and_cookie_rules_match_expected_hosts() {
         assert_eq!(
             referer_for("https://upos-sz-mirrorcos.bilivideo.com/x.m4s"),
             "https://www.bilibili.com/"

@@ -1,4 +1,6 @@
 //! vdl-cli: 高性能原生命令行工具与千倍优化量化基准测试套件。
+mod media;
+
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -8,24 +10,16 @@ use vdl_core::domain::{extract_first_url_slice, host_is, platform_of_host};
 use vdl_core::http_pool::HttpPool;
 use vdl_core::library::natural_cmp;
 use vdl_core::models::{clean_cookie_cow, fps_in_label, DownloadedIndex};
-use vdl_core::paths::{discover_runtime_paths, RuntimePaths};
+use vdl_core::paths::discover_runtime_paths;
 use vdl_core::proxy::{ProxyManager, ProxyMode};
 
 use vdl_core::download_plan::build_download_candidates;
 use vdl_core::downloader::{DownloadManager, EnqueueRequest};
-use vdl_parsers::{parse_share, SiteContext};
-
-fn build_ctx(cfg_store: &ConfigStore, rt: &RuntimePaths) -> SiteContext {
-    SiteContext::from_config(&cfg_store.snapshot(), rt)
-}
-
-fn find_config_path() -> PathBuf {
-    discover_runtime_paths().config_path
-}
+use vdl_parsers::{parse_share, parse_share_for_download, SiteContext};
 
 fn run_bench() {
     let t0 = Instant::now();
-    let cfg = ConfigStore::load_or_default(find_config_path());
+    let cfg = ConfigStore::load_or_default(discover_runtime_paths().config_path);
     let snap = cfg.snapshot();
     let proxy = ProxyManager::new(ProxyMode::parse(&snap.proxy_mode), &snap.proxy_value);
     let _pool = HttpPool::new(proxy);
@@ -84,6 +78,21 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
 
+    if cmd == "media" {
+        if matches!(args.get(2).map(String::as_str), None | Some("help" | "--help")) {
+            println!("{}", media::HELP);
+            return;
+        }
+        match media::run(&args[2..]) {
+            Ok(data) => println!("{data}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if cmd == "bench" {
         run_bench();
         return;
@@ -97,7 +106,7 @@ async fn main() {
     let snap = cfg_store.snapshot();
     let proxy = ProxyManager::new(ProxyMode::parse(&snap.proxy_mode), &snap.proxy_value);
     let pool = HttpPool::new(proxy);
-    let ctx = build_ctx(&cfg_store, &rt_paths);
+    let ctx = SiteContext::from_config(&snap, &rt_paths);
 
     match cmd {
         "parse" => {
@@ -112,14 +121,7 @@ async fn main() {
         }
         "core" => {
             let sub = args.get(2).map(String::as_str).unwrap_or("status");
-            let hint = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let res = match sub {
-                "status" => vdl_parsers::sidecar::core_update_status(&hint).await,
-                "check" => vdl_parsers::sidecar::core_update_check(&hint).await,
-                "install" => vdl_parsers::sidecar::core_update_install(&hint).await,
-                "rollback" => vdl_parsers::sidecar::core_update_rollback(&hint).await,
-                _ => Err("用法: vdl-cli core [status|check|install|rollback]".to_string()),
-            };
+            let res = vdl_parsers::kernel_update::run(sub).await;
             match res {
                 Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
                 Err(e) => {
@@ -133,7 +135,7 @@ async fn main() {
                 eprintln!("用法: vdl-cli download <url> [output_file]");
                 std::process::exit(2);
             };
-            let info = match parse_share(&pool, input, &ctx).await {
+            let info = match parse_share_for_download(&pool, input, &ctx).await {
                 Ok(i) => i,
                 Err(e) => {
                     eprintln!("解析失败: {e}");
@@ -144,18 +146,14 @@ async fn main() {
                 .get(3)
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(&snap.download_path).join(format!("{}.mp4", info.unique_id())));
-            let mut options = info.quality_options.clone();
-            if !info.play_url.is_empty() {
-                if let Some(index) = options.iter().position(|(_, url)| url == &info.play_url) {
-                    let primary = options.remove(index);
-                    options.insert(0, primary);
-                } else {
-                    options.insert(0, (info.quality.clone(), info.play_url.clone()));
-                }
-            }
+            let options = if info.play_url.is_empty() {
+                info.quality_options.first().cloned()
+            } else {
+                Some((info.quality.clone(), info.play_url.clone()))
+            };
             let cookie = vdl_core::domain::platform_of(&info.play_url, &info.source)
                 .or_else(|| vdl_parsers::detect_platform(input).ok())
-                .map(|platform| ctx.cookie_for(platform).to_string())
+                .map(|platform| ctx.effective_cookie_for(platform))
                 .unwrap_or_default();
             let request = EnqueueRequest {
                 name: info.title.clone(),
@@ -165,10 +163,10 @@ async fn main() {
                 cover_url: info.cover_url.clone(),
                 convert_to_gif: false,
                 gif_path: None,
-                plans: build_download_candidates(&options, &info),
+                plans: build_download_candidates(options.as_slice(), &info),
             };
             let downloader = DownloadManager::new(
-                pool, rt_paths.app_base_dir, 1, snap.segment_download, snap.segment_connections,
+                pool, 1, snap.segment_download, snap.segment_connections,
             );
             let result = downloader.download_direct(request, Arc::new(AtomicBool::new(false)), |got, total, bps| {
                 eprint!("\r已下载 {got}/{total} bytes ({:.2} MB/s)   ", bps / (1024.0 * 1024.0));
@@ -188,6 +186,7 @@ async fn main() {
             println!("  vdl-cli parse <url_or_text>");
             println!("  vdl-cli download <url_or_text> [out_path]");
             println!("  vdl-cli core [status|check|install|rollback]");
+            println!("{}", media::HELP);
             println!("  vdl-cli bench");
         }
     }

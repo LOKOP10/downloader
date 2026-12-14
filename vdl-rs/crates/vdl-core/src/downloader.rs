@@ -1,14 +1,13 @@
 //! 异步任务调度管理器（多并发队列 + 候选源降级 + DASH 合并 + 实时进度广播 + 剪贴板）。
 use crate::http_pool::HttpPool;
-use crate::media_tools::{
-    find_ffmpeg, mp4_to_gif_advanced, mux_video_audio_cancellable, Mp4ToGifOptions,
-};
+use crate::media_tools::{mp4_to_gif_advanced, mux_video_audio_cancellable, Mp4ToGifOptions};
 use crate::models::{DownloadTaskInfo, TaskStatus};
 use crate::transport::{
     cleanup_temp_artifacts, download_to_file, prepare_target_path, temp_mux_path, TransportError,
     TEMP_PATH_SUFFIXES,
 };
 use futures_util::FutureExt;
+use indexmap::IndexMap;
 use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
@@ -23,9 +22,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 pub struct DownloadCandidate {
     pub video_urls: Vec<String>,
     pub audio_urls: Vec<String>,
-    /// 可选高音质伴随源（如抖音 720p `128k AAC-LC` MP4）：
-    /// 本机存在 `ffmpeg` 且抓包合并成功时执行 `-map 0:v:0 -map 1:a:0 -c copy` 无损替换音频；
-    /// 缺 `ffmpeg` 或伴随源/混流失败时安全保留原视频轨。
+    /// 可选高音质伴随源。优先通过 Rust 合流替换音轨，失败时保留原视频。
     pub audio_upgrade_urls: Vec<String>,
 }
 
@@ -83,7 +80,8 @@ impl TaskEntry {
 }
 
 struct Scheduler {
-    tasks: Vec<TaskEntry>,
+    // 按入队顺序追加，快照逆序读取，任务 ID 可直接定位。
+    tasks: IndexMap<String, TaskEntry>,
     pending: VecDeque<String>,
     reserved_paths: HashSet<PathBuf>,
     running: usize,
@@ -94,11 +92,12 @@ struct Scheduler {
 
 impl Scheduler {
     fn task_index(&self, task_id: &str) -> Option<usize> {
-        self.tasks.iter().position(|t| t.info.task_id == task_id)
+        self.tasks.get_index_of(task_id)
     }
 
     fn remove_task_at(&mut self, index: usize) {
-        for path in self.tasks.remove(index).paths {
+        let (_, task) = self.tasks.shift_remove_index(index).expect("移除的任务应存在");
+        for path in task.paths {
             self.reserved_paths.remove(&path);
         }
     }
@@ -111,7 +110,6 @@ impl Scheduler {
 #[derive(Clone)]
 pub struct DownloadManager {
     pool: HttpPool,
-    base_dir: PathBuf,
     scheduler: Arc<Mutex<Scheduler>>,
     idle: Arc<Notify>,
     segment_enabled: Arc<AtomicBool>,
@@ -123,7 +121,6 @@ pub struct DownloadManager {
 impl DownloadManager {
     pub fn new(
         pool: HttpPool,
-        base_dir: PathBuf,
         max_concurrent: usize,
         segment_enabled: bool,
         segment_connections: usize,
@@ -131,9 +128,8 @@ impl DownloadManager {
         let (tx, _) = broadcast::channel(512);
         Self {
             pool,
-            base_dir,
             scheduler: Arc::new(Mutex::new(Scheduler {
-                tasks: Vec::new(),
+                tasks: IndexMap::new(),
                 pending: VecDeque::new(),
                 reserved_paths: HashSet::new(),
                 running: 0,
@@ -173,7 +169,8 @@ impl DownloadManager {
             .lock()
             .unwrap()
             .tasks
-            .iter()
+            .values()
+            .rev()
             .filter(|t| !t.removed)
             .map(|t| t.info.clone())
             .collect()
@@ -254,7 +251,7 @@ impl DownloadManager {
         let mut state = self.scheduler.lock().unwrap();
         state.stopped = true;
         state.pending.clear();
-        for task in &mut state.tasks {
+        for task in state.tasks.values_mut().rev() {
             if !task.removed && task.cancel() {
                 let _ = self.tx.send(task.info.clone());
             }
@@ -327,6 +324,33 @@ impl DownloadManager {
         crate::applog::info("download", format!("移除任务 {task_id}"));
     }
 
+    /// 一次移除已完成和已取消的记录。运行中的取消项仍由 finish_run 释放路径。
+    pub fn clear_finished(&self) {
+        let mut removed = 0;
+        {
+            let mut state = self.scheduler.lock().unwrap();
+            let Scheduler { tasks, reserved_paths, .. } = &mut *state;
+            // pending 只包含等待项，取消时已从中移除。
+            tasks.retain(|_, task| {
+                if task.removed || !matches!(task.info.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                    return true;
+                }
+                removed += 1;
+                if task.active.is_some() {
+                    task.removed = true;
+                    return true;
+                }
+                for path in &task.paths {
+                    reserved_paths.remove(path);
+                }
+                false
+            });
+        }
+        if removed > 0 {
+            crate::applog::info("download", format!("清理已结束任务 {removed} 条"));
+        }
+    }
+
     pub fn update_external_progress(&self, task_id: &str, downloaded: u64, total: u64) {
         self.mutate_running(Some(task_id), |t| {
             t.downloaded = downloaded;
@@ -366,7 +390,7 @@ impl DownloadManager {
             state.pending.push_back(info.task_id.clone());
         }
         state.tasks.insert(
-            0,
+            info.task_id.clone(),
             TaskEntry {
                 info: info.clone(),
                 work,
@@ -584,29 +608,13 @@ impl DownloadManager {
             if has_audio && audio_cands.is_empty() {
                 continue;
             }
-            let dash_ffmpeg = if has_audio {
-                Some(find_ffmpeg(&self.base_dir).ok_or("缺少 ffmpeg.exe，无法合并 DASH 音视频轨")?)
-            } else {
-                None
-            };
             let video_cands = self.pool.health.sort_candidates(plan.video_urls.clone());
             let upgrade_cands = if has_audio || req.convert_to_gif {
                 Vec::new()
             } else {
                 self.pool.health.sort_candidates(plan.audio_upgrade_urls.clone())
             };
-            let upgrade_ffmpeg = if !upgrade_cands.is_empty() {
-                find_ffmpeg(&self.base_dir)
-            } else {
-                None
-            };
-            if !upgrade_cands.is_empty() && upgrade_ffmpeg.is_none() {
-                crate::applog::info(
-                    "download",
-                    format!("未检测到 ffmpeg.exe，跳过音质自动升级 {log_id}，将保留原视频"),
-                );
-            }
-            let use_temp_video = has_audio || upgrade_ffmpeg.is_some();
+            let use_temp_video = has_audio || !upgrade_cands.is_empty();
 
             for v_url in &video_cands {
                 if cancel.load(Ordering::Relaxed) {
@@ -667,7 +675,7 @@ impl DownloadManager {
                     }
                 };
 
-                if let Some(ffmpeg) = dash_ffmpeg.clone() {
+                if has_audio {
                     let audio_dest = append_suffix(&clean_target, ".apart");
                     if let Err(e) = self
                         .download_first_candidate(
@@ -691,7 +699,6 @@ impl DownloadManager {
                     }
                     self.mark_merging(task_id);
                     let merged = mux_atomic(
-                        ffmpeg,
                         video_dest,
                         audio_dest,
                         clean_target.clone(),
@@ -705,7 +712,7 @@ impl DownloadManager {
                     return Ok(fs::metadata(&clean_target).map_or(v_bytes, |m| m.len()));
                 }
 
-                if let Some(ffmpeg) = upgrade_ffmpeg.clone() {
+                if !upgrade_cands.is_empty() {
                     self.mark_merging(task_id);
                     let audio_dest = append_suffix(&clean_target, ".apart");
                     let upgrade = match self
@@ -721,7 +728,6 @@ impl DownloadManager {
                     {
                         Ok(()) => {
                             mux_atomic(
-                                ffmpeg,
                                 video_dest.clone(),
                                 audio_dest,
                                 clean_target.clone(),
@@ -794,16 +800,14 @@ impl DownloadManager {
                 return Err(DOWNLOAD_CANCELLED.into());
             }
             let output = req.gif_path.clone().ok_or("缺少 GIF 输出路径")?;
-            let ffmpeg = find_ffmpeg(&self.base_dir).ok_or("缺少 ffmpeg.exe")?;
             let source = source.to_owned();
             let convert_cancel = cancel.clone();
             tokio::task::spawn_blocking(move || {
                 let opts = Mp4ToGifOptions {
                     width: Some(540),
-                    overwrite: true,
                     ..Default::default()
                 };
-                mp4_to_gif_advanced(&ffmpeg, &source, &output, &opts, Some(&convert_cancel), |_, _, _| {})
+                mp4_to_gif_advanced(&source, &output, &opts, Some(&convert_cancel), |_, _, _| {})
                     .map(|_| ())
             })
             .await
@@ -825,7 +829,6 @@ impl DownloadManager {
 }
 
 async fn mux_atomic(
-    ffmpeg: PathBuf,
     v_src: PathBuf,
     a_src: PathBuf,
     dst: PathBuf,
@@ -859,7 +862,6 @@ async fn mux_atomic(
             return Err(DOWNLOAD_CANCELLED.into());
         }
         let merged = mux_video_audio_cancellable(
-            &ffmpeg,
             &guard.v_src,
             &guard.a_src,
             &guard.mux_part,
@@ -965,7 +967,6 @@ mod tests {
     fn manager(max_concurrent: usize) -> DownloadManager {
         DownloadManager::new(
             HttpPool::new(ProxyManager::new(ProxyMode::Off, "")),
-            std::env::temp_dir(),
             max_concurrent,
             false,
             1,
@@ -991,6 +992,43 @@ mod tests {
             gif_path: None,
             plans: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn clear_finished_preserves_queue_order_and_active_reservations() {
+        let manager = manager(1);
+        let failed = manager.enqueue_external("失败", "", "", |_, _| async { Err("test".into()) });
+        let done = manager.enqueue_external("完成", "", "", |_, _| async { Ok("done".into()) });
+        manager.wait_idle().await;
+        assert_eq!(task(&manager, &done.task_id).status, TaskStatus::Completed);
+
+        // 当前线程尚未让出执行权，第一项占用运行名额，其余仍在等待。
+        let dir = std::env::temp_dir().join(format!("_tmp_vdl_clear_{}", std::process::id()));
+        let active = manager.enqueue(request(dir.join("active.mp4")));
+        let cancelled = manager.enqueue(request(dir.join("cancelled.mp4")));
+        let waiting = manager.enqueue(request(dir.join("waiting.mp4")));
+        manager.cancel(&active.task_id);
+        manager.cancel(&cancelled.task_id);
+        manager.clear_finished();
+        manager.clear_finished();
+        let visible = manager.all_tasks();
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].task_id, waiting.task_id);
+        assert_eq!(visible[0].status, TaskStatus::Waiting);
+        assert_eq!(visible[1].task_id, failed.task_id);
+        assert_eq!(visible[1].status, TaskStatus::Failed);
+        assert!(!manager.retry(&active.task_id));
+
+        let blocked = manager.enqueue(request(dir.join("active.mp4")));
+        let freed = manager.enqueue(request(dir.join("cancelled.mp4")));
+        assert_ne!(blocked.save_path, active.save_path);
+        assert_eq!(freed.save_path, cancelled.save_path);
+        manager.cancel_all();
+        manager.clear_finished();
+        timeout(Duration::from_secs(5), manager.wait_idle()).await.unwrap();
+        let state = manager.scheduler.lock().unwrap();
+        assert!(state.reserved_paths.is_empty());
+        assert_eq!(state.tasks.len(), 1);
     }
 
     #[tokio::test]

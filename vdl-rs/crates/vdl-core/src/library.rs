@@ -21,7 +21,7 @@ pub fn cover_cache_file(app_base_dir: &Path, video_path: &str) -> PathBuf {
     app_base_dir.join(COVER_DIR).join(format!("{h:x}.jpg"))
 }
 
-/// 查找解析下载时与视频同目录的 `<同名>_cover.{jpg,jpeg,png}` 封面图（对齐 Python `find_downloaded_cover`）。
+/// 查找下载时与视频同目录的 `<同名>_cover.{jpg,jpeg,png}` 封面图。
 pub fn find_downloaded_cover(video_path: &Path) -> Option<PathBuf> {
     let parent = video_path.parent()?;
     let stem = video_path.file_stem()?.to_str()?;
@@ -62,13 +62,12 @@ pub fn collect_video_extras(app_base_dir: &Path, video_path: &Path, entry_cover:
 pub fn get_or_create_video_cover(
     app_base_dir: &Path,
     video_path: &Path,
-    ffmpeg: Option<&Path>,
 ) -> Option<PathBuf> {
     if let Some(cover) = existing_video_cover(app_base_dir, video_path, "") {
         return Some(cover);
     }
     let cache = cover_cache_file(app_base_dir, &video_path.to_string_lossy());
-    render_video_cover(ffmpeg?, video_path, &cache)?.publish(&cache).ok()?;
+    render_video_cover(video_path, &cache)?.publish(&cache).ok()?;
     Some(cache)
 }
 
@@ -87,11 +86,8 @@ pub fn ensure_library_video_cover(
     if let Some(cover) = existing_video_cover(app_base_dir, video, &entry.cover) {
         return Ok(Some(cover));
     }
-    let Some(ffmpeg) = crate::media_tools::find_ffmpeg(app_base_dir) else {
-        return Ok(None);
-    };
     let cache = cover_cache_file(app_base_dir, &entry.path);
-    let Some(pending) = render_video_cover(&ffmpeg, video, &cache) else {
+    let Some(pending) = render_video_cover(video, &cache) else {
         return Ok(None);
     };
 
@@ -119,10 +115,10 @@ fn existing_video_cover(app_base_dir: &Path, video: &Path, saved: &str) -> Optio
     collect_video_extras(app_base_dir, video, saved).into_iter().next()
 }
 
-fn render_video_cover(ffmpeg: &Path, video: &Path, cache: &Path) -> Option<PendingFile> {
+fn render_video_cover(video: &Path, cache: &Path) -> Option<PendingFile> {
     let (pending, file) = PendingFile::create(cache, ".jpg").ok()?;
     drop(file);
-    crate::media_tools::extract_cover_frame(ffmpeg, video, &pending.path).ok()?;
+    crate::media_tools::extract_cover_frame(video, &pending.path).ok()?;
     (fs::metadata(&pending.path).ok()?.len() > 0).then_some(pending)
 }
 
@@ -241,7 +237,7 @@ pub enum NatPart {
     Text(String),
 }
 
-/// 自然排序键（`ep2` < `ep10`，对齐 Python `natural_key`）。
+/// 自然排序键（`ep2` < `ep10`）。
 pub fn natural_key(value: &str) -> Vec<NatPart> {
     let mut parts = Vec::new();
     let mut idx = 0;
@@ -272,7 +268,7 @@ pub fn natural_key(value: &str) -> Vec<NatPart> {
     parts
 }
 
-/// 零堆分配自然排序比较器（`ep2` < `ep10`，对齐 Python `natural_key`）。
+/// 零堆分配自然排序比较器（`ep2` < `ep10`）。
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -414,13 +410,13 @@ fn walk_pages(folder: &Path, mut visit: impl FnMut(PathBuf)) -> io::Result<()> {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
                 continue;
             }
-            if meta.is_dir() {
+            if kind.is_dir() {
                 stack.push(path);
-            } else if meta.is_file() && is_page_path(&path) {
+            } else if kind.is_file() && is_page_path(&path) {
                 visit(path);
             }
         }
@@ -512,10 +508,10 @@ pub struct MangaCheckReport {
 }
 
 pub fn norm_path_key(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let mut key = path.to_string_lossy().replace('/', "\\");
+    key.truncate(key.trim_end_matches('\\').len());
+    key.make_ascii_lowercase();
+    key
 }
 
 fn root_drive_accessible(path: &Path) -> bool {
@@ -529,15 +525,35 @@ fn root_drive_accessible(path: &Path) -> bool {
     path.parent().is_some_and(|p| p.exists())
 }
 
-/// 扫描漫画书或漫画根目录下的各子文件夹为多本书（对齐 Python `manga.discover_books`）。
+/// 扫描漫画书或漫画根目录下的各子文件夹为多本书。
 pub fn discover_books(folder: &Path, library_root: bool) -> std::io::Result<Vec<(PathBuf, Vec<PathBuf>)>> {
+    discover_with(folder, library_root, |dir| {
+        let pages = scan_pages(dir)?;
+        Ok((!pages.is_empty()).then_some(pages))
+    })
+}
+
+/// 入库只需要页数，无需保留每一页的路径或排序。
+pub fn count_manga_pages(folder: &Path) -> io::Result<usize> {
+    let mut count = 0;
+    walk_pages(folder, |_| count += 1)?;
+    Ok(count)
+}
+
+pub fn discover_book_counts(folder: &Path, library_root: bool) -> io::Result<Vec<(PathBuf, usize)>> {
+    discover_with(folder, library_root, |dir| {
+        let count = count_manga_pages(dir)?;
+        Ok((count > 0).then_some(count))
+    })
+}
+
+fn discover_with<T>(
+    folder: &Path,
+    library_root: bool,
+    scan: impl Fn(&Path) -> io::Result<Option<T>>,
+) -> io::Result<Vec<(PathBuf, T)>> {
     if !library_root {
-        let pages = scan_pages(folder)?;
-        return Ok(if pages.is_empty() {
-            Vec::new()
-        } else {
-            vec![(folder.to_path_buf(), pages)]
-        });
+        return Ok(scan(folder)?.map(|pages| (folder.to_owned(), pages)).into_iter().collect());
     }
     if !folder.is_dir() {
         return Err(std::io::Error::new(
@@ -548,11 +564,8 @@ pub fn discover_books(folder: &Path, library_root: bool) -> std::io::Result<Vec<
     let mut children: Vec<PathBuf> = Vec::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        let p = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if !meta.file_type().is_symlink() && meta.is_dir() {
-                children.push(p);
-            }
+        if entry.file_type().is_ok_and(|kind| !kind.is_symlink() && kind.is_dir()) {
+            children.push(entry.path());
         }
     }
     children.sort_by(|a, b| {
@@ -562,21 +575,18 @@ pub fn discover_books(folder: &Path, library_root: bool) -> std::io::Result<Vec<
     });
     let mut out = Vec::new();
     for child in children {
-        if let Ok(pages) = scan_pages(&child) {
-            if !pages.is_empty() {
-                out.push((child, pages));
-            }
+        if let Ok(Some(pages)) = scan(&child) {
+            out.push((child, pages));
         }
     }
     Ok(out)
 }
 
-/// 检查并同步本地视频库：收新视频、清理本机已删除记录、保护离线外接盘记录、补齐封面（对齐 Python `video_interface.py`）。
+/// 同步本地视频库，新增视频、清理已删除记录、保留离线外接盘记录并补齐封面。
 pub fn check_videos_health(
     lib_path: &Path,
     app_base_dir: &Path,
     scan_folder: Option<&Path>,
-    ffmpeg: Option<&Path>,
 ) -> Result<VideoCheckReport, String> {
     update_videos(lib_path, |doc| {
         let mut report = VideoCheckReport::default();
@@ -590,7 +600,7 @@ pub fn check_videos_health(
             if vp.is_file() {
                 let saved = !v.cover.trim().is_empty() && app_base_dir.join(&v.cover).is_file();
                 if !saved {
-                    if let Some(cover) = get_or_create_video_cover(app_base_dir, vp, ffmpeg) {
+                    if let Some(cover) = get_or_create_video_cover(app_base_dir, vp) {
                         v.cover = cover.to_string_lossy().into_owned();
                         report.updated_covers += 1;
                     }
@@ -611,7 +621,7 @@ pub fn check_videos_health(
                         continue;
                     }
                     let title = p.file_stem().and_then(|s| s.to_str()).unwrap_or("视频");
-                    let cover = get_or_create_video_cover(app_base_dir, &p, ffmpeg)
+                    let cover = get_or_create_video_cover(app_base_dir, &p)
                         .map(|path| path.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     if !cover.is_empty() {
@@ -664,7 +674,7 @@ pub fn check_manga_books(lib_path: &Path) -> Result<MangaCheckReport, String> {
     })
 }
 
-/// 从独立「页间阅读器」`library.json` 导入书籍，保留现有记录不覆盖（对齐 Python `manga.import_yiejian`）。
+/// 从独立「页间阅读器」的 `library.json` 导入书籍，保留现有记录。
 pub fn import_yiejian_json(lib_path: &Path, yiejian_path: &Path) -> Result<(usize, MangaLibraryDoc), String> {
     let raw = fs::read_to_string(yiejian_path).map_err(|e| format!("读取文件失败: {e}"))?;
     let trimmed = raw.trim_start_matches('\u{feff}');
@@ -777,6 +787,85 @@ pub fn update_manga<R>(
     edit: impl FnOnce(&mut MangaLibraryDoc) -> Result<(R, bool), String>,
 ) -> Result<R, String> {
     update_library(path, |doc| &mut doc.revision, edit).map(|(result, _)| result)
+}
+
+/// 向漫画书架按路径去重插入或更新单本漫画；返回是否新插入记录。
+pub fn upsert_manga_book(
+    doc: &mut MangaLibraryDoc,
+    book_dir: &Path,
+    page_count: usize,
+    title_hint: Option<&str>,
+    fallback_title: &str,
+    update_existing: bool,
+) -> bool {
+    let key = norm_path_key(book_dir);
+    let hint = title_hint.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(book) = doc
+        .books
+        .iter_mut()
+        .find(|b| norm_path_key(Path::new(&b.folder)) == key)
+    {
+        if update_existing {
+            refresh_manga_book(book, page_count, hint);
+        }
+        return false;
+    }
+    doc.books.insert(0, new_manga_book(book_dir, page_count, hint, fallback_title));
+    true
+}
+
+fn refresh_manga_book(book: &mut MangaBook, page_count: usize, hint: Option<&str>) {
+    book.page_count = page_count;
+    if let Some(title) = hint.filter(|_| book.title.trim().is_empty()) {
+        book.title = title.to_owned();
+    }
+}
+
+fn new_manga_book(dir: &Path, page_count: usize, hint: Option<&str>, fallback: &str) -> MangaBook {
+    let title = hint.or_else(|| dir.file_name()?.to_str()).unwrap_or(fallback);
+    MangaBook {
+        folder: dir.to_string_lossy().into_owned(),
+        title: title.to_owned(),
+        page_count,
+        ..Default::default()
+    }
+}
+
+/// 按发现顺序合并目录，效果与依次调用 upsert_manga_book 更新并头插相同。
+pub fn merge_manga_books(
+    doc: &mut MangaLibraryDoc,
+    books: &[(PathBuf, usize)],
+    title_hint: Option<&str>,
+) -> usize {
+    use std::collections::{hash_map::Entry, HashMap};
+
+    match books {
+        [] => return 0,
+        [(dir, count)] => {
+            return usize::from(upsert_manga_book(doc, dir, *count, title_hint, "漫画", true));
+        }
+        _ => {}
+    }
+    let hint = title_hint.map(str::trim).filter(|s| !s.is_empty());
+    let original = doc.books.len();
+    let mut positions = HashMap::with_capacity(original + books.len());
+    for (index, book) in doc.books.iter().enumerate() {
+        // 兼容已有重复记录的旧书架，只更新最先匹配的一本。
+        positions.entry(norm_path_key(Path::new(&book.folder))).or_insert(index);
+    }
+    for (dir, count) in books {
+        match positions.entry(norm_path_key(dir)) {
+            Entry::Occupied(entry) => refresh_manga_book(&mut doc.books[*entry.get()], *count, hint),
+            Entry::Vacant(entry) => {
+                entry.insert(doc.books.len());
+                doc.books.push(new_manga_book(dir, *count, hint, "漫画"));
+            }
+        }
+    }
+    let added = doc.books.len() - original;
+    doc.books[original..].reverse();
+    doc.books.rotate_right(added);
+    added
 }
 
 fn update_library<T, R>(
@@ -1174,12 +1263,75 @@ mod tests {
         };
         save_json_atomic(&lib_path, &doc).unwrap();
 
-        let rep = check_videos_health(&lib_path, &base, Some(&base), None).unwrap();
+        let rep = check_videos_health(&lib_path, &base, Some(&base)).unwrap();
         assert_eq!(rep.added, 1);
         assert_eq!(rep.removed, 1);
         assert_eq!(rep.offline, 1);
         assert_eq!(rep.total, 2);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_merge_matches_single_inserts_and_updates() {
+        let existing = MangaBook {
+            folder: "D:/Shelf/Vol1".into(),
+            title: "自定标题".into(),
+            page_index: 7,
+            favorite: true,
+            last_read: "2026-12-01".into(),
+            ..Default::default()
+        };
+        let original = MangaLibraryDoc {
+            revision: 3,
+            books: vec![
+                existing.clone(),
+                MangaBook { title: "旧重复项".into(), ..existing },
+                MangaBook { folder: "D:/Shelf/Vol2".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let batch = vec![
+            (PathBuf::from("D:/Shelf/Vol3"), 10),
+            (PathBuf::from("d:/shelf/VOL1/"), 20),
+            (PathBuf::from("D:/Shelf/Vol4"), 30),
+            (PathBuf::from(r"d:\Shelf\vol3"), 40),
+            (PathBuf::from("D:/Shelf/Vol2"), 50),
+        ];
+        for entries in [&batch[..0], &batch[..1], &batch[..], &batch[1..2]] {
+            for hint in [None, Some("  补标题  ")] {
+                let mut expected = original.clone();
+                let mut actual = original.clone();
+                for _ in 0..2 {
+                    let mut added = 0;
+                    for (dir, count) in entries {
+                        added += usize::from(upsert_manga_book(&mut expected, dir, *count, hint, "漫画", true));
+                    }
+                    assert_eq!(merge_manga_books(&mut actual, entries, hint), added);
+                    assert_eq!(serde_json::to_value(&actual).unwrap(), serde_json::to_value(&expected).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn count_only_discovery_keeps_page_and_folder_rules() {
+        let temp = TestDir::new();
+        let root = &temp.0;
+        for dir in ["卷10/章节", "卷2", "空目录"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["卷10/章节/a.JPG", "卷10/2.webp", "卷2/页.png", "空目录/1.txt", "封面.jpeg"] {
+            fs::write(root.join(file), b"x").unwrap();
+        }
+        for as_root in [false, true] {
+            let scanned = discover_books(root, as_root).unwrap();
+            let expected: Vec<_> = scanned.into_iter().map(|(dir, pages)| (dir, pages.len())).collect();
+            assert_eq!(discover_book_counts(root, as_root).unwrap(), expected);
+        }
+        assert_eq!(count_manga_pages(root).unwrap(), 4);
+        assert_eq!(discover_book_counts(root, true).unwrap(), vec![(root.join("卷2"), 1), (root.join("卷10"), 2)]);
+        assert!(discover_book_counts(&root.join("空目录"), false).unwrap().is_empty());
+        assert!(discover_book_counts(&root.join("不存在"), false).is_err());
     }
 
     #[test]

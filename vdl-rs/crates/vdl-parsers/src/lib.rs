@@ -1,17 +1,19 @@
-//! vdl-parsers: 多平台原生高速解析入口 + 自动 Sidecar 降级兜底。
+//! 原生站点解析。公开通用链接与 YouTube 由独立 yt-dlp 内核处理。
 pub mod bilibili;
 pub mod douyin;
 pub mod other_sites;
 pub mod pornhub;
-pub mod sidecar;
+pub mod kernel_update;
+pub mod manga;
+pub mod ytdlp;
 pub mod x;
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use vdl_core::config::AppConfig;
 use vdl_core::domain::{extract_first_url, host_is, host_of, host_slice, platform_of_host, Platform};
-use vdl_core::http_pool::HttpPool;
-use vdl_core::models::VideoInfo;
+use vdl_core::http_pool::{read_profile_cookie_cache, HttpPool};
+use vdl_core::models::{clean_cookie, VideoInfo};
 use vdl_core::paths::RuntimePaths;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -27,11 +29,38 @@ pub struct SiteContext {
     pub dy_profile_dir: PathBuf,
     pub x_profile_dir: PathBuf,
     pub ins_profile_dir: PathBuf,
+    pub bili_profile_dir: PathBuf,
     pub xhs_profile_dir: PathBuf,
     pub jm_profile_dir: PathBuf,
     pub yt_profile_dir: PathBuf,
     pub proxy_mode: String,
     pub proxy_value: String,
+}
+
+fn merge_cookie_strings(cached: &str, explicit: &str) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut upsert = |raw: &str| {
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let val = v.trim().to_string();
+            if let Some(existing) = pairs.iter_mut().find(|(ek, _)| ek == key) {
+                existing.1 = val;
+            } else {
+                pairs.push((key.to_string(), val));
+            }
+        }
+    };
+    upsert(cached);
+    upsert(explicit);
+    let joined: Vec<String> = pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    clean_cookie(&joined.join("; "))
 }
 
 impl SiteContext {
@@ -53,6 +82,7 @@ impl SiteContext {
             dy_profile_dir: prof_root.join("edge_profile"),
             x_profile_dir: prof_root.join("edge_profile_x"),
             ins_profile_dir: prof_root.join("edge_profile_ins"),
+            bili_profile_dir: prof_root.join("edge_profile_bili"),
             xhs_profile_dir: prof_root.join("edge_profile_xhs"),
             jm_profile_dir: prof_root.join("edge_profile_jm"),
             yt_profile_dir: prof_root.join("edge_profile_yt"),
@@ -74,14 +104,39 @@ impl SiteContext {
         }
     }
 
+    pub fn profile_cache_target(&self, platform: Platform) -> Option<(&Path, &'static str)> {
+        match platform {
+            Platform::Douyin => Some((&self.dy_profile_dir, "douyin.com")),
+            Platform::X => Some((&self.x_profile_dir, "x.com")),
+            Platform::Instagram => Some((&self.ins_profile_dir, "instagram.com")),
+            Platform::Bilibili => Some((&self.bili_profile_dir, "bilibili.com")),
+            Platform::Xiaohongshu => Some((&self.xhs_profile_dir, "xiaohongshu.com")),
+            Platform::Jmcomic => Some((&self.jm_profile_dir, "18comic.vip")),
+            Platform::Youtube => Some((&self.yt_profile_dir, "youtube.com")),
+            Platform::Pornhub | Platform::Hanime1 => None,
+        }
+    }
+
+    /// 返回平台当前生效的 Cookie：优先使用配置手填，缺失时回退读取浏览器持久化 Cookie 缓存（不启动浏览器）。
+    pub fn effective_cookie_for(&self, platform: Platform) -> String {
+        let explicit = clean_cookie(self.cookie_for(platform));
+        let Some((profile_dir, domain)) = self.profile_cache_target(platform) else {
+            return explicit;
+        };
+        if explicit.is_empty() {
+            return read_profile_cookie_cache(profile_dir, domain);
+        }
+        if platform == Platform::Douyin && !douyin::cookie_has_uifid(&explicit) {
+            let cached = read_profile_cookie_cache(profile_dir, domain);
+            if !cached.is_empty() {
+                return merge_cookie_strings(&cached, &explicit);
+            }
+        }
+        explicit
+    }
+
     pub fn has_douyin_direct_api_creds(&self) -> bool {
-        let has_uifid = self.cookie.split(';').any(|kv| {
-            kv.trim().split_once('=').is_some_and(|(k, v)| {
-                let low = k.trim().to_ascii_lowercase();
-                matches!(low.as_str(), "uifid" | "uifid_temp" | "uifidtemp")
-                    && !v.trim().is_empty()
-            })
-        });
+        let has_uifid = douyin::cookie_has_uifid(&self.cookie);
         has_uifid
             || self
                 .dy_profile_dir
@@ -89,26 +144,6 @@ impl SiteContext {
                 .is_file()
     }
 
-    pub fn to_sidecar_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "cookie": self.cookie,
-            "x_cookie": self.x_cookie,
-            "ins_cookie": self.ins_cookie,
-            "bili_cookie": self.bili_cookie,
-            "xhs_cookie": self.xhs_cookie,
-            "jm_cookie": self.jm_cookie,
-            "yt_cookie": self.yt_cookie,
-            "base_dir": self.base_dir.to_string_lossy(),
-            "dy_profile_dir": self.dy_profile_dir.to_string_lossy(),
-            "x_profile_dir": self.x_profile_dir.to_string_lossy(),
-            "ins_profile_dir": self.ins_profile_dir.to_string_lossy(),
-            "xhs_profile_dir": self.xhs_profile_dir.to_string_lossy(),
-            "jm_profile_dir": self.jm_profile_dir.to_string_lossy(),
-            "yt_profile_dir": self.yt_profile_dir.to_string_lossy(),
-            "proxy_mode": self.proxy_mode,
-            "proxy_value": self.proxy_value,
-        })
-    }
 }
 
 pub fn detect_platform(text: &str) -> Result<Platform, String> {
@@ -278,27 +313,7 @@ pub fn extract_sniffable_link(text: &str) -> Option<SniffedLink> {
     None
 }
 
-/// 解析时由上游明确返回的访问限制。
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum ParseBlockReason {
-    RateLimited,
-    LoginRequired,
-    VerificationRequired,
-}
-
-impl ParseBlockReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::RateLimited => "rate_limited",
-            Self::LoginRequired => "login_required",
-            Self::VerificationRequired => "verification_required",
-        }
-    }
-
-    fn error(self, detail: impl std::fmt::Display) -> String {
-        format!("[{}] {detail}", self.as_str())
-    }
-}
+pub use vdl_core::http_pool::AccessRestriction as ParseBlockReason;
 
 /// 从 `parse_share` 返回的错误字符串提取稳定的阻断原因，供批量调用方暂停提交。
 pub fn parse_block_reason(error: &str) -> Option<ParseBlockReason> {
@@ -307,30 +322,22 @@ pub fn parse_block_reason(error: &str) -> Option<ParseBlockReason> {
         "rate_limited" => Some(ParseBlockReason::RateLimited),
         "login_required" => Some(ParseBlockReason::LoginRequired),
         "verification_required" => Some(ParseBlockReason::VerificationRequired),
+        "access_denied" => Some(ParseBlockReason::AccessDenied),
         _ => None,
     }
 }
 
 fn check_http_block(resp: &reqwest::Response, platform: Platform) -> Result<(), String> {
-    use reqwest::StatusCode;
-
-    let site = platform_display_label(platform);
-    let status = resp.status();
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        return Err(ParseBlockReason::RateLimited.error(format_args!("{site} 请求过于频繁（HTTP 429）")));
-    }
-    if resp.headers().get("cf-mitigated").and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("challenge"))
-    {
-        return Err(ParseBlockReason::VerificationRequired.error(format_args!("{site} 返回安全验证页")));
-    }
-    if status == StatusCode::UNAUTHORIZED
-        || (status == StatusCode::FORBIDDEN
-            && resp.headers().contains_key(reqwest::header::WWW_AUTHENTICATE))
-    {
-        return Err(ParseBlockReason::LoginRequired.error(format_args!("{site} 要求登录（HTTP {}）", status.as_u16())));
-    }
-    Ok(())
+    let Some(reason) = ParseBlockReason::from_http(resp.status(), resp.headers()) else {
+        return Ok(());
+    };
+    let detail = match reason {
+        ParseBlockReason::RateLimited => "请求过于频繁或服务暂不可用",
+        ParseBlockReason::LoginRequired => "要求登录",
+        ParseBlockReason::VerificationRequired => "返回安全验证页",
+        ParseBlockReason::AccessDenied => "拒绝访问",
+    };
+    Err(reason.error(format_args!("{} {detail}（HTTP {}）", platform_display_label(platform), resp.status().as_u16())))
 }
 
 fn check_cloudflare_page(html: &str, platform: Platform) -> Result<(), String> {
@@ -343,9 +350,9 @@ fn check_cloudflare_page(html: &str, platform: Platform) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_sidecar_error(error: String) -> String {
+fn normalize_kernel_error(error: String) -> String {
     static HTTP_ERROR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:http(?: error| status)?[ :]+(401|429)|(429) client error)\b").unwrap()
+        regex::Regex::new(r"(?i)\b(?:http(?: error| status)?[ :]+(401|403|429)|(401|403|429) client error)\b").unwrap()
     });
     let detail = error.strip_prefix("ParseError: ").unwrap_or(&error);
     let http_code = HTTP_ERROR.captures(detail).and_then(|cap| {
@@ -353,6 +360,9 @@ fn normalize_sidecar_error(error: String) -> String {
     });
     if http_code == Some("429") || detail.starts_with("YouTube 请求过于频繁（429）") {
         return ParseBlockReason::RateLimited.error("站点请求过于频繁（HTTP 429）");
+    }
+    if http_code == Some("403") {
+        return ParseBlockReason::AccessDenied.error("站点拒绝访问（HTTP 403）");
     }
     if detail.starts_with("YouTube 要求登录或人机验证") {
         return ParseBlockReason::VerificationRequired.error("YouTube 要求登录或完成人机验证");
@@ -376,10 +386,8 @@ fn normalize_sidecar_error(error: String) -> String {
     reason.error(&error)
 }
 
-async fn parse_sidecar(text: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
-    sidecar::parse_via_python_sidecar(&ctx.base_dir, text, ctx.to_sidecar_json())
-        .await
-        .map_err(normalize_sidecar_error)
+async fn parse_kernel(url: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
+    ytdlp::parse(url, ctx).await.map_err(normalize_kernel_error)
 }
 
 fn log_parse_success(path: &str, info: &VideoInfo) {
@@ -396,6 +404,24 @@ fn log_parse_success(path: &str, info: &VideoInfo) {
 
 /// 解析分享文案或链接。原生可用时直接返回，明确限制立即反馈给调用方。
 pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
+    parse_share_inner(pool, text, ctx, true).await
+}
+
+/// 批量与命令行下载直接使用已有流，不为展示额外请求画质或大小信息。
+pub async fn parse_share_for_download(
+    pool: &HttpPool,
+    text: &str,
+    ctx: &SiteContext,
+) -> Result<VideoInfo, String> {
+    parse_share_inner(pool, text, ctx, false).await
+}
+
+async fn parse_share_inner(
+    pool: &HttpPool,
+    text: &str,
+    ctx: &SiteContext,
+    interactive: bool,
+) -> Result<VideoInfo, String> {
     let url = extract_first_url(text);
     let platform = match detect_platform(text) {
         Ok(platform) => platform,
@@ -404,7 +430,7 @@ pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Resu
                 return Err(detect_err);
             }
             vdl_core::applog::info("parse", "未识别平台，交给 yt-dlp 通用兜底解析…");
-            return match parse_sidecar(text, ctx).await {
+            return match parse_kernel(url.as_deref().unwrap_or_default(), ctx).await {
                 Ok(info) => {
                     log_parse_success("yt-dlp 兜底", &info);
                     Ok(info)
@@ -415,57 +441,32 @@ pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Resu
         }
     };
     let target = url.as_deref().unwrap_or(text);
+    let eff_cookie = || ctx.effective_cookie_for(platform);
     let native = match platform {
-        Platform::Bilibili => bilibili::parse_bilibili(pool, target, &ctx.bili_cookie).await,
+        Platform::Bilibili => bilibili::parse_bilibili(pool, target, &eff_cookie()).await,
         Platform::Pornhub => pornhub::parse_pornhub(pool, target).await,
-        Platform::Douyin => douyin::parse_douyin_fast(pool, target, &ctx.cookie).await,
-        Platform::X => x::parse_x_fast(pool, target, &ctx.x_cookie).await,
-        Platform::Instagram => other_sites::parse_instagram_fast(pool, target, &ctx.ins_cookie).await,
-        Platform::Xiaohongshu => other_sites::parse_xiaohongshu_fast(pool, target, &ctx.xhs_cookie).await,
+        Platform::Douyin => douyin::parse_douyin_post(pool, target, &eff_cookie(), interactive).await,
+        Platform::X if !interactive => x::parse_x_media(pool, target, &eff_cookie()).await,
+        Platform::X => x::parse_x_fast(pool, target, &eff_cookie()).await,
+        Platform::Instagram => other_sites::parse_instagram_fast(pool, target, &eff_cookie()).await,
+        Platform::Xiaohongshu => other_sites::parse_xiaohongshu_fast(pool, target, &eff_cookie()).await,
         Platform::Hanime1 => other_sites::parse_hanime1_fast(pool, target).await,
-        Platform::Youtube => Err("YouTube 需通过 yt-dlp JS 签名求解".into()),
-        Platform::Jmcomic => Err("禁漫需通过切片反混淆引擎解析".into()),
+        Platform::Youtube => {
+            let info = parse_kernel(target, ctx).await?;
+            log_parse_success("yt-dlp", &info);
+            return Ok(info);
+        }
+        Platform::Jmcomic => manga::parse(pool, target).await,
     };
 
     match native {
-        Ok(mut info) => {
-            if platform == Platform::Douyin
-                && douyin::can_enrich(&info)
-                && ctx.has_douyin_direct_api_creds()
-            {
-                match parse_sidecar(text, ctx).await {
-                    Ok(rich) => {
-                        if douyin::merge_enrichment(&mut info, rich) {
-                            log_parse_success("抖音详情增强", &info);
-                            return Ok(info);
-                        }
-                    }
-                    Err(error) if parse_block_reason(&error).is_some() => return Err(error),
-                    _ => {}
-                }
-            }
+        Ok(info) => {
+            // 已获得结果，避免重复访问同一作品。
             log_parse_success("原生", &info);
             Ok(info)
         }
-        Err(error) if parse_block_reason(&error).is_some() => Err(error),
-        Err(native_err) => {
-            vdl_core::applog::warn(
-                "parse",
-                format!("原生快路径未命中（{native_err}），切入 Sidecar 引擎解析…"),
-            );
-            match parse_sidecar(text, ctx).await {
-                Ok(info) => {
-                    log_parse_success("Sidecar", &info);
-                    Ok(info)
-                }
-                Err(error) if parse_block_reason(&error).is_some() => Err(error),
-                Err(error) => {
-                    let message = format!("{native_err}（兜底提示：{error}）");
-                    vdl_core::applog::error("parse", &message);
-                    Err(message)
-                }
-            }
-        }
+        // 已知站点不在失败后跨引擎重试。
+        Err(error) => Err(error),
     }
 }
 
@@ -474,25 +475,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_only_explicit_sidecar_blocks() {
+    fn recognizes_only_explicit_kernel_blocks() {
         for (message, reason) in [
             ("ParseError: X 接口返回 HTTP 429，Cookie 可能已过期", ParseBlockReason::RateLimited),
             ("HTTPError: 429 Client Error: Too Many Requests", ParseBlockReason::RateLimited),
             ("ParseError: YouTube 请求过于频繁（429），请稍后或切换节点重试", ParseBlockReason::RateLimited),
+            ("HTTP 403", ParseBlockReason::AccessDenied),
+            ("HTTPError: 403 Client Error: Forbidden", ParseBlockReason::AccessDenied),
+            ("HTTPError: 401 Client Error: Unauthorized", ParseBlockReason::LoginRequired),
             ("ParseError: 小红书要求登录：请扫码", ParseBlockReason::LoginRequired),
             ("ParseError: Instagram 要求先完成安全验证", ParseBlockReason::VerificationRequired),
         ] {
-            let error = normalize_sidecar_error(message.into());
+            let error = normalize_kernel_error(message.into());
             assert_eq!(parse_block_reason(&error), Some(reason));
         }
         for message in [
             "HTTP 4290",
-            "HTTP 403",
+            "HTTP 4030",
+            "作品 403 暂不可用",
             "作品 429 暂不可用，可能需要登录",
             "ParseError: Hanime1 页面未解析出 mp4 流（可能命中 Cloudflare 验证）",
             "ParseError: YouTube JS 挑战求解失败，请更新 yt-dlp / yt-dlp-ejs 解析组件",
         ] {
-            assert_eq!(normalize_sidecar_error(message.into()), message);
+            assert_eq!(normalize_kernel_error(message.into()), message);
             assert_eq!(parse_block_reason(message), None);
         }
     }
@@ -564,6 +569,59 @@ mod tests {
 
         std::fs::write(tmp.join(".cookie_cache_douyin_com.json"), "{}").unwrap();
         assert!(ctx.has_douyin_direct_api_creds());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn effective_cookie_for_uses_profile_cache_and_merges_douyin_uifid() {
+        let tmp = std::env::temp_dir().join(format!("vdl_eff_ck_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ins_dir = tmp.join("edge_profile_ins");
+        let dy_dir = tmp.join("edge_profile");
+        let bili_dir = tmp.join("edge_profile_bili");
+        std::fs::create_dir_all(&ins_dir).unwrap();
+        std::fs::create_dir_all(&dy_dir).unwrap();
+        std::fs::create_dir_all(&bili_dir).unwrap();
+
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+        std::fs::write(
+            ins_dir.join(".cookie_cache_instagram_com.json"),
+            serde_json::json!({ "ts": now_ts, "cookie": "sessionid=cached_ig; ds_user_id=1" }).to_string(),
+        ).unwrap();
+        std::fs::write(
+            dy_dir.join(".cookie_cache_douyin_com.json"),
+            serde_json::json!({ "ts": now_ts, "cookie": "sessionid=old_dy; UIFID_TEMP=cached_uifid" }).to_string(),
+        ).unwrap();
+        std::fs::write(
+            bili_dir.join(".cookie_cache_bilibili_com.json"),
+            serde_json::json!({ "ts": now_ts, "cookie": "SESSDATA=cached_bili" }).to_string(),
+        ).unwrap();
+
+        let mut ctx = SiteContext {
+            ins_profile_dir: ins_dir,
+            dy_profile_dir: dy_dir,
+            bili_profile_dir: bili_dir,
+            ..Default::default()
+        };
+
+        // 手填为空时直接复用缓存
+        assert_eq!(ctx.effective_cookie_for(Platform::Instagram), "sessionid=cached_ig; ds_user_id=1");
+        assert_eq!(ctx.effective_cookie_for(Platform::Bilibili), "SESSDATA=cached_bili");
+
+        // 手填非空（非抖音）优先使用手填值
+        ctx.ins_cookie = "sessionid=manual_ig".into();
+        assert_eq!(ctx.effective_cookie_for(Platform::Instagram), "sessionid=manual_ig");
+
+        // 抖音手填缺 uifid 时自动合并缓存里的 uifid，并保留手填的 sessionid
+        ctx.cookie = "sessionid=new_dy".into();
+        let dy_eff = ctx.effective_cookie_for(Platform::Douyin);
+        assert!(dy_eff.contains("UIFID_TEMP=cached_uifid"));
+        assert!(dy_eff.contains("sessionid=new_dy"));
+        assert!(!dy_eff.contains("old_dy"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

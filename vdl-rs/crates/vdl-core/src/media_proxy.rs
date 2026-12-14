@@ -1,5 +1,5 @@
 //! 本地零拷贝异步 HTTP Range 媒体代理（远程 PCDN 自动故障转移 + 本地视频/漫画文件 Range 极速直读）。
-use crate::http_pool::HttpPool;
+use crate::http_pool::{AccessRestriction, HttpPool};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use http::{header, Method, Request, Response, StatusCode};
@@ -270,6 +270,7 @@ impl MediaProxyServer {
                         resp.status(),
                         StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
                     )
+                    && AccessRestriction::from_http(resp.status(), resp.headers()).is_none()
                 {
                     if let Ok(Ok(get_resp)) = tokio::time::timeout(
                         std::time::Duration::from_secs(6),
@@ -283,13 +284,9 @@ impl MediaProxyServer {
 
                 let status = resp.status();
                 let headers = resp.headers();
-                let requires_verification = headers.get("cf-mitigated").and_then(|v| v.to_str().ok())
-                    .is_some_and(|v| v.eq_ignore_ascii_case("challenge"));
-                if requires_verification
-                    || matches!(status, StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED)
-                    || (status == StatusCode::FORBIDDEN && headers.contains_key(header::WWW_AUTHENTICATE))
-                {
-                    return empty_or_text(status, "Upstream declined the preview request");
+                if AccessRestriction::from_http(status, headers).is_some() {
+                    let code = if status.is_success() { StatusCode::FORBIDDEN } else { status };
+                    return empty_or_text(code, "Upstream declined the preview request");
                 }
                 if status.as_u16() >= 500 && attempt == 0 {
                     fail_reason = Some(format!("HTTP {}", status.as_u16()));

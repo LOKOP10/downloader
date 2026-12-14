@@ -1,117 +1,74 @@
-<p align="center">
-  <img src="vdl-rs/assets/app.png" width="124" height="124" alt="VDL MK.II 图标" />
-</p>
+# VDL MK.II · 本地媒体工作站
 
-<h1 align="center">VDL MK.II — 精密多平台媒体工作站</h1>
+[下载 Windows x64 便携版 v2.2.1](https://github.com/LOKOP10/downloader/releases/download/v2.2.1/VideoDownloader-2.2.1-portable.zip) · [查看发布说明和校验值](https://github.com/LOKOP10/downloader/releases/tag/v2.2.1)
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Rust-1.88%2B-orange?style=flat-square&logo=rust" alt="Rust 1.88+" />
-  <img src="https://img.shields.io/badge/Windows-Win32_%2B_WebView2-0078D4?style=flat-square&logo=windows" alt="Windows Win32 + WebView2" />
-  <img src="https://img.shields.io/badge/Engine-Tokio_%2B_HTTP%2F2-2B7AE4?style=flat-square" alt="Tokio + HTTP/2" />
-  <img src="https://img.shields.io/badge/Android-Flutter_3.47-02569B?style=flat-square&logo=flutter" alt="Flutter 3.47" />
-  <img src="https://img.shields.io/badge/Platforms-9_Sites-0E8A58?style=flat-square" alt="9 Platforms" />
-  <img src="https://img.shields.io/badge/Version-v2.2.0-141820?style=flat-square" alt="v2.2.0" />
-  <img src="https://img.shields.io/badge/License-GPL--3.0-3B4F66?style=flat-square" alt="GPL-3.0 License" />
-</p>
+解压到可写目录，双击 `vdl-app.exe`。保留同目录内的另外两个程序。首次运行前无需单独安装 Python、Node.js 或 FFmpeg。
 
----
+## 桌面界面
 
-## 界面一览
+首页支持直接粘贴和剪贴板解析。解析完成后，预览画面取代待机插画，画质选择与下载操作位于右侧。
 
-> **Gunmetal Dark 工业暗黑主控制台** · 无边框 Win11 Mica 窗口 · 单文件直跑版（首次运行自动释出内置 FFmpeg） · 首页就绪后显示启动用时
+![深色主题下的解析首页](docs/assets/vdl-receiver.png)
 
-![VDL MK.II 首页解析控制台](docs/assets/shot-home.png)
+| 浅色主题 | 视频预览与分轨音量 |
+| --- | --- |
+| ![浅色主题下的解析首页](docs/assets/vdl-day.png) | ![画面上方的音量、静音与循环控件](docs/assets/vdl-preview.png) |
+| **下载任务** | **媒体工具** |
+| ![队列中的进度、速度和可用操作](docs/assets/vdl-queue.png) | ![WebP 文件选择和输出设置](docs/assets/vdl-tools.png) |
+| **作者主页与批量勾选** | **原始帧导出与时间轴** |
+| ![批量下载](docs/assets/vdl-batch.png) | ![原始帧导出](docs/assets/vdl-frames.png) |
 
-| 下载任务总线与队列管理 | 媒体处理工具箱（WebP → MP4 / MP4 → GIF） |
-| :---: | :---: |
-| ![下载任务总线与队列管理](docs/assets/shot-tasks.png) | ![媒体处理工具箱](docs/assets/shot-tools.png) |
-| **精密时间轴 · 无损原始帧截取 (`Raw Frame Scrubber`)** | **Braun 银灰陶瓷浅色主题 · 作者主页批量抓拍** |
-| ![精密时间轴原始帧截取](docs/assets/shot-frames.png) | ![Braun 陶瓷浅色批量抓拍](docs/assets/shot-batch-light.png) |
+截图来自 Windows WebView2，视频、作者和任务均使用本地演示数据。点击图片可查看原图。
 
----
+## Windows 快速开始
 
-## 架构与核心特性
+单条解析支持粘贴分享链接、选择画质并加入队列。批量列表可以按作品去重，任务页显示进度、错误和日志。视频库、漫画书架和媒体工具可以离线使用。
 
-桌面端优先使用 **原生 Rust** 解析和下载。YouTube、禁漫、Edge 网页登录及部分媒体处理能力按需启动 Python Sidecar。批量解析限制并发，检测到明确限流、登录要求或安全验证时暂停后续提交。
+- 支持 Windows 10/11 x64，需要 Microsoft Edge WebView2 Runtime 和 Windows 媒体组件。界面和插画已内嵌，独立解析内核使用官方 [yt-dlp Windows x64 发行版](https://github.com/yt-dlp/yt-dlp/releases)。
+- 抖音、Bilibili、X、Instagram、小红书、Pornhub、Hanime1 和公开漫画页由 Rust 解析。已知站点解析失败不会跨引擎重试，遇到明确的限流、拒绝、登录要求或验证时停止。作者主页只能读取公开作品，在线漫画仅支持页面完整列出的有序直连静图。
+- YouTube 和通用公开网页通过独立 yt-dlp 读取媒体信息。禁用用户脚本、插件、外部 JavaScript 运行时与自动重试。仅接收可直接传输的媒体地址，实际下载、合流和保存由 Rust 执行。需要登录、脚本求解或特殊清单的链接可能无法处理。
+- 本地配置、日志和媒体库保存在程序目录，移动版本前请保留它们。发布工具不会打包个人配置或本地媒体。
 
-```mermaid
-flowchart LR
-    UI["WebView2 工业控制前端 · vdl-app/ui"] -->|JSON-RPC IPC| CORE["vdl-app + vdl-core · Tokio 调度与本地库"]
-    CORE --> PARSER["vdl-parsers · 原生 HTTP/2 极速解析"]
-    PARSER -->|常规链路| DL["分段并发下载引擎 · Overlapped I/O"]
-    PARSER -->|JS 挑战 / Edge 登录 / 禁漫| SIDECAR["vdl-rs/sidecar · 常驻 JSON-Lines 桥接"]
-    CORE --> PROXY["Hyper 本地媒体代理 · 自动降级预览"]
-    CORE --> FF["FFmpeg / FFprobe · 合流与离线工坊"]
-```
+详见 [桌面操作指南](docs/desktop-features.md)、[配置说明](docs/configuration.md) 和 [Windows 构建与分发](docs/windows-release.md)。
 
-- **双模高速解析引擎**：原生 Rust 覆盖抖音、Bilibili、X、Instagram、小红书、Pornhub、Hanime1 快路径；抖音低画质兜底与 YouTube / 禁漫自动无缝切入常驻 Sidecar。
-- **Overlapped 无锁并发落盘与 PCDN 躲避**：大文件自动多线程分片并发下载并按字节偏移原位写入，支持断点续传重连、B 站 CDN 质量优选（优先 UPOS / 自动躲避问题 PCDN）、下载完成自动写系统剪贴板（`CF_HDROP`）。
-- **全局剪贴板链接嗅探**：Win32 原生低开销监控剪贴板序列号，自动识别 9 大平台分享文案、直链与禁漫车号（过滤 CDN 直链与纯数字噪音），并带自复制抑制与悬浮快捷解析条。
-- **内置本地视频库与沉浸式播放器**：自动收录已下载媒体与扫描导入目录，支持封面提取、续播进度保存、单曲循环、倍速/全屏播放，以及 WebView2 流畅预览自动画质降级策略。
-- **漫画书架与离线媒体工坊**：支持禁漫下载完成自动入库阅读、全本地化的 **WebP → MP4**、**两遍调色板 MP4 → GIF** 与 **毫秒级起止点逐帧导图**，底层直接复用同一套 `ffmpeg.exe` / `ffprobe.exe`。
-- **双色工业交互体系**：内建 Gunmetal Dark 深色工作台与 Braun 银灰陶瓷浅色主题，支持 Win11 Mica 材质、10 套强调色与动画减弱模式，所有设置即时生效。
+## 源码构建
 
----
-
-## 支持的站点
-
-| 站点 | 解析链路（桌面端） | 核心能力 | 两端支持 |
-| :--- | :--- | :--- | :---: |
-| **抖音** | Rust 原生 + Sidecar 增强 | 无水印解析、多画质补全、作者主页批量、Live 动图转 GIF | 桌面 ✅ / 安卓 ✅ |
-| **Bilibili** | Rust 原生 HTTP/2 | DASH 高码率音视频无损合流、UPOS CDN 优选、流畅降级预览 | 桌面 ✅ / 安卓 ✅ |
-| **小红书** | Rust 原生 + Sidecar 兜底 | App 分享短链与网页解析（含实况图文） | 两端 ✅ |
-| **X (Twitter)** | Rust 原生 + Sidecar 兜底 | 多清晰度视频与图集，支持 Cookie / Edge 登录态敏感内容 | 两端 ✅ |
-| **Instagram** | Rust 原生 + Sidecar 兜底 | Reels / 帖子 / 多图集与登录态读取 | 仅桌面 |
-| **YouTube** | Sidecar (`yt-dlp` + Node) | 高画质音视频分离合流与后台网页登录 | 仅桌面 |
-| **Pornhub / Hanime1** | Rust 原生 HTTP/2 | 视频信息解析与 HLS / TLS 直链下载 | 桌面 ✅ / 安卓 ✅ |
-| **禁漫天堂** | Sidecar (`jmcomic`) | 车号与链接直达、分章逐页解密预览、漫画书架阅读器 | 两端 ✅ |
-
----
-
-## 工程结构
-
-```text
-.
-├── vdl-rs/                  # Windows 原生桌面端（Rust + WebView2 + Tokio）与 CLI
-│   ├── assets/              # 高折射单色水晶品牌图标资产 (.png / .ico / .svg / .rgba / .rc)
-│   ├── crates/
-│   │   ├── vdl-core/        # 配置、分片下载引擎、媒体代理、本地库、FFmpeg 封装
-│   │   ├── vdl-parsers/     # 多平台原生解析与持久化 Sidecar JSON-Lines 桥接
-│   │   ├── vdl-app/         # Win32 无边框窗口 + VDL MK.II 工业控制界面 (ui/)
-│   │   └── vdl-cli/         # 命令行解析、下载与基准测试工具
-│   └── sidecar/             # 轻量化风控/登录/禁漫/WebP 合成 Python 运行时（无 GUI）
-├── flutter_app/             # Android 端（Flutter + 原生媒体合成桥）
-├── docs/                    # 设计规格、功能细节与 README 界面截图 (docs/assets/)
-├── release-notes/           # 各版本发布说明
-└── website/                 # 静态下载展示页
-```
-
----
-
-## 快速开始
-
-### Windows 桌面端 (`vdl-rs`)
-
-源码构建需要 Windows 10 / 11 x64、WebView2 Runtime、Rust 1.88.0 或更高的 MSVC 工具链，以及带 Windows SDK 的 Visual Studio Build Tools。网页登录和风控增强会使用本机 Microsoft Edge。
+桌面端使用 Rust 1.88+ 的 MSVC 工具链、Visual Studio Build Tools 和 Windows SDK。依赖由 Cargo 锁定。首次构建需联网下载依赖，已有缓存时可以加 `--offline`。
 
 ```powershell
 Set-Location vdl-rs
 cargo test --workspace --locked
 cargo build --release --locked -p vdl-app -p vdl-cli
+./target/release/vdl-cli.exe core install
 ./target/release/vdl-app.exe
 ```
 
-从源码使用风控增强、Edge 网页登录、YouTube、禁漫或动态 WebP 合成时，在 `vdl-rs/` 下用 Python 3.10+ 初始化 Sidecar。YouTube JS 挑战使用 Playwright 随附的 Node.js（至少 20）。
+只有需要 YouTube 或通用公开页面解析时才需要内核。安装命令从官方发布获取 x64 版本，验证长度、SHA256 和版本号。也可从官方发行页获取同名独立文件。
+
+## 命令行
 
 ```powershell
-python -m venv ./sidecar/.venv
-./sidecar/.venv/Scripts/python.exe -m pip install -r ./sidecar/requirements.txt
+./target/release/vdl-cli.exe core status
+./target/release/vdl-cli.exe media --help
+./target/release/vdl-cli.exe media probe clip.mp4
+./target/release/vdl-cli.exe media mux video.m4s audio.m4s joined.mp4
+./target/release/vdl-cli.exe media cover clip.mp4 cover.jpg
+./target/release/vdl-cli.exe media frames clip.mp4 frames 0.12 0.32
+./target/release/vdl-cli.exe media gif clip.mp4 clip.gif 0.12 0.64
+./target/release/vdl-cli.exe media webp joined-webp.mp4 first.webp second.webp
 ```
 
-Windows 提供单文件直跑版（可选轻量构建）、完整绿色便携包和手工 NSIS 安装包。完整绿色便携包已带 FFmpeg、FFprobe、CLI、Python、Playwright 和 Node.js。分发内容、离线组装和 SHA256 校验见 [Windows 发布与打包](docs/windows-release.md)。
+合流输入需为带初始化信息的独立轨道文件。`frames` 的末尾两个参数是开始和结束秒数，`gif` 的可选参数是开始秒数和持续秒数。H.264 编码质量使用系统编码器的质量档位。支持的解码格式和最大尺寸取决于 Windows 已安装的媒体组件。
 
-- **媒体合并组件**：音视频合流、MP4 转 GIF 与导出原始帧依赖 `ffmpeg.exe` 与 `ffprobe.exe`（可置于 `vdl-rs/tools/` 或在应用「账号与设置」页内一键在线下载）。
-- **本地运行时目录**：`config.json`、`logs/`、`profiles/`、`tools/`、`.venv/`、本地媒体库记录与 `target/` 均已通过 `.gitignore` 排除，不会泄露个人登录凭据。
+## 目录
+
+- `vdl-rs/crates/vdl-app` 包含无边框桌面窗口、内嵌前端 `ui/`、系统对话框和任务调度。
+- `vdl-rs/crates/vdl-core` 包含网络传输、原生媒体处理、配置和媒体库。
+- `vdl-rs/crates/vdl-parsers` 包含公开页面解析、独立内核适配和更新。
+- `vdl-rs/crates/vdl-cli` 包含命令行程序和白名单打包工具。
+- `flutter_app` 是独立的安卓项目，`website` 是静态下载站点。
+
+## 其他平台
 
 ### Android 端 (`flutter_app`)
 
@@ -130,11 +87,7 @@ flutter test
 
 本项目主体代码依据 [GNU 通用公共许可证第 3 版（GPL-3.0）](LICENSE) 开源发布：可自由使用、修改、再分发，但分发修改版时必须同样以 GPL-3.0 公开完整源代码并保留原作者署名。
 
-| 位置 | 来源 | 许可证 | 用途 |
-| :--- | :--- | :--- | :--- |
-| `vdl-rs/sidecar/app/core/xhsapi/` | [cv-cat/Spider_XHS](https://github.com/cv-cat/Spider_XHS)（派生裁剪） | **上游未声明** | Sidecar 小红书签名运行时 |
-
----
+独立内核及其内置依赖按 [yt-dlp 发行许可](https://github.com/yt-dlp/yt-dlp#license) 分发。请在再分发前核对对应版本的授权和源码义务。
 
 ## 免责声明
 

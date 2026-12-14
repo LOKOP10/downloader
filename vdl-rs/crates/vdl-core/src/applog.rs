@@ -1,14 +1,16 @@
-//! 结构化内存环形日志 + `logs/app.log` 滚动落盘（对齐 Python `applog.py`）。
+//! 结构化内存环形日志与滚动文件日志。
 use chrono::Local;
 use serde::Serialize;
 use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const MAX_MEM_LINES: usize = 500;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const TAIL_READ_BYTES: usize = 64 * 1024;
+const PRELOAD_LINES: usize = 200;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
@@ -45,6 +47,39 @@ fn parse_level_from_line(line: &str) -> String {
     }
 }
 
+fn read_log_tail_lines(path: &Path, max_lines: usize) -> Vec<(String, String)> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len == 0 {
+        return Vec::new();
+    }
+    let truncated = len > TAIL_READ_BYTES as u64;
+    if truncated && file.seek(SeekFrom::End(-(TAIL_READ_BYTES as i64))).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity(if truncated { TAIL_READ_BYTES } else { len as usize });
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let slice = if truncated {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    let raw = String::from_utf8_lossy(slice);
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .map(|l| (parse_level_from_line(l), (*l).to_string()))
+        .collect()
+}
+
 pub fn init_logging(base_dir: &Path) {
     let logs_dir = base_dir.join("logs");
     let _ = fs::create_dir_all(&logs_dir);
@@ -56,15 +91,8 @@ pub fn init_logging(base_dir: &Path) {
             let _ = fs::rename(&path, bak);
         }
     }
-    // 预加载磁盘 logs/app.log 末尾最多 200 行历史日志到内存展示区，避免软件重启后日志面板空白
-    let mut preloaded: Vec<(String, String)> = Vec::new();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-        let start = lines.len().saturating_sub(200);
-        for l in &lines[start..] {
-            preloaded.push((parse_level_from_line(l), (*l).to_string()));
-        }
-    }
+    // 预加载磁盘 logs/app.log 末尾最多 200 行历史日志（只读尾端 64 KiB，避免大文件启动阻塞）
+    let preloaded = read_log_tail_lines(&path, PRELOAD_LINES);
     let mut g = state().lock().unwrap();
     g.file_path = Some(path);
     if g.buf.is_empty() && !preloaded.is_empty() {
@@ -154,6 +182,21 @@ mod tests {
         assert_eq!(parse_level_from_line("2026 INFO [x] a"), "INFO");
         assert_eq!(parse_level_from_line("2026 WARNING [x] b"), "WARNING");
         assert_eq!(parse_level_from_line("2026 ERROR [x] c"), "ERROR");
+
+        // 超过 64 KiB 的大日志文件只读尾端并跳过可能残缺的首行
+        let big_log = dir.join("logs").join("big.log");
+        let mut content = String::new();
+        for i in 0..1600 {
+            content.push_str(&format!(
+                "2026-12-13 10:00:00 INFO    [main] line-{i:04}-padding-0123456789abcdef\n"
+            ));
+        }
+        assert!(content.len() > TAIL_READ_BYTES);
+        fs::write(&big_log, content).unwrap();
+        let tail = read_log_tail_lines(&big_log, 200);
+        assert_eq!(tail.len(), 200);
+        assert!(tail[0].1.contains("line-1400"));
+        assert!(tail[199].1.contains("line-1599"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

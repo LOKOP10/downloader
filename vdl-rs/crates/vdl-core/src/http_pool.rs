@@ -10,6 +10,50 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// 解析、预览和下载共用的上游停止信号。
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum AccessRestriction {
+    RateLimited,
+    LoginRequired,
+    VerificationRequired,
+    AccessDenied,
+}
+
+impl AccessRestriction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate_limited",
+            Self::LoginRequired => "login_required",
+            Self::VerificationRequired => "verification_required",
+            Self::AccessDenied => "access_denied",
+        }
+    }
+
+    pub fn error(self, detail: impl std::fmt::Display) -> String {
+        format!("[{}] {detail}", self.as_str())
+    }
+
+    pub fn from_http(status: reqwest::StatusCode, headers: &HeaderMap) -> Option<Self> {
+        use reqwest::{header, StatusCode};
+        if status == StatusCode::TOO_MANY_REQUESTS
+            || (status == StatusCode::SERVICE_UNAVAILABLE && headers.contains_key(header::RETRY_AFTER))
+        {
+            return Some(Self::RateLimited);
+        }
+        if headers.get("cf-mitigated").and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("challenge"))
+        {
+            return Some(Self::VerificationRequired);
+        }
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+            || (status == StatusCode::FORBIDDEN && headers.contains_key(header::WWW_AUTHENTICATE))
+        {
+            return Some(Self::LoginRequired);
+        }
+        (status == StatusCode::FORBIDDEN).then_some(Self::AccessDenied)
+    }
+}
+
 #[derive(Clone)]
 pub struct HostHealthTracker {
     entries: Arc<RwLock<HashMap<String, (u32, Instant)>>>,

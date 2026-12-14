@@ -1,17 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! vdl-app: 超轻量 Win32 + WebView2 原生桌面端入口（零 Python/PySide6 运行时）。
+//! Win32 无边框窗口与内嵌的 WebView2 前端，业务命令由 Rust 处理。
 
+mod bili_window;
 mod ipc;
 
 use ipc::{dispatch_ipc, AppState, IpcRequest};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::{Icon, WindowBuilder};
-use wry::http::{header::CONTENT_TYPE, Request, Response};
+use wry::http::{
+    header::{CACHE_CONTROL, CONTENT_TYPE},
+    Request, Response,
+};
 use wry::WebViewBuilder;
 
 use vdl_core::applog;
@@ -21,53 +25,23 @@ use vdl_parsers::extract_sniffable_link;
 
 const HTML_INDEX: &str = include_str!("../ui/index.html");
 const CSS_STYLES: &str = include_str!("../ui/styles.css");
-const JS_APP: &str = include_str!("../ui/app.js");
-const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/app.png");
+const JS_MODULES: &[&str] = &[
+    include_str!("../ui/modules/core.js"),
+    include_str!("../ui/modules/home.js"),
+    include_str!("../ui/modules/batch.js"),
+    include_str!("../ui/modules/tasks.js"),
+    include_str!("../ui/modules/videos.js"),
+    include_str!("../ui/modules/manga.js"),
+    include_str!("../ui/modules/tools.js"),
+    include_str!("../ui/modules/settings.js"),
+    include_str!("../ui/app.js"),
+];
 const APP_ICON_SVG: &str = include_str!("../../../assets/app.svg");
+const RIDGELINE: &[u8] = include_bytes!("../ui/ridgeline.webp");
 const APP_ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/app_64.rgba");
 
 fn load_window_icon() -> Option<Icon> {
     Icon::from_rgba(APP_ICON_RGBA_64.to_vec(), 64, 64).ok()
-}
-
-/// 读取编译器经 Win32 `RCDATA`（ID = `101`）内嵌进 `vdl-app.exe` 的 FFmpeg 归档切片。
-#[cfg(windows)]
-fn embedded_ffmpeg_zip_bytes() -> Option<&'static [u8]> {
-    use windows_sys::Win32::System::LibraryLoader::{
-        FindResourceW, GetModuleHandleW, LoadResource, LockResource, SizeofResource,
-    };
-
-    const RT_RCDATA_ID: *const u16 = 10usize as *const u16;
-    const EMBEDDED_FFMPEG_RES_ID: *const u16 = 101usize as *const u16;
-
-    unsafe {
-        let hmod = GetModuleHandleW(std::ptr::null());
-        if hmod.is_null() {
-            return None;
-        }
-        let hrsrc = FindResourceW(hmod, EMBEDDED_FFMPEG_RES_ID, RT_RCDATA_ID);
-        if hrsrc.is_null() {
-            return None;
-        }
-        let len = SizeofResource(hmod, hrsrc);
-        if len == 0 {
-            return None;
-        }
-        let hres = LoadResource(hmod, hrsrc);
-        if hres.is_null() {
-            return None;
-        }
-        let ptr = LockResource(hres);
-        if ptr.is_null() {
-            return None;
-        }
-        Some(std::slice::from_raw_parts(ptr as *const u8, len as usize))
-    }
-}
-
-#[cfg(not(windows))]
-fn embedded_ffmpeg_zip_bytes() -> Option<&'static [u8]> {
-    None
 }
 
 fn spawn_clipboard_watcher(state: Arc<AppState>, rt_handle: &tokio::runtime::Handle) {
@@ -78,7 +52,7 @@ fn spawn_clipboard_watcher(state: Arc<AppState>, rt_handle: &tokio::runtime::Han
         let mut last_pushed_at = Instant::now() - Duration::from_secs(10);
         let mut ticker = tokio::time::interval(Duration::from_millis(350));
 
-        loop {
+        while !state.is_closing() {
             ticker.tick().await;
             let seq = vdl_core::clipboard::clipboard_sequence_number();
             if seq == last_seq {
@@ -104,10 +78,7 @@ fn spawn_clipboard_watcher(state: Arc<AppState>, rt_handle: &tokio::runtime::Han
                         }
                         last_pushed_key = link.dedup_key.clone();
                         last_pushed_at = Instant::now();
-                        applog::info(
-                            "clipboard",
-                            format!("嗅探到 {} 链接: {}", link.label, link.target),
-                        );
+                        applog::info("clipboard", format!("检测到 {} 分享链接", link.label));
                         if let Ok(payload) = serde_json::to_value(&link) {
                             state.push_event("clipboard_link", payload);
                         }
@@ -129,8 +100,13 @@ fn spawn_clipboard_watcher(state: Arc<AppState>, rt_handle: &tokio::runtime::Han
     });
 }
 
+
 enum UserEvent {
     EvalScript(String),
+    BiliLogin(u64),
+    BiliLookup(bili_window::Lookup),
+    BiliLoaded(u64),
+    BiliResult(u64, Option<serde_json::Value>),
     DragWindow,
     MinimizeWindow,
     MaximizeToggle,
@@ -279,22 +255,80 @@ fn apply_window_fullscreen(window: &tao::window::Window, fullscreen: bool, dark:
     }
 }
 
+fn build_app_js() -> &'static str {
+    static APP_JS: OnceLock<String> = OnceLock::new();
+    APP_JS.get_or_init(|| {
+        let total: usize = JS_MODULES.iter().map(|s| s.len() + 1).sum();
+        let mut js = String::with_capacity(total + 32);
+        js.push_str("(() => {\n\"use strict\";\n");
+        for part in JS_MODULES {
+            js.push_str(part);
+            if !part.ends_with('\n') {
+                js.push('\n');
+            }
+        }
+        js.push_str("})();\n");
+        js
+    })
+}
+
+fn build_boot_html() -> &'static str {
+    static BOOT_HTML: OnceLock<String> = OnceLock::new();
+    BOOT_HTML.get_or_init(|| {
+        let js_app = build_app_js();
+        let mut html = String::with_capacity(
+            HTML_INDEX.len() + CSS_STYLES.len() + js_app.len() + 64,
+        );
+        html.push_str(HTML_INDEX);
+        // 统一内联关键 CSS 与按序拼装的 JS 模块，消除首页外链串行阻塞
+        let style_block = format!("<style>\n{CSS_STYLES}\n</style>");
+        let script_block = format!("<script>\n{js_app}\n</script>");
+        html = html.replacen(r#"<link rel="stylesheet" href="styles.css" />"#, &style_block, 1);
+        html = html.replacen(r#"<script src="app.js"></script>"#, &script_block, 1);
+        html
+    })
+}
+
 fn serve_embedded_asset(request: Request<Vec<u8>>) -> Response<std::borrow::Cow<'static, [u8]>> {
     let path = request.uri().path().trim_start_matches('/');
     let (mime, body): (&str, &'static [u8]) = match path {
-        "index.html" | "" => ("text/html; charset=utf-8", HTML_INDEX.as_bytes()),
+        "index.html" | "" => ("text/html; charset=utf-8", build_boot_html().as_bytes()),
         "styles.css" => ("text/css; charset=utf-8", CSS_STYLES.as_bytes()),
-        "app.js" => ("application/javascript; charset=utf-8", JS_APP.as_bytes()),
-        "app-icon.png" => ("image/png", APP_ICON_PNG),
+        "app.js" => ("application/javascript; charset=utf-8", build_app_js().as_bytes()),
         "favicon.svg" => ("image/svg+xml; charset=utf-8", APP_ICON_SVG.as_bytes()),
+        "ridgeline.webp" => ("image/webp", RIDGELINE),
         _ => ("text/plain; charset=utf-8", b"Not Found"),
     };
     let status = if mime.starts_with("text/plain") { 404 } else { 200 };
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, mime)
+        .header(CACHE_CONTROL, "public, max-age=3600")
         .body(std::borrow::Cow::Borrowed(body))
         .unwrap()
+}
+
+fn desktop_view<'a>(builder: WebViewBuilder<'a>, boot_payload: &serde_json::Value) -> WebViewBuilder<'a> {
+    let boot_script = format!(
+        "if (window === window.top && location.hostname === 'app.localhost') window.__VDL_BOOT__ = {boot_payload};"
+    );
+    builder
+        .with_background_color((8, 9, 11, 255))
+        .with_devtools(cfg!(debug_assertions))
+        .with_initialization_script(&boot_script)
+        .with_custom_protocol("app".into(), move |_, req| serve_embedded_asset(req))
+        .with_navigation_handler(|uri| matches!(uri.as_str(),
+            "app://localhost/index.html" | "http://app.localhost/index.html" | "https://app.localhost/index.html" | "about:blank"))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_url("app://localhost/index.html")
+}
+
+fn reply_script(resp: ipc::IpcResponse) -> String {
+    let msg = json!({
+        "type":"ipc_reply", "id":resp.id, "ok":resp.ok,
+        "data":resp.data, "error":resp.error,
+    });
+    format!("window.__vdlDispatch && window.__vdlDispatch({msg});")
 }
 
 fn main() -> wry::Result<()> {
@@ -326,23 +360,14 @@ fn main() -> wry::Result<()> {
     );
 
     if smoke_test {
-        if let Some(zip_bytes) = embedded_ffmpeg_zip_bytes() {
-            if let Err(e) = vdl_core::media_tools::ensure_ffmpeg_from_zip_bytes(
-                &state.rt_paths.tools_dir,
-                zip_bytes,
-            ) {
-                applog::warn("ffmpeg", format!("启动自动释出内置 FFmpeg 失败: {e}"));
-            }
-        }
-        let init_res = rt.block_on(dispatch_ipc(
-            state,
-            IpcRequest {
-                id: 1,
-                cmd: "app.init".into(),
-                params: serde_json::Value::Null,
-            },
-        ));
-        println!("{}", serde_json::to_string_pretty(&init_res).unwrap());
+        let payload = state.build_boot_init_payload(false);
+        let html = build_boot_html();
+        let pages = HTML_INDEX.matches(r#"<section class="page"#).count();
+        assert!(html.contains("function applyBootPayload") && html.contains("window.__vdlDispatch"));
+        println!("{}", json!({
+            "ok":true, "version":env!("CARGO_PKG_VERSION"), "ui":"webview2",
+            "kernel_ready":payload["kernel_ready"], "media":"native", "pages":pages,
+        }));
         return Ok(());
     }
 
@@ -350,6 +375,7 @@ fn main() -> wry::Result<()> {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy_loop = event_loop.create_proxy();
+    let _ = state.bili_events.set(proxy_loop.clone());
 
     let window = WindowBuilder::new()
         .with_title(format!("视频下载器 v{}", env!("CARGO_PKG_VERSION")))
@@ -418,38 +444,21 @@ fn main() -> wry::Result<()> {
         }
     });
 
-    // 首次启动时在后台线程自动释出内嵌 FFmpeg/FFprobe（已有文件不覆盖），不阻塞主窗显现
-    if let Some(zip_bytes) = embedded_ffmpeg_zip_bytes() {
-        let tools_dir = state.rt_paths.tools_dir.clone();
-        let base_dir = state.rt_paths.app_base_dir.clone();
-        let state_ff = state.clone();
-        rt.handle().spawn_blocking(move || {
-            match vdl_core::media_tools::ensure_ffmpeg_from_zip_bytes(&tools_dir, zip_bytes) {
-                Ok(Some(installed_ff)) => {
-                    let ff = vdl_core::media_tools::find_ffmpeg(&base_dir).unwrap_or(installed_ff);
-                    state_ff.push_event(
-                        "ffmpeg_ready",
-                        json!({ "ffmpeg_path": ff.to_string_lossy() }),
-                    );
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    applog::warn("ffmpeg", format!("启动自动释出内置 FFmpeg 失败: {e}"));
-                }
-            }
-        });
-    }
+    // 在 WebView2 创建的同时于后台预计算账号状态缓存与单页 HTML 拼装
+    let state_warm = state.clone();
+    rt.spawn_blocking(move || {
+        let _ = build_boot_html();
+        let _ = state_warm.cached_account_statuses();
+    });
 
+    let boot_payload = state.build_boot_init_payload(false);
     let rt_handle = rt.handle().clone();
     let ipc_proxy = proxy_loop.clone();
     let dl_proxy = proxy_loop.clone();
     let drop_proxy = proxy_loop.clone();
     let ipc_state = state.clone();
 
-    let webview = WebViewBuilder::new()
-        .with_background_color((8, 9, 11, 255))
-        .with_custom_protocol("app".into(), move |_, req| serve_embedded_asset(req))
-        .with_url("app://localhost/index.html")
+    let webview = desktop_view(WebViewBuilder::new(), &boot_payload)
         .with_download_started_handler(move |uri, _path| {
             let uri_json = serde_json::to_string(&uri).unwrap_or_else(|_| "\"\"".into());
             let script = format!(
@@ -493,6 +502,10 @@ fn main() -> wry::Result<()> {
                 return;
             };
             match parsed.cmd.as_str() {
+                "bili.open" => {
+                    let _ = ipc_proxy.send_event(UserEvent::BiliLogin(parsed.id));
+                    return;
+                }
                 "win.drag" => {
                     let _ = ipc_proxy.send_event(UserEvent::DragWindow);
                     return;
@@ -528,14 +541,7 @@ fn main() -> wry::Result<()> {
                         mica: s.mica_effect,
                     });
                 }
-                let msg = json!({
-                    "type": "ipc_reply",
-                    "id": resp.id,
-                    "ok": resp.ok,
-                    "data": resp.data,
-                    "error": resp.error
-                });
-                let script = format!("window.__vdlDispatch && window.__vdlDispatch({msg});");
+                let script = reply_script(resp);
                 let _ = ev_tx.send_event(UserEvent::EvalScript(script));
             });
         })
@@ -564,20 +570,43 @@ fn main() -> wry::Result<()> {
                 if drained.is_err() {
                     applog::warn("main", "退出时等待后台任务清理超时");
                 }
-                let _ = tokio::task::spawn_blocking(vdl_parsers::sidecar::shutdown_worker_best_effort).await;
                 let _ = events.send_event(UserEvent::ExitReady);
             });
         }
     };
 
-    event_loop.run(move |event, _, control_flow| {
+    let mut official = bili_window::OfficialWindow::default();
+    let site_events = event_loop.create_proxy();
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
-                ..
-            } => initiate_clean_exit(&window),
+                window_id, ..
+            } => {
+                if window_id == window.id() {
+                    initiate_clean_exit(&window);
+                } else {
+                    official.close_if_matches(window_id);
+                }
+            }
             Event::UserEvent(ue) => match ue {
+                UserEvent::BiliLogin(id) => {
+                    let result = official.login(target, &state.rt_paths.profile_root_dir);
+                    let reply = ipc::IpcResponse {
+                        id, ok: result.is_ok(),
+                        data: result.as_ref().ok().map(|_| json!({"opened":true})),
+                        error: result.err(),
+                    };
+                    let _ = webview.evaluate_script(&reply_script(reply));
+                }
+                UserEvent::BiliLookup(req) => {
+                    if !state.is_closing() {
+                        official.lookup(req, target, &site_events, &state.rt_paths.profile_root_dir);
+                    }
+                }
+                UserEvent::BiliLoaded(id) => official.loaded(id, &site_events),
+                UserEvent::BiliResult(id, value) => official.finish(id, value),
                 UserEvent::EvalScript(js) => {
                     let _ = webview.evaluate_script(&js);
                 }
@@ -703,11 +732,58 @@ mod tests {
         assert!(load_window_icon().is_some());
     }
 
-    #[cfg(vdl_embedded_ffmpeg)]
     #[test]
-    fn embedded_ffmpeg_rcdata_resource_is_valid_zip() {
-        let bytes = embedded_ffmpeg_zip_bytes().expect("启用 vdl_embedded_ffmpeg 时应可读取 RCDATA 101");
-        assert!(bytes.len() > 10_000_000, "内置 FFmpeg 压缩包体积过小: {}", bytes.len());
-        assert_eq!(&bytes[..4], b"PK\x03\x04", "内嵌 RCDATA 应以 ZIP PK 魔数开头");
+    fn boot_html_inlines_assets_and_uses_lightweight_svg_icon() {
+        let js = build_app_js();
+        assert!(js.starts_with("(() => {\n\"use strict\";\n"));
+        assert!(js.ends_with("})();\n"));
+        for marker in [
+            "window.__vdlDispatch",
+            "function doParse",
+            "function renderBatchList",
+            "function flushTaskUpdates",
+            "function loadVideoLibrary",
+            "function openMangaBook",
+            "function startToolJob",
+            "function ensureSettingsHydrated",
+            "function applyBootPayload",
+        ] {
+            assert!(js.contains(marker), "拼接后的 JS 缺少关键符号: {marker}");
+        }
+
+        let html = build_boot_html();
+        assert!(!html.contains(r#"<link rel="stylesheet" href="styles.css" />"#));
+        assert!(!html.contains(r#"<script src="app.js"></script>"#));
+        assert!(html.contains("<style>"));
+        assert!(html.contains("<script>"));
+        assert!(html.contains("function applyBootPayload"));
+        assert!(html.contains(r#"href="favicon.svg""#));
+        assert!(!html.contains("app-icon.png"));
+
+        assert!(RIDGELINE.starts_with(b"RIFF") && RIDGELINE.get(8..12) == Some(b"WEBP".as_slice()));
+        let art = serve_embedded_asset(Request::builder().uri("https://app.localhost/ridgeline.webp").body(Vec::new()).unwrap());
+        assert_eq!(art.status(), 200);
+        assert_eq!(art.headers()[CONTENT_TYPE], "image/webp");
+        assert_eq!(art.body().as_ref(), RIDGELINE);
+
+        let req = Request::builder().uri("https://app.localhost/index.html").body(Vec::new()).unwrap();
+        let resp = serve_embedded_asset(req);
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("public, max-age=3600")
+        );
+
+        let js_req = Request::builder().uri("https://app.localhost/app.js").body(Vec::new()).unwrap();
+        let js_resp = serve_embedded_asset(js_req);
+        assert_eq!(js_resp.status(), 200);
+        assert_eq!(js_resp.body().as_ref(), js.as_bytes());
+
+        let dead_png_req = Request::builder().uri("https://app.localhost/app-icon.png").body(Vec::new()).unwrap();
+        let dead_png_resp = serve_embedded_asset(dead_png_req);
+        assert_eq!(dead_png_resp.status(), 404);
     }
 }
+
+#[cfg(all(test, windows))]
+mod webview_test;

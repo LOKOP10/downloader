@@ -9,10 +9,13 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tao.workspace = true
+wry.workspace = true
+image.workspace = true
 tokio.workspace = true
 vdl-core = { path = "../vdl-core" }
 vdl-parsers = { path = "../vdl-parsers" }
-wry.workspace = true
+windows.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+webview2-com = "0.39"

@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.2.0"
+version = "2.2.1"
 edition = "2021"
 rust-version = "1.88.0"
 license = "GPL-3.0-only"
@@ -18,20 +18,26 @@ bytes = "1"
 chrono = "0.4"
 dirs = "6"
 futures-util = "0.3"
+gif = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp", "gif"] }
+image-webp = "0.2"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+indexmap = "2"
 md-5 = "0.10"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "charset", "http2", "json", "stream", "gzip", "deflate", "cookies", "socks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tao = "0.37"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "process", "fs"] }
 url = "2"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_LibraryLoader"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_DirectShow", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_WinRT", "Win32_UI_Shell_PropertiesSystem"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 winreg = "0.55"
 wry = { version = "0.57", default-features = false }
 

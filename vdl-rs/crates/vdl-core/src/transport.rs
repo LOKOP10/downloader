@@ -1,10 +1,10 @@
 //! 高性能无锁并发分段传输引擎（Win32 `seek_write` + Range 探测 + 慢块重排 + 签名校验）。
-use crate::http_pool::HttpPool;
+use crate::http_pool::{AccessRestriction, HttpPool};
 use chrono::NaiveDateTime;
 use futures_util::StreamExt;
 use reqwest::header::{
     HeaderMap, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    RANGE, WWW_AUTHENTICATE,
+    RANGE,
 };
 use reqwest::{Client, StatusCode};
 use std::collections::VecDeque;
@@ -48,7 +48,7 @@ pub const TEMP_PATH_SUFFIXES: &[&str] = &[
 ];
 
 /// 为合并阶段的临时文件构造保留目标容器扩展名的路径（如 `foo.mp4` -> `foo.mp4.mpart.mp4`），
-/// 既可让 FFmpeg 依据扩展名准确识别容器封装格式，又可与正式成品清晰隔离并随清理逻辑一并清除。
+/// 保持临时文件扩展名一致，并与最终成品分离，方便在取消后清理。
 pub fn temp_mux_path(dst: &Path) -> PathBuf {
     match dst
         .extension()
@@ -81,6 +81,8 @@ pub enum TransportError {
     SignedUrlExpired,
     #[error("上游请求受限（HTTP 429），请稍后再试")]
     RateLimited,
+    #[error("上游拒绝或暂停服务（HTTP {0}），已停止自动重试")]
+    UpstreamDeclined(u16),
     #[error("上游要求身份验证或安全验证: {0}")]
     VerificationRequired(String),
     #[error("路径被同名文件夹占用: {0}")]
@@ -97,7 +99,7 @@ pub enum TransportError {
 
 impl TransportError {
     pub fn stops_automatic_retries(&self) -> bool {
-        matches!(self, Self::RateLimited | Self::VerificationRequired(_))
+        matches!(self, Self::RateLimited | Self::VerificationRequired(_) | Self::UpstreamDeclined(_))
     }
 }
 
@@ -211,20 +213,21 @@ fn response_range_total(headers: &HeaderMap, start: u64, end: u64) -> Option<u64
 }
 
 fn check_upstream_access(status: StatusCode, headers: &HeaderMap) -> Result<(), TransportError> {
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        return Err(TransportError::RateLimited);
+    match AccessRestriction::from_http(status, headers) {
+        None => Ok(()),
+        Some(AccessRestriction::RateLimited) if status == StatusCode::TOO_MANY_REQUESTS => {
+            Err(TransportError::RateLimited)
+        }
+        Some(AccessRestriction::LoginRequired) => {
+            Err(TransportError::VerificationRequired(format!("HTTP {}", status.as_u16())))
+        }
+        Some(AccessRestriction::VerificationRequired) => {
+            Err(TransportError::VerificationRequired("安全验证页".into()))
+        }
+        Some(AccessRestriction::AccessDenied | AccessRestriction::RateLimited) => {
+            Err(TransportError::UpstreamDeclined(status.as_u16()))
+        }
     }
-    if headers.get("cf-mitigated").and_then(|value| value.to_str().ok()).is_some_and(|value| {
-        value.eq_ignore_ascii_case("challenge")
-    }) {
-        return Err(TransportError::VerificationRequired("安全验证页".into()));
-    }
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED)
-        || (status == StatusCode::FORBIDDEN && headers.contains_key(WWW_AUTHENTICATE))
-    {
-        return Err(TransportError::VerificationRequired(format!("HTTP {}", status.as_u16())));
-    }
-    Ok(())
 }
 
 pub fn should_reconnect_slow_chunk(
@@ -332,7 +335,7 @@ async fn probe_once(
             supports_range: false,
         });
     }
-    if resp.status().as_u16() == 403 || resp.status().as_u16() >= 500 {
+    if resp.status().is_server_error() {
         pool.health.report_bad(url);
     }
     Err(TransportError::InvalidContent(format!(

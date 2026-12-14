@@ -51,8 +51,6 @@ jobs:
 
       - name: 校验最低 Rust 版本
         if: matrix.rust != 'stable'
-        env:
-          VDL_EMBED_FFMPEG: "0"
         run: cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc
 
       - name: 运行全量单元测试与集成测试
@@ -63,7 +61,7 @@ jobs:
         if: matrix.rust == 'stable'
         run: cargo build --release --locked -p vdl-app -p vdl-cli
 
-      - name: 归档 CI 二进制与 Sidecar 源码
+      - name: 归档原生 Windows 桌面和命令行程序
         if: matrix.rust == 'stable'
         uses: actions/upload-artifact@v4
         with:
@@ -71,5 +69,4 @@ jobs:
           path: |
             vdl-rs/target/release/vdl-app.exe
             vdl-rs/target/release/vdl-cli.exe
-            vdl-rs/sidecar/
           retention-days: 14

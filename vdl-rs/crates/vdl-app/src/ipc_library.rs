@@ -72,7 +72,7 @@ pub(super) async fn video_cover(state: &AppState, path: &str) -> Result<Value, S
     let base = state.rt_paths.app_base_dir.clone();
     let proxy = state.media_proxy.clone();
     let path = path.to_owned();
-    // 同一路径的请求排队，后续请求会在进入 FFmpeg 前复用缓存。
+    // 同一路径的请求排队，后续请求会在解码前复用缓存。
     let guard = cover_request_lock(cover_cache_file(&base, &path)).lock_owned().await;
     let permit = COVER_SLOTS.acquire().await.map_err(|e| e.to_string())?;
     tokio::task::spawn_blocking(move || {

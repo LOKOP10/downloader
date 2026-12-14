@@ -1,4 +1,4 @@
-//! Windows 系统代理探测、手动/直连切换与本地回环白名单（对齐 Python `proxy.py`）。
+//! Windows 系统代理、手动代理与本地回环直连。
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -360,10 +360,6 @@ mod tests {
         assert!(is_pcdn_url("https://x.bilivideo.cn:8082/b.m4s"));
         assert!(is_pcdn_url("https://cn-jsnj-fx-02-02.bilivideo.com:4483/a.m4s"));
         assert!(!is_pcdn_url("https://upos-sz-mirrorhwo1.bilivideo.com:443/upgcxcode/a.m4s"));
-        // 非标准端口即边缘节点：8082 / 4483 是 PCDN 常用端口
-        assert!(is_pcdn_url("https://x.bilivideo.cn:8082/b.m4s"));
-        assert!(is_pcdn_url("https://cn-jsnj-fx-02-02.bilivideo.com:4483/a.m4s"));
-        assert!(!is_pcdn_url("https://upos-sz-mirrorhwo1.bilivideo.com:443/upgcxcode/a.m4s"));
 
         let pm = ProxyManager::new(ProxyMode::Manual, "127.0.0.1:7897");
         assert_eq!(pm.active_proxy_for("https://www.youtube.com/watch?v=1").as_deref(), Some("http://127.0.0.1:7897"));
@@ -382,4 +378,3 @@ mod tests {
         );
     }
 }
-

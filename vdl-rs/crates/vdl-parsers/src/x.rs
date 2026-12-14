@@ -3,6 +3,7 @@ use crate::{check_http_block, ParseBlockReason};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::Duration;
 use vdl_core::domain::{host_is, Platform, DEFAULT_USER_AGENT};
 use vdl_core::http_pool::HttpPool;
@@ -16,9 +17,54 @@ const TW_GQL_QUERY_IDS: &[&str] = &[
     "xOhkmRac04YFZmOzU9PJHg",
 ];
 
+static TW_GQL_ID_CACHE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn gql_query_candidates() -> Vec<String> {
+    let mut list = Vec::with_capacity(TW_GQL_QUERY_IDS.len() + 1);
+    if let Some(cached) = TW_GQL_ID_CACHE
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+    {
+        if !cached.is_empty() {
+            list.push(cached);
+        }
+    }
+    for &qid in TW_GQL_QUERY_IDS {
+        if !list.iter().any(|x| x == qid) {
+            list.push(qid.to_string());
+        }
+    }
+    list
+}
+
+fn cache_working_gql_id(qid: &str) {
+    if !qid.is_empty() {
+        if let Ok(mut guard) = TW_GQL_ID_CACHE.get_or_init(|| RwLock::new(None)).write() {
+            *guard = Some(qid.to_string());
+        }
+    }
+}
+
 pub fn extract_tweet_id(url: &str) -> Option<String> {
-    let re = Regex::new(r"(?i)/(?:status|statuses)/(\d+)").unwrap();
-    re.captures(url).map(|c| c[1].to_string())
+    // 常见链接只需按路径段扫描。非 ASCII 文本保留 Unicode 大小写和数字匹配。
+    if url.is_ascii() {
+        let mut expect_id = false;
+        for part in url.split('/').skip(1) {
+            if expect_id {
+                let end = part.bytes().take_while(u8::is_ascii_digit).count();
+                if end > 0 {
+                    return Some(part[..end].to_owned());
+                }
+            }
+            expect_id = part.eq_ignore_ascii_case("status") || part.eq_ignore_ascii_case("statuses");
+        }
+        return None;
+    }
+    static STATUS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)/(?:status|statuses)/(\d+)").unwrap());
+    STATUS.captures(url).map(|c| c[1].to_string())
 }
 
 fn syndication_token(id: &str) -> String {
@@ -73,8 +119,9 @@ fn clean_x_title(raw: &str, fallback: &str) -> String {
     if trimmed.is_empty() {
         return fallback.to_string();
     }
-    let re_tco = Regex::new(r"\s*https?://t\.co/\w+").unwrap();
-    let cleaned = re_tco.split(trimmed).next().unwrap_or(trimmed).trim();
+    static TCO: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\s*https?://t\.co/\w+").unwrap());
+    let cleaned = TCO.split(trimmed).next().unwrap_or(trimmed).trim();
     if cleaned.is_empty() {
         fallback.to_string()
     } else {
@@ -83,8 +130,9 @@ fn clean_x_title(raw: &str, fallback: &str) -> String {
 }
 
 fn format_x_quality_label(url: &str, bitrate: u64) -> String {
-    let dim_re = Regex::new(r"/(\d{2,5})x(\d{2,5})/").unwrap();
-    let dim = dim_re
+    static DIMENSIONS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"/(\d{2,5})x(\d{2,5})/").unwrap());
+    let dim = DIMENSIONS
         .captures(url)
         .map(|c| format!("{}×{}", &c[1], &c[2]))
         .unwrap_or_default();
@@ -163,6 +211,7 @@ pub fn parse_tweet_media_json(tweet_id: &str, data: &Value) -> Option<VideoInfo>
 
     let mut duration_ms = json_u64(&data["video"]["durationMs"]);
     let mut mp4s: Vec<(u64, String)> = Vec::new();
+    let mut clips = Vec::new();
     let mut image_urls: Vec<String> = Vec::new();
     let mut cover_url = String::new();
 
@@ -179,20 +228,23 @@ pub fn parse_tweet_media_json(tweet_id: &str, data: &Value) -> Option<VideoInfo>
                 }
             }
             if mtype == "video" || mtype == "animated_gif" {
-                let d_ms = json_u64(&m["video_info"]["duration_millis"]);
-                if duration_ms == 0 && d_ms > 0 {
-                    duration_ms = d_ms;
-                }
-                if let Some(variants) = m["video_info"]["variants"].as_array() {
-                    for v in variants {
-                        let ct = v["content_type"].as_str().unwrap_or("");
-                        if ct.starts_with("video/mp4") {
-                            if let Some(u) = v["url"].as_str() {
-                                let br = json_u64(&v["bitrate"]);
-                                mp4s.push((br, u.replace("\\u0026", "&")));
-                            }
-                        }
+                // 同一条推文中不同视频使用各自的时长和变体，保持原帖顺序。
+                let mut variants = Vec::new();
+                for v in m["video_info"]["variants"].as_array().into_iter().flatten() {
+                    if !v["content_type"].as_str().unwrap_or("").starts_with("video/mp4") {
+                        continue;
                     }
+                    if let Some(u) = v["url"].as_str().filter(|u| !u.is_empty()) {
+                        variants.push((json_u64(&v["bitrate"]), u.replace("\\u0026", "&")));
+                    }
+                }
+                if !variants.is_empty() {
+                    let ms = json_u64(&m["video_info"]["duration_millis"]);
+                    if clips.is_empty() {
+                        if ms > 0 { duration_ms = ms; }
+                        if let Some(url) = m["media_url_https"].as_str() { cover_url = url.into(); }
+                    }
+                    clips.push((ms, variants));
                 }
             } else if let Some(iu) = m["media_url_https"].as_str() {
                 let orig = if iu.contains('?') {
@@ -206,7 +258,7 @@ pub fn parse_tweet_media_json(tweet_id: &str, data: &Value) -> Option<VideoInfo>
     }
 
     // 兼容 Syndication 顶层 `video.variants` / `photos` 字段
-    if mp4s.is_empty() {
+    if clips.is_empty() {
         if let Some(variants) = data["video"]["variants"].as_array() {
             for v in variants {
                 let ct = v["type"]
@@ -247,20 +299,32 @@ pub fn parse_tweet_media_json(tweet_id: &str, data: &Value) -> Option<VideoInfo>
         }
     }
 
-    mp4s.sort_by_key(|x| std::cmp::Reverse(x.0));
+    if !mp4s.is_empty() {
+        clips.push((duration_ms, mp4s));
+    }
     let mut seen_urls = HashSet::new();
-    let mut quality_options: Vec<(String, String)> = Vec::new();
-    let mut quality_sizes: HashMap<String, u64> = HashMap::new();
-    for (br, u) in mp4s {
-        if !u.is_empty() && seen_urls.insert(u.clone()) {
-            let lbl = format_x_quality_label(&u, br);
-            if br > 0 && duration_ms > 0 {
-                let est = ((br as f64) * (duration_ms as f64 / 1000.0) / 8.0) as u64;
-                if est > 0 {
-                    quality_sizes.insert(u.clone(), est);
-                }
+    let mut quality_options = Vec::new();
+    let mut quality_sizes = HashMap::new();
+    let mut clip_groups = HashMap::new();
+    let mut extra = HashMap::new();
+    let multi = clips.len() > 1;
+    if multi {
+        extra.insert("quality_notice".into(), format!("这条帖子有 {} 段视频，请按视频编号选择画质。", clips.len()));
+    }
+    for (index, (ms, mut variants)) in clips.into_iter().enumerate() {
+        variants.sort_by_key(|x| std::cmp::Reverse(x.0));
+        for (br, url) in variants {
+            if url.is_empty() || !seen_urls.insert(url.clone()) { continue; }
+            let mut label = format_x_quality_label(&url, br);
+            if multi {
+                clip_groups.insert(url.clone(), index + 1);
+                label = format!("视频 {} · {label}", index + 1);
             }
-            quality_options.push((lbl, u));
+            let ms = if !multi { duration_ms } else { ms };
+            if br > 0 && ms > 0 {
+                quality_sizes.insert(url.clone(), br.saturating_mul(ms) / 8000);
+            }
+            quality_options.push((label, url));
         }
     }
 
@@ -289,6 +353,8 @@ pub fn parse_tweet_media_json(tweet_id: &str, data: &Value) -> Option<VideoInfo>
         quality,
         quality_options,
         quality_sizes,
+        clip_groups,
+        extra,
         image_urls,
         is_image,
         duration: duration_ms,
@@ -398,19 +464,37 @@ async fn fetch_x_graphql(pool: &HttpPool, tid: &str, ck: &str, has_auth: bool) -
     });
     let features = serde_json::json!({
         "creator_subscriptions_tweet_preview_api_enabled": true,
+        "tweetypie_unmention_optimization_enabled": true,
+        "responsive_web_edit_tweet_api_enabled": true,
+        "graphql_is_translatable_rweb_tweet_is_translatable_enabled": true,
         "view_counts_everywhere_api_enabled": true,
         "longform_notetweets_consumption_enabled": true,
+        "responsive_web_twitter_article_tweet_consumption_enabled": false,
+        "tweet_awards_web_tipping_enabled": false,
+        "freedom_of_speech_not_reach_fetch_enabled": true,
+        "standardized_nudges_misinfo": true,
+        "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": true,
+        "longform_notetweets_rich_text_read_enabled": true,
+        "longform_notetweets_inline_media_enabled": true,
         "responsive_web_graphql_exclude_directive_enabled": true,
-        "responsive_web_graphql_timeline_navigation_enabled": true
+        "verified_phone_label_enabled": false,
+        "responsive_web_media_download_video_enabled": false,
+        "responsive_web_graphql_skip_user_profile_image_extensions_enabled": false,
+        "responsive_web_graphql_timeline_navigation_enabled": true,
+        "responsive_web_enhance_cards_enabled": false
+    });
+    let field_toggles = serde_json::json!({
+        "withArticleRichContentState": false
     });
 
-    for qid in TW_GQL_QUERY_IDS {
+    for qid in gql_query_candidates() {
         let base_ep = format!("https://api.x.com/graphql/{qid}/TweetResultByRestId");
         let ep = url::Url::parse_with_params(
             &base_ep,
             [
                 ("variables", vars.to_string()),
                 ("features", features.to_string()),
+                ("fieldToggles", field_toggles.to_string()),
             ],
         )
         .map(|u| u.to_string())
@@ -437,6 +521,7 @@ async fn fetch_x_graphql(pool: &HttpPool, tid: &str, ck: &str, has_auth: bool) -
             if let Some(data) = read_x_json(resp).await? {
                 let result = &data["data"]["tweetResult"]["result"];
                 if let Some(info) = parse_tweet_graphql_result(tid, result) {
+                    cache_working_gql_id(&qid);
                     return Ok(Some(info));
                 }
             }
@@ -447,23 +532,32 @@ async fn fetch_x_graphql(pool: &HttpPool, tid: &str, ck: &str, has_auth: bool) -
 
 pub async fn fill_real_x_quality_sizes(pool: &HttpPool, info: &mut VideoInfo) -> Result<(), String> {
     let mut seen = HashSet::new();
-    let mut set = tokio::task::JoinSet::new();
+    let mut probed = false;
     for (_, url) in &info.quality_options {
         if url.is_empty() || !seen.insert(url.as_str()) {
             continue;
         }
-        let pool = pool.clone();
-        let url = url.clone();
-        set.spawn(async move {
-            let size = probe_single_url_size(&pool, &url).await;
-            (url, size)
-        });
+        // 按画质顺序逐个请求，收到访问限制后不再启动后续探测。
+        if let Some(real_size) = probe_single_url_size(pool, url).await? {
+            info.quality_sizes.insert(url.clone(), real_size);
+            probed = true;
+        }
     }
 
-    while let Some(result) = set.join_next().await {
-        if let Ok((url, size)) = result {
-            if let Some(real_size) = size? {
-                info.quality_sizes.insert(url, real_size);
+    // 多视频的总时长只描述第一段，不能用来重写其他段的码率和编号。
+    if probed && info.duration > 0 && info.clip_groups.is_empty() {
+        let dur_ms = info.duration as u128;
+        for (label, url) in &mut info.quality_options {
+            if let Some(&sz) = info.quality_sizes.get(url) {
+                if sz > 0 {
+                    let avg_bps = ((sz as u128).saturating_mul(8000) / dur_ms) as u64;
+                    *label = format_x_quality_label(url, avg_bps);
+                }
+            }
+        }
+        if !info.play_url.is_empty() {
+            if let Some((updated_label, _)) = info.quality_options.iter().find(|(_, u)| u == &info.play_url) {
+                info.quality = updated_label.clone();
             }
         }
     }
@@ -471,28 +565,34 @@ pub async fn fill_real_x_quality_sizes(pool: &HttpPool, info: &mut VideoInfo) ->
 }
 
 async fn probe_single_url_size(pool: &HttpPool, url: &str) -> Result<Option<u64>, String> {
+    use reqwest::StatusCode;
+
     let Ok(client) = pool.http1_client_for(url) else {
         return Ok(None);
     };
     let headers = HttpPool::media_headers(url, "");
-    let Ok(head) = tokio::time::timeout(
+    let Ok(Ok(head)) = tokio::time::timeout(
         Duration::from_millis(2000),
         client.head(url).headers(headers.clone()).send(),
     ).await else {
         return Ok(None);
     };
-    if let Ok(resp) = head {
-        check_http_block(&resp, Platform::X)?;
-        if resp.status().is_success() {
-            if let Some(size) = resp.headers()
-                .get(reqwest::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
+    check_http_block(&head, Platform::X)?;
+    if head.status().is_success() {
+        if let Some(length) = head.headers().get(reqwest::header::CONTENT_LENGTH) {
+            let size = length.to_str().ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
-                .filter(|&n| n > 0)
-            {
-                return Ok(Some(size));
-            }
+                .filter(|&n| n > 0);
+            return Ok(size);
         }
+    }
+
+    // 仅在正常响应未提供长度或明确不支持 HEAD 时补发一次 Range。
+    if !matches!(
+        head.status(),
+        StatusCode::OK | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    ) {
+        return Ok(None);
     }
 
     let mut range_headers = headers;
@@ -504,7 +604,7 @@ async fn probe_single_url_size(pool: &HttpPool, url: &str) -> Result<Option<u64>
         return Ok(None);
     };
     check_http_block(&resp, Platform::X)?;
-    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+    if resp.status() == StatusCode::PARTIAL_CONTENT {
         let total = resp.headers()
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
@@ -516,6 +616,12 @@ async fn probe_single_url_size(pool: &HttpPool, url: &str) -> Result<Option<u64>
 }
 
 pub async fn parse_x_fast(pool: &HttpPool, url: &str, cookie: &str) -> Result<VideoInfo, String> {
+    let mut info = parse_x_media(pool, url, cookie).await?;
+    fill_real_x_quality_sizes(pool, &mut info).await?;
+    Ok(info)
+}
+
+pub(super) async fn parse_x_media(pool: &HttpPool, url: &str, cookie: &str) -> Result<VideoInfo, String> {
     let tid = extract_tweet_id(url).ok_or_else(|| "未能识别 X (Twitter) 推文 ID".to_string())?;
     let ck = clean_cookie(cookie);
     let has_auth = ck.split(';').any(|p| {
@@ -524,7 +630,7 @@ pub async fn parse_x_fast(pool: &HttpPool, url: &str, cookie: &str) -> Result<Vi
             .is_some_and(|(k, v)| k.trim() == "auth_token" && !v.trim().is_empty())
     });
 
-    let mut parsed = if has_auth {
+    let parsed = if has_auth {
         match fetch_x_graphql(pool, &tid, &ck, has_auth).await? {
             Some(info) => Some(info),
             None => fetch_x_syndication(pool, &tid).await?,
@@ -535,9 +641,6 @@ pub async fn parse_x_fast(pool: &HttpPool, url: &str, cookie: &str) -> Result<Vi
             None => fetch_x_graphql(pool, &tid, &ck, has_auth).await?,
         }
     };
-    if let Some(info) = &mut parsed {
-        fill_real_x_quality_sizes(pool, info).await?;
-    }
     parsed.ok_or_else(|| "X 纯 HTTP 快路径未能提取媒体（可能需要登录 Cookie 或刷新 queryId）".into())
 }
 
@@ -545,6 +648,17 @@ pub async fn parse_x_fast(pool: &HttpPool, url: &str, cookie: &str) -> Result<Vi
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tweet_ids_support_status_variants_and_require_digits() {
+        assert_eq!(extract_tweet_id("/name/STATUSES/042/photo/1").as_deref(), Some("042"));
+        assert_eq!(extract_tweet_id("/status/５６?s=20").as_deref(), Some("５６"));
+        assert_eq!(extract_tweet_id("/status/status/34a").as_deref(), Some("34"));
+        assert_eq!(extract_tweet_id("/ſtatus/1２").as_deref(), Some("1２"));
+        assert_eq!(extract_tweet_id("status/123"), None);
+        assert_eq!(extract_tweet_id("/status/foo"), None);
+        assert_eq!(extract_tweet_id("/nostatus/12"), None);
+    }
 
     #[test]
     fn graphql_extracts_new_core_author_stats_and_visibility_wrapper() {
@@ -592,6 +706,26 @@ mod tests {
         assert_eq!(info.duration, 72800);
         assert_eq!(info.quality_options[0].0, "720×1280 · 2176kbps MP4");
         assert!(info.quality_sizes[&info.play_url] > 10_000_000);
+    }
+
+    #[test]
+    fn separate_videos_do_not_masquerade_as_quality_options() {
+        let media = |key: &str,rate,ms| json!({
+            "type":"video", "media_url_https":format!("https://img.test/{key}"),
+            "video_info":{"duration_millis":ms, "variants":[
+                {"bitrate":rate,"content_type":"video/mp4", "url":format!("https://video.test/{key}.mp4")}
+            ]}
+        });
+        let tweet = json!({"mediaDetails":[media("first",1_000_000,1000), media("second",4_000_000,2000)]});
+        let info = parse_tweet_media_json("10", &tweet).unwrap();
+        assert_eq!(info.play_url, "https://video.test/first.mp4");
+        assert_eq!(info.play_url_candidates.len(), 2);
+        assert!(info.quality_options[0].0.starts_with("视频 1 · "));
+        assert!(info.quality_options[1].0.starts_with("视频 2 · "));
+        assert_eq!(info.duration, 1000);
+        assert_eq!(info.cover_url, "https://img.test/first");
+        assert_eq!(info.size_of(&info.play_url_candidates[1]), 1_000_000);
+        assert!(info.extra["quality_notice"].contains("2 段视频"));
     }
 
     #[test]
@@ -668,6 +802,112 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
     }
 
+    async fn check_size_requests(
+        paths: &[&str],
+        script: &[(&str, &str)],
+    ) -> Result<Vec<Option<u64>>, String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use vdl_core::proxy::{ProxyManager, ProxyMode};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+        let mut info = VideoInfo {
+            quality_options: paths.iter()
+                .map(|path| (String::new(), format!("http://{addr}/{path}")))
+                .collect(),
+            ..Default::default()
+        };
+        let mut count = 0;
+        let serve = async {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                let request = lines.next_line().await.unwrap().unwrap();
+                let &(expected, reply) = script.get(count)
+                    .unwrap_or_else(|| panic!("多余请求 {request}"));
+                assert_eq!(request, format!("{expected} HTTP/1.1"));
+                let mut range = None;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let line = line.to_ascii_lowercase();
+                    if line.starts_with("range:") {
+                        assert!(range.replace(line).is_none());
+                    }
+                }
+                assert_eq!(range.as_deref(), expected.starts_with("GET ").then_some("range: bytes=0-0"));
+                count += 1;
+                // 空应答模拟对端读取请求后直接断开连接。
+                if !reply.is_empty() {
+                    let response = format!("HTTP/1.1 {reply}\r\nConnection: close\r\n\r\n");
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _ = serve => unreachable!(),
+            result = fill_real_x_quality_sizes(&pool, &mut info) => result,
+        };
+        assert_eq!(count, script.len());
+        result?;
+        Ok(info.quality_options.iter()
+            .map(|(_, url)| info.quality_sizes.get(url).copied())
+            .collect())
+    }
+
+    #[tokio::test]
+    async fn fill_real_x_quality_sizes_stops_on_blocked_head_or_range() {
+        for (reply, reason) in [
+            ("429 Too Many Requests", ParseBlockReason::RateLimited),
+            ("503 Service Unavailable\r\nRetry-After: 60", ParseBlockReason::RateLimited),
+            ("401 Unauthorized", ParseBlockReason::LoginRequired),
+            ("403 Forbidden", ParseBlockReason::AccessDenied),
+            ("403 Forbidden\r\ncf-mitigated: challenge", ParseBlockReason::VerificationRequired),
+        ] {
+            let error = check_size_requests(&["a", "b"], &[("HEAD /a", reply)]).await.unwrap_err();
+            assert_eq!(crate::parse_block_reason(&error), Some(reason));
+            let error = check_size_requests(&["a", "b"], &[
+                ("HEAD /a", "405 Method Not Allowed"),
+                ("GET /a", reply),
+            ]).await.unwrap_err();
+            assert_eq!(crate::parse_block_reason(&error), Some(reason));
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_real_x_quality_sizes_skips_range_after_errors() {
+        for reply in [
+            "200 OK\r\nContent-Length: 0",
+            "204 No Content",
+            "404 Not Found",
+            "500 Internal Server Error",
+            "503 Service Unavailable",
+            "",
+        ] {
+            let sizes = check_size_requests(&["a", "b"], &[
+                ("HEAD /a", reply),
+                ("HEAD /b", "200 OK\r\nContent-Length: 42"),
+            ]).await.unwrap();
+            assert_eq!(sizes, [None, Some(42)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_real_x_quality_sizes_probes_each_url_once_in_order() {
+        let sizes = check_size_requests(&["a", "b", "a", "c"], &[
+            ("HEAD /a", "200 OK\r\nContent-Length: 10"),
+            ("HEAD /b", "200 OK"),
+            ("GET /b", "206 Partial Content\r\nContent-Range: bytes 0-0/20"),
+            ("HEAD /c", "501 Not Implemented"),
+            ("GET /c", "206 Partial Content\r\nContent-Range: bytes 0-0/30"),
+        ]).await.unwrap();
+        assert_eq!(sizes, [Some(10), Some(20), Some(10), Some(30)]);
+    }
+
     #[tokio::test]
     async fn fill_real_x_quality_sizes_replaces_bitrate_estimate_with_real_length() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -721,5 +961,49 @@ mod tests {
         fill_real_x_quality_sizes(&pool, &mut info).await.unwrap();
         assert_eq!(info.quality_sizes[&u_hd], 8_999_099);
         assert_eq!(info.quality_sizes[&u_sd], 4_499_541);
+    }
+
+    #[tokio::test]
+    async fn fill_real_x_quality_sizes_updates_bitrate_labels_when_duration_known() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use vdl_core::proxy::{ProxyManager, ProxyMode};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 112800000\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let u_hd = format!("http://127.0.0.1:{port}/vid/1080x1800/a.mp4");
+        let mut info = VideoInfo {
+            play_url: u_hd.clone(),
+            quality: "1080×1800 · 10368kbps MP4".into(),
+            duration: 204_300,
+            quality_options: vec![("1080×1800 · 10368kbps MP4".into(), u_hd.clone())],
+            quality_sizes: HashMap::from([(u_hd.clone(), 264_772_800)]),
+            ..Default::default()
+        };
+
+        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+        fill_real_x_quality_sizes(&pool, &mut info).await.unwrap();
+        assert_eq!(info.quality_sizes[&u_hd], 112_800_000);
+        // 112_800_000 * 8000 / 204_300 = 4_417_033 bps -> 4417kbps
+        assert_eq!(info.quality_options[0].0, "1080×1800 · 4417kbps MP4");
+        assert_eq!(info.quality, "1080×1800 · 4417kbps MP4");
+    }
+
+    #[test]
+    fn gql_query_cache_prioritizes_last_working_id() {
+        cache_working_gql_id("nBS-WpgA6ZG0CyNHD517JQ");
+        let candidates = gql_query_candidates();
+        assert_eq!(candidates.first().map(String::as_str), Some("nBS-WpgA6ZG0CyNHD517JQ"));
+        assert_eq!(candidates.len(), TW_GQL_QUERY_IDS.len());
     }
 }

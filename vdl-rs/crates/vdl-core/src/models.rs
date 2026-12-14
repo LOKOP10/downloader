@@ -1,4 +1,4 @@
-//! 核心数据模型、判重与格式化辅助函数（完全对齐 Python `models.py` 字段语义）。
+//! 媒体数据模型、判重与格式化辅助函数。
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -38,9 +38,12 @@ pub struct VideoInfo {
     pub play_url: String,
     #[serde(default)]
     pub play_url_candidates: Vec<String>,
-    /// 保留与 Python 一致的 `(label, url)` 序列化兼容性
+    /// 画质选项按 `(label, url)` 序列化。
     #[serde(default)]
     pub quality_options: Vec<(String, String)>,
+    /// 多视频帖的分组编号。只有同一段视频的不同码率可以互作预览。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub clip_groups: HashMap<String, usize>,
     #[serde(default)]
     pub quality_sizes: HashMap<String, u64>,
     #[serde(default)]
@@ -83,7 +86,7 @@ fn default_source() -> String {
     "douyin".to_string()
 }
 
-/// 将连续的 Windows 路径非法字符折叠为单个 `_`，并按字符数截断（等价 Python `re.sub(r'[\\/:*?"<>|\r\n]+', "_", s)[:max_chars]`）。
+/// 连续的 Windows 非法文件名字符合并为一个下划线，按字符数截断。
 pub fn sanitize_filename_part(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -503,7 +506,7 @@ pub fn parse_preview_meta(label: &str) -> (u32, u32, bool) {
     (height, fps, is_av1)
 }
 
-/// 为下载前预览挑选流畅画质（>1080p 或 AV1 时优先切到 720p/1080p H.264，对齐 Python `select_preview_option`）。
+/// 预览优先选择较流畅的 720p 或 1080p H.264。
 /// 返回 `(preview_label, preview_url, downgraded_from_label)`。
 pub fn select_preview_option(
     info: &VideoInfo,
@@ -532,7 +535,9 @@ pub fn select_preview_option(
 
     let mut best_idx: Option<usize> = None;
     let mut best_score: Option<(u8, u8, u32, u32)> = None;
-    for (idx, (lab, _)) in options.iter().enumerate() {
+    let group = info.clip_groups.get(&orig_url);
+    for (idx, (lab, url)) in options.iter().enumerate() {
+        if info.clip_groups.get(url) != group { continue; }
         let (h, fps, av1) = parse_preview_meta(lab);
         if h == 0 || h > 1080 {
             continue;
@@ -650,6 +655,24 @@ mod tests {
     fn sanitize_filename_part_collapses_consecutive_invalid_chars_and_truncates() {
         assert_eq!(sanitize_filename_part("a//b:c\r\nd", 20), "a_b_c_d");
         assert_eq!(sanitize_filename_part("测试标题很长很长", 4), "测试标题");
+    }
+
+    #[test]
+    fn preview_never_switches_to_a_different_clip() {
+        let mut info = VideoInfo {
+            quality_options: vec![
+                ("视频 1 · 3840×2160".into(), "hi1".into()),
+                ("视频 2 · 1280×720".into(), "lo2".into()),
+            ],
+            clip_groups: HashMap::from([("hi1".into(), 1), ("lo2".into(), 2)]),
+            ..Default::default()
+        };
+        assert_eq!(select_preview_option(&info, 0).1, "hi1");
+        info.quality_options.push(("视频 1 · 640×360".into(), "lo1".into()));
+        info.clip_groups.insert("lo1".into(), 1);
+        let encoded = serde_json::to_string(&info).unwrap();
+        let decoded: VideoInfo = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(select_preview_option(&decoded, 0).1, "lo1");
     }
 
     #[test]
