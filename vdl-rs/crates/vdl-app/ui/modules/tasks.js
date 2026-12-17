@@ -117,11 +117,10 @@ document.querySelectorAll("#taskFilterTabs .seg-tab").forEach(btn => {
 });
 
 async function openComicFromTask(t) {
-  const isJm = (t.url || "").startsWith("jmcomic://");
-  const targetFolder = isJm ? t.save_path : parentDirOf(t.save_path);
+  const targetFolder = parentDirOf(t.save_path);
   if (!targetFolder) return toast("未找到漫画文件夹路径");
   try {
-    const r = await rpc("library.manga.add", { folder: targetFolder, library_root: false, title: isJm ? t.name : "" });
+    const r = await rpc("library.manga.add", { folder: targetFolder, library_root: false });
     const openDir = r.first_folder || targetFolder;
     switchPage("manga");
     await loadMangaLibrary();
@@ -129,7 +128,7 @@ async function openComicFromTask(t) {
   } catch (e) { toast(e.message); }
 }
 
-function buildTaskActionButtons(ops, t, isJm, isImgGallery) {
+function buildTaskActionButtons(ops, t, isImgGallery) {
   ops.innerHTML = "";
   const addOp = (label, fn, cls = "") => {
     const b = document.createElement("button");
@@ -159,25 +158,22 @@ function buildTaskActionButtons(ops, t, isJm, isImgGallery) {
     addOp("重试", () => rpc("download.retry", { task_id: t.task_id }).catch(e => toast(e.message)));
   }
   if (t.status === "已完成") {
-    if ((isJm || isImgGallery) && t.save_path) {
+    if (isImgGallery && t.save_path) {
       addOp("阅读漫画", () => openComicFromTask(t), "btn-primary");
     } else {
       addOp("复制文件", () => rpc("download.copy_file", { path: t.save_path }).then(() => toast("文件已入剪贴板")).catch(e => toast(e.message)));
     }
     addOp("打开目录", () => rpc("system.open", { target: t.save_path, select: true }));
     addOp("删源文件", async () => {
-      const confirmDesc = isJm
-        ? `确定彻底删除本地文件夹及全部图片，并同步清理书架记录吗？（此操作不可撤销）\n${t.save_path}`
-        : isImgGallery
-          ? `确定删除此图片及同名关联封面吗？不会删除整个文件夹。\n${t.save_path}`
+      const confirmDesc = isImgGallery
+        ? `确定删除此图片及同名关联封面吗？不会删除整个文件夹。\n${t.save_path}`
         : `确定删除本地文件及关联封面吗？（此操作不可撤销）\n${t.save_path}`;
       const ok = await openConfirm("删除磁盘源文件", confirmDesc, "删除源文件");
       if (!ok) return;
       try {
-        if (isJm) releaseMangaReaderIfOpen(t.save_path);
         await rpc("download.delete_file", { task_id: t.task_id, path: t.save_path });
         removeTaskFromList(t.task_id);
-        toast(isJm ? "已从磁盘删除本子目录及关联记录" : "已从磁盘删除源文件");
+        toast("已从磁盘删除源文件");
       } catch (e) { toast(e.message); }
     }, "btn-danger");
   }
@@ -199,18 +195,17 @@ function patchTaskRow(row, t) {
   title.textContent = t.name;
   title.title = t.name;
   row.querySelector(".task-quality").textContent = t.quality || "";
-  const isJm = (t.url || "").startsWith("jmcomic://");
-  const progressUnit = isJm && t.total > 0 ? `${t.downloaded}/${t.total} 页` : `${fmtBytes(t.downloaded)} / ${fmtBytes(t.total)}`;
+  const progressUnit = `${fmtBytes(t.downloaded)} / ${fmtBytes(t.total)}`;
   const speedText = t.speed > 0 ? ` · ${fmtBytes(t.speed)}/s` : "";
   const errText = t.error ? ` · ${t.error}` : "";
   row.querySelector(".task-sub").textContent = `${pct}% · ${progressUnit}${speedText}${errText}`;
   row.querySelector(".progress-fill").style.width = `${pct}%`;
 
   const isImgGallery = /\.(jpg|jpeg|png|webp|gif)$/i.test(t.save_path || "") && !String(t.quality).includes("封面");
-  const btnSig = `${t.status}|${isJm ? 1 : 0}|${isImgGallery ? 1 : 0}|${t.save_path ? 1 : 0}`;
+  const btnSig = `${t.status}|${isImgGallery ? 1 : 0}|${t.save_path ? 1 : 0}`;
   if (row.dataset.btnSig !== btnSig) {
     row.dataset.btnSig = btnSig;
-    buildTaskActionButtons(row.querySelector(".row"), t, isJm, isImgGallery);
+    buildTaskActionButtons(row.querySelector(".row"), t, isImgGallery);
   }
 }
 

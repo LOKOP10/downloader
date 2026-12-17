@@ -40,11 +40,6 @@ pub(super) const SITE_PLATFORMS: &[SiteAccountSpec] = &[
         domain: "xiaohongshu.com",
     },
     SiteAccountSpec {
-        key: "jmcomic",
-        profile_dir: "edge_profile_jm",
-        domain: "18comic.vip",
-    },
-    SiteAccountSpec {
         key: "youtube",
         profile_dir: "edge_profile_yt",
         domain: "youtube.com",
@@ -58,7 +53,6 @@ fn cookie_for_key<'a>(cfg: &'a AppConfig, key: &str) -> &'a str {
         "instagram" => &cfg.ins_cookie,
         "bilibili" => &cfg.bili_cookie,
         "xiaohongshu" => &cfg.xhs_cookie,
-        "jmcomic" => &cfg.jm_cookie,
         "youtube" => &cfg.yt_cookie,
         _ => "",
     }

@@ -19,6 +19,15 @@ impl ProxyMode {
         }
     }
 
+    /// 空白手动地址没有可用的代理配置，沿用系统网络设置。显式直连始终优先。
+    pub fn effective(self, manual: &str) -> Self {
+        if self == Self::Manual && manual.trim().is_empty() {
+            Self::System
+        } else {
+            self
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::System => "system",
@@ -68,7 +77,7 @@ impl ProxyManager {
     pub fn new(mode: ProxyMode, manual: &str) -> Self {
         Self {
             inner: Arc::new(RwLock::new(ProxyState {
-                mode,
+                mode: mode.effective(manual),
                 manual: manual.to_string(),
                 cache: None,
             })),
@@ -76,6 +85,7 @@ impl ProxyManager {
     }
 
     pub fn configure(&self, mode: ProxyMode, manual: &str) {
+        let mode = mode.effective(manual);
         let mut g = self.inner.write().expect("proxy lock poisoned");
         if g.mode != mode || g.manual != manual {
             g.mode = mode;
@@ -346,6 +356,20 @@ mod tests {
         assert_eq!(normalize_manual("http://127.0.0.1:7897/"), "127.0.0.1:7897");
         assert_eq!(normalize_manual("bad_port:99999"), "");
         assert_eq!(normalize_manual("localhost:7890"), "localhost:7890");
+    }
+
+    #[test]
+    fn blank_manual_address_uses_system_and_explicit_off_stays_direct() {
+        let pm = ProxyManager::new(ProxyMode::Manual, "  ");
+        assert_eq!(pm.mode(), ProxyMode::System);
+        pm.configure(ProxyMode::Manual, "8080");
+        assert_eq!(pm.mode(), ProxyMode::Manual);
+        assert_eq!(pm.active_proxy().as_deref(), Some("http://127.0.0.1:8080"));
+        pm.configure(ProxyMode::Manual, "");
+        assert_eq!(pm.mode(), ProxyMode::System);
+        pm.configure(ProxyMode::Off, "");
+        assert_eq!(pm.mode(), ProxyMode::Off);
+        assert!(pm.active_proxy().is_none());
     }
 
     #[test]

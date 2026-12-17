@@ -10,8 +10,7 @@ const PLATFORMS = [
   ["x", "X (Twitter)", "x_cookie"],
   ["instagram", "Instagram", "ins_cookie"],
   ["xiaohongshu", "小红书", "xhs_cookie"],
-  ["youtube", "YouTube", "yt_cookie"],
-  ["jmcomic", "禁漫天堂", "jm_cookie"]
+  ["youtube", "YouTube", "yt_cookie"]
 ];
 let seq = 1;
 const pending = new Map();
@@ -26,11 +25,6 @@ const state = {
   completedToastSeen: new Set(),
   currentInfo: null,
   previewOptions: [],
-  jmSessionId: "",
-  jmChapters: [],
-  jmChapterIdx: 0,
-  jmPageIdx: 0,
-  jmPageCount: 0,
   taskFilter: "all",
   videoItems: [],
   filteredVideos: [],
@@ -88,7 +82,11 @@ window.__vdlDispatch = (msg) => {
     if (p) {
       pending.delete(msg.id);
       if (msg.ok) p.resolve(msg.data);
-      else p.reject(new Error(msg.error || "未知错误"));
+      else {
+        const error = new Error(msg.error || "未知错误");
+        error.workPage = msg.data?.work_page;
+        p.reject(error);
+      }
     }
   } else if (msg.type === "task_snapshot") {
     onTaskSnapshotEvent(msg.tasks);
@@ -318,10 +316,11 @@ function updateRailTelemetry() {
   if (pxLed && pxTxt) {
     const mode = state.config?.proxy_mode || "system";
     const desc = state.proxyDesc;
+    const manualEmpty = mode === "manual" && !String(state.config?.proxy_value || "").trim();
     if (mode === "off") {
       pxLed.className = "led-dot";
       pxTxt.textContent = "直连";
-    } else if (mode === "manual") {
+    } else if (mode === "manual" && !manualEmpty) {
       pxLed.className = "led-dot live";
       pxTxt.textContent = "手动";
     } else if (!desc || desc.includes("正在检测")) {
@@ -515,7 +514,7 @@ function sourceLabel(source) {
   const known = {
     douyin: "DY", bilibili: "BILI", x: "X", instagram: "IG",
     xiaohongshu: "XHS", youtube: "YT", pornhub: "PH",
-    hanime1: "HN", jmcomic: "JM"
+    hanime1: "HN"
   };
   if (known[s]) return known[s];
   const host = s.replace(/^https?:\/\//, "").split("/")[0].replace(/^www\./, "");

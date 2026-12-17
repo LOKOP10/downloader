@@ -121,10 +121,10 @@
         <div class="console-panel">
           <div class="command-bar">
             <svg class="cmd-prefix" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M10 14l4-4M7 12l-3 3a4 4 0 005.7 5.7l4.4-4.4a4 4 0 000-5.6M17 12l3-3a4 4 0 10-5.7-5.7L10 7.6a4 4 0 000 5.7"/></svg>
-            <input class="input cmd-input grow" id="shareInput" aria-label="视频链接、分享文案或漫画车号" placeholder="粘贴视频链接、分享文案或漫画车号" />
-            <button class="btn" id="btnPasteParse"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 4H3v14h14V4h-3m-7-2h6v4H7zM6 10h8m-8 4h5"/></svg>剪贴板解析</button>
+            <input class="input cmd-input grow" id="shareInput" aria-label="视频链接或分享文案" placeholder="粘贴视频链接或分享文案" />
+            <button class="btn" id="btnPasteParse" title="粘贴并解析链接或分享文案"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 4H3v14h14V4h-3m-7-2h6v4H7zM6 10h8m-8 4h5"/></svg>从剪贴板粘贴</button>
             <button class="btn" id="btnClearInput">清空</button>
-            <button class="btn btn-primary" id="btnParse">解析信号<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10h15M11 4l6 6-6 6"/></svg></button>
+            <button class="btn btn-primary" id="btnParse" title="解析链接">解析信号<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 10h15M11 4l6 6-6 6"/></svg></button>
           </div>
           <div id="parseStatus" class="telemetry-bar" role="status">就绪，等待输入</div>
         </div>
@@ -139,7 +139,7 @@
             <div class="ridge-marker" aria-hidden="true"><i></i><i></i><i></i></div>
           </div>
           <div class="source-rail">
-            <div class="source-label"><span>支持平台</span><span class="source-count">09</span></div>
+            <div class="source-label"><span>支持平台</span><span class="source-count">08</span></div>
             <ul class="source-list">
             <li><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M10 2h4c.2 3 2.2 5 5.3 5.4V11a10 10 0 01-5.4-2v6.4A6.5 6.5 0 117.4 9v3.6a2.9 2.9 0 102.6 2.9z"/></svg><span>抖音</span></li>
             <li><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="15" rx="4"/><path d="M6 2l4 4m8-4-4 4M8 11v5m8-5v5"/></g></svg><span>Bilibili</span></li>
@@ -149,7 +149,6 @@
             <li><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M6 4h12q5 0 5 5v6q0 5-5 5H6q-5 0-5-5V9q0-5 5-5zm4 4v8l7-4z"/></svg><span>YouTube</span></li>
             <li><i aria-hidden="true">PH</i><span>Pornhub</span></li>
             <li><i aria-hidden="true">H</i><span>Hanime1</span></li>
-            <li><i aria-hidden="true">JM</i><span>禁漫</span></li>
             </ul>
           </div>
         </div>
@@ -181,21 +180,6 @@
               </div>
               <div class="preview-hint" id="previewHintBar" style="display:none"></div>
               <audio id="previewAudio" preload="metadata" style="display:none"></audio>
-              <div id="jmPreviewBar" class="jm-preview-bar" style="display:none">
-                <div class="row-wrap" style="justify-content:space-between;width:100%">
-                  <div class="row">
-                    <button class="btn btn-sm btn-primary" id="btnJmOpenPreview">在线预览本子</button>
-                    <select class="select" id="jmChapterSel" style="display:none;padding:4px 8px;font-size:12px"></select>
-                  </div>
-                  <div class="row" id="jmPageNav" style="display:none">
-                    <button class="btn btn-sm" id="btnJmPrevCh" title="上一话">«话</button>
-                    <button class="btn btn-sm" id="btnJmPrevPg">上一页</button>
-                    <span class="boot-pill" id="jmPageBadge">0 / 0</span>
-                    <button class="btn btn-sm" id="btnJmNextPg">下一页</button>
-                    <button class="btn btn-sm" id="btnJmNextCh" title="下一话">话»</button>
-                  </div>
-                </div>
-              </div>
               <div class="gallery-thumbs" id="galleryThumbs" style="display:none"></div>
             </div>
             <div class="meta-deck">
@@ -826,7 +810,7 @@
                 <option value="manual">手动代理</option>
                 <option value="off">直连</option>
               </select>
-              <input class="input mono" id="cfgProxyVal" aria-label="代理地址" placeholder="127.0.0.1:7897" style="width:150px" />
+              <input class="input mono" id="cfgProxyVal" aria-label="代理地址" placeholder="留空跟随系统" title="填写主机和端口或本机端口，例如 127.0.0.1:7897。留空时跟随系统。" style="width:150px" />
               <button class="btn btn-sm" id="btnReprobeProxy">检测</button>
             </div>
           </div>

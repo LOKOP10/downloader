@@ -1,4 +1,4 @@
-//! Instagram / 小红书 / Hanime1 / YouTube / 禁漫 原生快路径与识别规则。
+//! Instagram / 小红书 / Hanime1 / YouTube 原生快路径与识别规则。
 use crate::douyin::find_key_recursive;
 use crate::{check_cloudflare_page, check_http_block, ParseBlockReason};
 use regex::Regex;
@@ -100,28 +100,6 @@ pub async fn parse_hanime1_fast(pool: &HttpPool, text: &str) -> Result<VideoInfo
         source: "hanime1".into(),
         ..Default::default()
     })
-}
-
-/// 从分享文案提取漫画作品编号。
-pub fn try_parse_jm(text: &str) -> Option<(&'static str, String)> {
-    let raw = text.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Some(c) = Regex::new(r"(?i)/photo/(\d+)").unwrap().captures(raw) {
-        return Some(("photo", c[1].to_string()));
-    }
-    if let Some(c) = Regex::new(r"(?i)/album/(\d+)").unwrap().captures(raw) {
-        return Some(("album", c[1].to_string()));
-    }
-    if let Some(c) = Regex::new(r"(?i)JM\s*(\d{2,})").unwrap().captures(raw) {
-        return Some(("album", c[1].to_string()));
-    }
-    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
-    if (2..=10).contains(&compact.len()) && compact.chars().all(|c| c.is_ascii_digit()) {
-        return Some(("album", compact));
-    }
-    None
 }
 
 const IG_APP_ID: &str = "936619743392459";
@@ -939,7 +917,10 @@ fn xhs_card_to_info(card: &Value, expected_note_id: &str) -> Option<VideoInfo> {
         aweme_id.clone()
     };
 
-    let author = card["user"]["nickname"].as_str().unwrap_or("").to_string();
+    let author = card["user"]["nickname"].as_str()
+        .filter(|name| !name.is_empty())
+        .or_else(|| card["user"]["nickName"].as_str())
+        .unwrap_or_default().to_string();
     let author_uid = card["user"]["userId"]
         .as_str()
         .or_else(|| card["user"]["user_id"].as_str())
@@ -982,7 +963,7 @@ fn xhs_card_to_info(card: &Value, expected_note_id: &str) -> Option<VideoInfo> {
         0
     };
 
-    // 同一 streamType 可含不同分辨率、编码或帧率。以独立媒体地址识别分档。
+    // 同一分辨率可以有不同编码。移动端流的 duration 为毫秒，笔记级时长仅精确到秒。
     if let Some(stream_map) = card["video"]["media"]["stream"].as_object() {
         let mut streams = Vec::new();
         for (kind, items) in stream_map {
@@ -1016,7 +997,8 @@ fn xhs_card_to_info(card: &Value, expected_note_id: &str) -> Option<VideoInfo> {
                 if fps > 0 { label.push_str(&format!(" · {fps}fps")); }
                 if bitrate >= 1000 { label.push_str(&format!(" · {}kbps", bitrate / 1000)); }
                 let rank = (w.min(h),w.max(h),fps,bitrate,size);
-                streams.push((rank, label, url, urls.take(32).collect::<Vec<_>>()));
+                let stream_ms = media_number(&item["duration"]);
+                streams.push((rank, label, url, urls.take(32).collect::<Vec<_>>(), stream_ms));
             }
         }
         streams.sort_by_key(|(rank,..)| std::cmp::Reverse(*rank));
@@ -1024,7 +1006,9 @@ fn xhs_card_to_info(card: &Value, expected_note_id: &str) -> Option<VideoInfo> {
         let mut quality_options = Vec::new();
         let mut quality_sizes = std::collections::HashMap::new();
         let mut url_backups = std::collections::HashMap::new();
-        for ((_, _, _, _, size), label, url, backups) in streams {
+        let mut best_ms = 0;
+        for ((_, _, _, _, size), label, url, backups, ms) in streams {
+            if best_ms == 0 { best_ms = ms; }
             if seen.insert(url.clone()) {
                 if size > 0 { quality_sizes.insert(url.clone(), size); }
                 quality_options.push((label, url.clone()));
@@ -1051,7 +1035,7 @@ fn xhs_card_to_info(card: &Value, expected_note_id: &str) -> Option<VideoInfo> {
                 quality_sizes,
                 url_backups,
                 source: "xiaohongshu".into(),
-                duration,
+                duration: if best_ms > 0 { best_ms } else { duration },
                 digg_count,
                 comment_count,
                 share_count,
@@ -1061,7 +1045,10 @@ fn xhs_card_to_info(card: &Value, expected_note_id: &str) -> Option<VideoInfo> {
         }
     }
 
-    // 2) 图集
+    // 视频的 imageList 可能只有一张封面，不能把它当作下载成功的图集。
+    if card["type"].as_str() == Some("video") {
+        return None;
+    }
     if let Some(arr) = imgs {
         let mut image_urls = Vec::new();
         for im in arr {
@@ -1083,7 +1070,7 @@ fn xhs_card_to_info(card: &Value, expected_note_id: &str) -> Option<VideoInfo> {
             if image_urls.iter().any(|u| u.contains("_wgth_")) {
                 vdl_core::applog::warn(
                     "parse",
-                    "小红书图集为游客态带水印版本（_wgth_），登录扫码后可获取无水印版本",
+                    "小红书返回带水印的公开图片",
                 );
             }
             return Some(VideoInfo {
@@ -1143,7 +1130,7 @@ async fn resolve_xhs_target(
         if !cookie.is_empty() {
             req = req.header("Cookie", cookie);
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
         check_http_block(&resp, Platform::Xiaohongshu)?;
         check_xiaohongshu_landing(resp.url())?;
         if resp.status().is_redirection() {
@@ -1162,13 +1149,16 @@ async fn resolve_xhs_target(
             cur = next.to_string();
             continue;
         }
-        let html = resp.text().await.map_err(|e| e.to_string())?;
+        let html = resp.text().await.map_err(|e| e.without_url().to_string())?;
         check_cloudflare_page(&html, Platform::Xiaohongshu)?;
         if let Some(m) = XHS_LANDING_RE.find(&html) {
             let landing = m.as_str().trim_end_matches(['.', ')', ',', ';', ']']).to_string();
             let (nid, tok) = extract_xhs_ids(&landing);
             if !nid.is_empty() && !tok.is_empty() && !visited.contains(&landing) {
-                return Ok(XhsTarget::Link { url: landing, note_id: nid });
+                return Ok(XhsTarget::Link {
+                    url: build_xhs_note_request_url(&landing, &nid, &tok),
+                    note_id: nid,
+                });
             }
         }
         // 短链直接返回笔记正文时复用响应，不再请求相同地址。
@@ -1178,18 +1168,29 @@ async fn resolve_xhs_target(
 }
 
 fn build_xhs_note_request_url(resolved_url: &str, note_id: &str, token: &str) -> String {
-    if !note_id.is_empty() && !token.is_empty() && !resolved_url.contains("xsec_token=") {
-        if let Ok(parsed) = Url::parse(resolved_url) {
-            let host = parsed.host_str().unwrap_or("");
-            if host_is(host, "xiaohongshu.com") || host_is(host, "xhslink.com") || host_is(host, "xhslink.cn") {
-                let encoded: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
-                return format!(
-                    "https://www.xiaohongshu.com/explore/{note_id}?xsec_token={encoded}&xsec_source=pc_share"
-                );
-            }
-        }
+    if note_id.is_empty() || token.trim().is_empty() {
+        return resolved_url.to_owned();
     }
-    resolved_url.to_string()
+    let Ok(mut parsed) = Url::parse(resolved_url) else { return resolved_url.to_owned() };
+    let host = parsed.host_str().unwrap_or_default();
+    if !["xiaohongshu.com", "xhslink.com", "xhslink.cn"].iter().any(|domain| host_is(host, domain)) {
+        return resolved_url.to_owned();
+    }
+    if !parsed.query_pairs().any(|(k, v)| k == "xsec_token" && !v.is_empty()) {
+        // 分享参数位于片段中时，恢复为该作品的标准分享链接。
+        let encoded: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
+        return format!("https://www.xiaohongshu.com/explore/{note_id}?xsec_token={encoded}&xsec_source=pc_share");
+    }
+    if parsed.query_pairs().any(|(k, v)| k == "xsec_source" && !v.trim().is_empty()) {
+        return resolved_url.to_owned();
+    }
+    // 分享来源为空时补上标准值。保留其余参数的原始编码和顺序。
+    let mut fields: Vec<_> = parsed.query().unwrap_or_default().split('&')
+        .filter(|field| !field.is_empty() && field.split('=').next() != Some("xsec_source"))
+        .collect();
+    fields.push("xsec_source=pc_share");
+    parsed.set_query(Some(&fields.join("&")));
+    parsed.into()
 }
 
 /// 小红书 SSR `__INITIAL_STATE__` + 短链跟随 + 多编码流快路径。
@@ -1202,7 +1203,7 @@ pub async fn parse_xiaohongshu_fast(
     let (html, expected_id) = match resolve_xhs_target(pool, url, &ck).await? {
         XhsTarget::Page { html, note_id } => (html, note_id),
         XhsTarget::Link { url: fetch_url, note_id } => {
-            let client = pool.client_for(&fetch_url).map_err(|e| e.to_string())?;
+            let client = pool.client_for(&fetch_url).map_err(|_| "无法创建小红书网页连接")?;
             let mut req = client
                 .get(&fetch_url)
                 .header("User-Agent", MOBILE_USER_AGENT)
@@ -1211,22 +1212,26 @@ pub async fn parse_xiaohongshu_fast(
             if !ck.is_empty() {
                 req = req.header("Cookie", ck);
             }
-            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
             check_http_block(&resp, Platform::Xiaohongshu)?;
             check_xiaohongshu_landing(resp.url())?;
-            let html = resp.text().await.map_err(|e| e.to_string())?;
+            let html = resp.text().await.map_err(|e| e.without_url().to_string())?;
             check_cloudflare_page(&html, Platform::Xiaohongshu)?;
             (html, note_id)
         }
     };
 
-    if let Some(info) = parse_xiaohongshu_page(&expected_id, &html) {
+    xhs_page_info(&expected_id, &html)
+}
+
+fn xhs_page_info(expected_id: &str, html: &str) -> Result<VideoInfo, String> {
+    if html.contains("当前内容仅支持在小红书 APP 内查看") && html.contains("not-found-container") {
+        return Err(ParseBlockReason::AccessDenied.error("小红书提示此笔记仅限 App 内查看，请在小红书 App 打开原分享链接"));
+    }
+    if let Some(info) = parse_xiaohongshu_page(expected_id, html) {
         return Ok(info);
     }
-    if let Some(info) = parse_xhs_og_fallback(&expected_id, &html) {
-        return Ok(info);
-    }
-    Err("小红书公开页面未提供可用媒体".into())
+    Err("小红书页面未提供可下载的媒体，请确认笔记仍可公开查看并重新复制分享链接".into())
 }
 
 fn check_xiaohongshu_landing(url: &Url) -> Result<(), String> {
@@ -1245,9 +1250,39 @@ fn check_xiaohongshu_landing(url: &Url) -> Result<(), String> {
     Ok(())
 }
 
+fn xhs_structured_note(card: &Value, expected_id: &str, html: &str) -> Option<VideoInfo> {
+    let actual = card["noteId"].as_str().or_else(|| card["note_id"].as_str());
+    if !expected_id.is_empty() && actual.is_some_and(|id| !id.is_empty() && id != expected_id) {
+        return None;
+    }
+    xhs_card_to_info(card, expected_id).or_else(|| {
+        let fallback = parse_xhs_og_fallback(expected_id, html)?;
+        if fallback.is_image && card["type"].as_str() == Some("video") {
+            return None;
+        }
+        Some(fallback)
+    })
+}
+
 fn parse_xiaohongshu_page(expected_note_id: &str, html: &str) -> Option<VideoInfo> {
-    if let Some(marker) = html.find("window.__INITIAL_STATE__=") {
+    if let Some(marker) = html.find("window.__INITIAL_STATE__") {
         if let Some(state) = extract_braced_json_object(html, marker, 2_000_000) {
+            // 优先读取当前作品，避免把推荐列表里的封面或其他笔记当成结果。
+            if let Some(card) = state.pointer("/noteData/data/noteData").filter(|v| v.is_object()) {
+                return xhs_structured_note(card, expected_note_id, html);
+            }
+            if let Some(map) = state.pointer("/note/noteDetailMap").and_then(Value::as_object) {
+                if let Some(entry) = map.get(expected_note_id) {
+                    return xhs_structured_note(&entry["note"], expected_note_id, html);
+                }
+                for entry in map.values() {
+                    let note = &entry["note"];
+                    if note["noteId"].as_str() == Some(expected_note_id) {
+                        return xhs_structured_note(note, expected_note_id, html);
+                    }
+                }
+                if !expected_note_id.is_empty() && !map.is_empty() { return None; }
+            }
             if let Some(items) = state["feed"]["undertakeNote"]["items"].as_array() {
                 for it in items {
                     if let Some(info) = xhs_card_to_info(&it["noteCard"], expected_note_id) {
@@ -1283,7 +1318,8 @@ fn parse_xiaohongshu_page(expected_note_id: &str, html: &str) -> Option<VideoInf
         }
     }
     if let Some(idx) = html.find("\"noteDetailMap\"") {
-        let slice_end = html.len().min(idx.saturating_add(4000));
+        let mut slice_end = html.len().min(idx.saturating_add(4000));
+        while !html.is_char_boundary(slice_end) { slice_end -= 1; }
         if let Some(m) = XHS_DETAIL_NOTE_RE.find(&html[idx..slice_end]) {
             let note_pos = idx + m.start() + "\"note\"".len();
             if let Some(card) = extract_braced_json_object(html, note_pos, 400_000) {
@@ -1293,7 +1329,7 @@ fn parse_xiaohongshu_page(expected_note_id: &str, html: &str) -> Option<VideoInf
             }
         }
     }
-    None
+    parse_xhs_og_fallback(expected_note_id, html)
 }
 
 fn parse_xhs_og_fallback(note_id: &str, html: &str) -> Option<VideoInfo> {
@@ -1326,7 +1362,7 @@ fn parse_xhs_og_fallback(note_id: &str, html: &str) -> Option<VideoInfo> {
 
     if let Some(mv) = XHS_OG_VIDEO_RE.captures(html) {
         let u = normalize_xhs_url(&mv[1]);
-        if u.starts_with("http") {
+        if http_media_url(&u) {
             return Some(VideoInfo {
                 aweme_id: if note_id.is_empty() { "xhs_note".into() } else { note_id.to_string() },
                 title,
@@ -1345,7 +1381,7 @@ fn parse_xhs_og_fallback(note_id: &str, html: &str) -> Option<VideoInfo> {
     }
     if let Some(mi) = XHS_OG_IMAGE_RE.captures(html) {
         let u = normalize_xhs_url(&mi[1]);
-        if u.starts_with("http") && !u.contains("picasso-static") {
+        if http_media_url(&u) && !u.contains("picasso-static") {
             return Some(VideoInfo {
                 aweme_id: if note_id.is_empty() { "xhs_note".into() } else { note_id.to_string() },
                 title,
@@ -1631,6 +1667,78 @@ mod tests {
         let original = parse_ig_page_meta_fallback(html, "other", true).unwrap();
         assert_eq!(original.play_url_candidates,["https://media.test/small"]);
         assert!(!original.quality.contains("最高"));
+    }
+
+    #[test]
+    fn xhs_app_only_is_not_a_cover_download() {
+        let page = r#"<div class="not-found-container">当前内容仅支持在小红书 APP 内查看</div>
+            <meta property="og:image" content="https://img.example/cover.jpg">"#;
+        let err = xhs_page_info("note", page).unwrap_err();
+        assert_eq!(parse_block_reason(&err), Some(ParseBlockReason::AccessDenied));
+        assert!(err.contains("App"));
+    }
+
+    #[test]
+    fn xhs_shared_links_fill_blank_source_but_keep_existing_fields() {
+        let id = "65a1b2c3d4e5f60708090a1b";
+        let base = format!("https://www.xiaohongshu.com/explore/{id}");
+        for suffix in ["", "&xsec_source=", "&xsec_source", "&xsec_source=%20"] {
+            let raw = format!("{base}?from=web&xsec_token=a%2Bb%3D{suffix}");
+            let link = build_xhs_note_request_url(&raw, id, "a+b=");
+            let parsed = Url::parse(&link).unwrap();
+            let pairs: Vec<_> = parsed.query_pairs().collect();
+            assert_eq!(pairs.len(), 3);
+            assert_eq!(pairs[0].1, "web");
+            assert_eq!(pairs[1].1, "a+b=");
+            assert_eq!(pairs[2].0, "xsec_source");
+            assert_eq!(pairs[2].1, "pc_share");
+        }
+        let valid = format!("{base}?xsec_token=example=&xsec_source=pc_feed&from=site");
+        assert_eq!(build_xhs_note_request_url(&valid, id, "example="), valid);
+        assert_eq!(build_xhs_note_request_url(&base, id, ""), base);
+        let other = "https://other.example/?xsec_token=demo&xsec_source=";
+        assert_eq!(build_xhs_note_request_url(other, id, "demo"), other);
+    }
+
+    #[test]
+    fn xhs_mobile_note_uses_its_own_streams_not_the_cover() {
+        let id = "65a1b2c3d4e5f60708090a1b";
+        let card = serde_json::json!({
+            "noteId":id, "type":"video", "desc":"短视频", "user":{"nickName":"测试作者"},
+            "imageList":[{"url":"https://img.example/cover.jpg"}],
+            "video":{"capa":{"duration":10},"media":{"stream":{
+                "h264":[{"width":720,"height":1280,"duration":10657,"masterUrl":"https://cdn.example/1.mp4"}],
+                "h265":[{"width":720,"height":1280,"duration":10657,"masterUrl":"https://cdn.example/2.mp4"}]
+            }}}
+        });
+        let data = serde_json::json!({"noteData":{"data":{"noteData":card}}});
+        let html = format!("<script>window.__INITIAL_STATE__={data}</script>");
+        let info = parse_xiaohongshu_page(id, &html).unwrap();
+        assert!(!info.is_image);
+        assert_eq!(info.quality_options.len(), 2);
+        assert_eq!(info.aweme_id, id);
+        assert_eq!(info.author, "测试作者");
+        assert_eq!(info.duration, 10657);
+        assert_eq!(info.title, "短视频");
+        assert!(parse_xiaohongshu_page("aaaaaaaaaaaaaaaaaaaaaaaa", &html).is_none());
+        let other = serde_json::json!({"noteId":id,"type":"video","imageList":[{"url":"https://img.example/cover.jpg"}]});
+        assert!(xhs_card_to_info(&other, id).is_none());
+        let wrapper = serde_json::json!({"noteData":{"data":{"noteData":other}}});
+        let html = format!(r#"<script>window.__INITIAL_STATE__={wrapper}</script><meta property="og:image" content="https://img.example/cover.jpg">"#);
+        assert!(xhs_page_info(id, &html).is_err(), "未取得视频时不应下载封面");
+        assert!(xhs_page_info("aaaaaaaaaaaaaaaaaaaaaaaa", &html).is_err());
+    }
+
+    #[test]
+    fn xhs_desktop_map_selects_the_requested_note() {
+        let id = "65a1b2c3d4e5f60708090a1b";
+        let data = serde_json::json!({"note":{"noteDetailMap":{
+            "aaaa":{"note":{"noteId":"aaaa","imageList":[{"url":"https://img.example/wrong.jpg"}]}},
+            (id):{"note":{"noteId":id,"imageList":[{"url":"https://img.example/right.jpg"}]}}
+        }}});
+        let html = format!("<script>window.__INITIAL_STATE__ = {data}</script>");
+        let info = parse_xiaohongshu_page(id, &html).unwrap();
+        assert_eq!(info.image_urls, ["https://img.example/right.jpg"]);
     }
 
     #[test]

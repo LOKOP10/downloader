@@ -126,6 +126,112 @@ window.addEventListener("load", () => {
       await until(() => el("parseStatus").textContent.includes("解析成功") && sel.options.length === count);
       check(sel.selectedIndex === 0, "未默认选中首档");
     };
+    // 等待后端收到第一条请求后再重复操作。由夹具决定回包时机，避免靠延时碰运气。
+    const input = el("shareInput"), status = el("parseStatus");
+    const enter = options => input.dispatchEvent(new KeyboardEvent("keydown", {key:"Enter", ...options}));
+    const press = () => el("btnParse").click();
+    const held = async () => {
+      window.heldRequest = false;
+      input.value = "sample-delayed";
+      press();
+      await until(() => window.heldRequest, "没有收到延迟样本");
+    };
+    const release = async (success = false) => {
+      window.releasedCount = null;
+      ask("test.release", {success});
+      await until(() => window.releasedCount !== null, "未释放本地样本");
+      return window.releasedCount;
+    };
+    const labels = Array.from(document.querySelectorAll(".source-list li span"), item => item.textContent);
+    check(labels.join("|") === "抖音|Bilibili|X|Instagram|小红书|YouTube|Pornhub|Hanime1", "首页站点列表异常");
+    check(document.querySelector(".source-count").textContent === "08", "首页站点计数不符");
+    const badges = [...document.querySelectorAll(".source-list i")];
+    check(badges.length === 2 && badges.every(badge => getComputedStyle(badge).fontStyle === "normal" &&
+      getComputedStyle(badge).backgroundColor !== "rgba(0, 0, 0, 0)"), "站点图标样式丢失");
+    input.value = "1443509";
+    input.dispatchEvent(new Event("input"));
+    check(!status.querySelector("button") && el("btnParse").textContent.trim() === "解析信号", "数字输入不应出现其他操作");
+    window.requestedWork = null;
+    window.__vdlDispatch({type:"clipboard_link", platform:"youtube", target:"https://youtu.be/Abc_def-123"});
+    check(el("btnClipSniffParse").textContent === "立即解析" && !window.requestedWork, "剪贴板提示应等待用户确认");
+    el("btnClipSniffClose").click();
+    input.value = "sample-delayed";
+    enter({repeat:true});
+    enter({isComposing:true});
+    await wait(0);
+    check(await release() === 0, "输入法确认或长按回车时误发解析");
+    await held();
+    press();
+    await wait(0);
+    enter({});
+    await wait(0);
+    const count = await release();
+    await until(() => status.dataset.mode === "error", "延迟错误没有回显");
+    await held();
+    input.value = "sample-edited";
+    input.dispatchEvent(new Event("input"));
+    await release();
+    const stale = status.dataset.mode !== "idle" || !!status.querySelector("button");
+    check(count === 1 && !stale, `单次输入提交 ${count} 次，编辑后显示过期结果 ${stale}`);
+    await held();
+    el("btnClearInput").click();
+    await release();
+    check(status.dataset.mode === "idle" && !input.value, "清除后回写过期内容");
+    await held();
+    check(await release() === 1, "完成后无法重新解析");
+    await until(() => status.dataset.mode === "error", "重新提交没有回显");
+    el("btnClearInput").click();
+    // 切换输入后，旧请求成功也不能覆盖新作品。
+    await held();
+    input.value = "sample-other";
+    input.dispatchEvent(new Event("input"));
+    await release(true);
+    check(status.dataset.mode === "idle" && !el("resultPanel").offsetHeight, "编辑后仍显示上一个成功结果");
+    await held();
+    input.value = "xiaohongshu";
+    input.dispatchEvent(new Event("input"));
+    enter({});
+    await until(() => status.dataset.mode === "ready" && sel.options.length === 3, "换作品后无法立即提交");
+    const currentStatus = status.textContent;
+    await release();
+    check(status.dataset.mode === "ready" && status.textContent === currentStatus &&
+      !status.querySelector("button") && el("resultPanel").offsetHeight, "旧错误覆盖了新作品");
+    await held();
+    check(!el("resultPanel").offsetHeight, "新解析开始后仍显示上一个下载入口");
+    await release();
+    await load("youtube-split", 3);
+    const splitVideo = el("previewStage").querySelector("video");
+    const splitAudio = el("previewAudio");
+    await until(() => splitVideo?.readyState >= 1 && splitAudio.readyState >= 1, "模拟分轨未加载");
+    check(sel.title.includes("2160p") && el("previewHintBar").textContent.includes("720p"), "4K 下载与 720p 预览选档混淆");
+    await Promise.race([splitVideo.play(), wait(4000).then(() => { throw new Error("本地视频未开始播放"); })]);
+    await until(() => splitVideo.currentTime > 0.1 && splitAudio.currentTime > 0.1, "分轨预览没有推进");
+    const before = [splitVideo.currentTime, splitAudio.currentTime];
+    await wait(250);
+    check(!splitVideo.paused && !splitAudio.paused && splitVideo.currentTime > before[0] && splitAudio.currentTime > before[1], "模拟分轨中途停播");
+    check(Math.abs(splitVideo.currentTime - splitAudio.currentTime) < 0.5, "模拟分轨位置不一致");
+    splitVideo.pause();
+    await until(() => splitAudio.paused, "暂停视频后仍有伴音");
+    for (const [share, canonical] of [
+      ["https://youtu.be/Abc_def-123?t=25", "https://www.youtube.com/watch?v=Abc_def-123"],
+      ["https://www.youtube.com/watch?v=Abc_def-123&list=RD", "https://www.youtube.com/watch?v=Abc_def-123"],
+    ]) {
+      el("shareInput").value = share;
+      el("btnParse").click();
+      await until(() => el("parseStatus").querySelector("button"), "未出现官网查看入口");
+      const action = el("parseStatus").querySelector("button");
+      check(action.offsetWidth > 0 && !el("parseStatus").textContent.includes("[access_denied]"), "受限提示显示异常");
+      check(el("shareInput").closest(".command-bar").querySelectorAll("button").length === 3, "受限时输入区按钮数异常");
+      check(!el("resultPanel").offsetHeight && !splitAudio.hasAttribute("src"), "受限时仍能下载上一条作品或伴音未释放");
+      check(status.textContent.includes("安全验证"), "受限原因丢失");
+      window.requestedWork = null;
+      action.click();
+      await until(() => window.requestedWork === canonical, "官网查看地址或触发方式不符");
+      check(window.workCommand === "system.open_work", "官网查看命令错误");
+      el("shareInput").value = "";
+      el("shareInput").dispatchEvent(new Event("input"));
+      check(!el("parseStatus").querySelector("button"), "编辑后没有清除旧作品入口");
+    }
     await load("single",1);
     check(el("parseStatus").textContent.includes("一个"), "缺少单流说明");
     check(!sel.value.includes("最高画质") && !sel.options[0].textContent.includes("最高画质"), "单条流误标最高");
@@ -213,7 +319,7 @@ window.addEventListener("load", () => {
     await load("bili-guest", 2);
     check(el("parseStatus").textContent.includes("未登录") && sel.title.includes("480P"), "未登录和 480P 提示不一致");
     check(el("biliAccount").textContent.includes("站点返回未登录"), "设置误报登录成功");
-    const buttons = [...el("shareInput").closest(".command-bar").parentElement.querySelectorAll("button")];
+    const buttons = [...el("shareInput").closest(".command-bar").querySelectorAll("button")];
     check(buttons.map(b => b.id).join(",") === "btnPasteParse,btnClearInput,btnParse", "首页输入区应只保留三个按钮");
     check(!el("toast").textContent.includes("Cannot read"), "入队时切换作品导致空对象");
     await wait(250);
@@ -329,11 +435,15 @@ window.addEventListener("load", () => {
       check(grid.querySelectorAll(".media-card").length === 2, "清除搜索没有恢复文件");
     }
     if (page === "settings") {
-      check(el("accountRows").children.length === 7, "站点设置未载入");
+      check(el("accountRows").children.length === 6, "站点设置未载入");
       check(el("biliAccount").querySelector(".btn-login").textContent === "官网登录", "设置登录入口缺失");
+      // 离线测试中内核探测会占用消息处理线程，完成后再发送截图请求。
       for (let i=0; i<150 && el("coreVerDesc").textContent.includes("检测中"); i++) await wait(80);
       check(el("coreVerDesc").textContent.includes("yt-dlp"), "内核状态未刷新");
       if (window.testExtended) {
+        el("accountRows").scrollIntoView({block:"center", behavior:"instant"});
+        check(el("biliAccount").querySelector(".btn-login").offsetWidth > 0, "官网登录按钮不可用");
+        await extraShot("accounts");
         stage.scrollTo({top:stage.scrollHeight, behavior:"instant"});
         check(stage.scrollTop + stage.clientHeight >= stage.scrollHeight - 1, "设置页未滚动到底部");
         await extraShot("bottom");
@@ -378,6 +488,7 @@ fn quality_sample(state: &AppState, key: &str, dir: &Path) -> serde_json::Value 
         ],
         "bili-guest" => &["480P 标清 · AVC", "360P 流畅 · AVC"],
         "bili-audio" => &["1080P · AVC", "720P · AVC", "480P · AVC"],
+        "youtube-split" => &["2160p · 30fps · AV1", "720p · 30fps", "480p"],
         "bilibili" => &[
             "4K 超清 · 3840×2160 · 60fps · AV1",
             "1080P 高码率 · 1920×1080 · AVC",
@@ -393,6 +504,7 @@ fn quality_sample(state: &AppState, key: &str, dir: &Path) -> serde_json::Value 
         source: match key {
             "single" => "douyin",
             "bili-guest" | "bili-audio" => "bilibili",
+            "youtube-split" => "youtube",
             _ => key,
         }
         .into(),
@@ -431,7 +543,7 @@ fn quality_sample(state: &AppState, key: &str, dir: &Path) -> serde_json::Value 
             .register_local_file(dir.join(format!("stream-{idx}.mp4")));
         info.quality_sizes
             .insert(address.clone(), (3 - idx as u64) * 1024 * 1024);
-        if key == "bili-audio" && idx < 2 {
+        if (key == "bili-audio" && idx < 2) || (key == "youtube-split" && idx == 1) {
             let audio = state.media_proxy.register_local_file(dir.join("test.wav"));
             info.audio_map.insert(address.clone(), audio);
         }
@@ -510,18 +622,57 @@ fn read_official_sample(
     ipc::preview_payload(state, &info, 1)
 }
 
+fn parse_failure_class(reply: &ipc::IpcResponse) -> Option<&'static str> {
+    if reply.ok {
+        return None;
+    }
+    // 诊断只输出稳定分类，不记录分享链接、参数或原始错误上下文。
+    Some(
+        reply
+            .error
+            .as_deref()
+            .and_then(vdl_parsers::parse_block_reason)
+            .map(|reason| reason.as_str())
+            .unwrap_or("parse_failed"),
+    )
+}
+
+#[test]
+fn parse_failures_are_distinct_from_playback_errors() {
+    let mut reply = ipc::IpcResponse {
+        id: 3,
+        ok: false,
+        data: None,
+        error: None,
+    };
+    for (message, kind) in [
+        ("[access_denied] HTTP 403", "access_denied"),
+        ("[verification_required] 需要验证", "verification_required"),
+        ("[login_required] 需要登录", "login_required"),
+        ("[rate_limited] 请稍后", "rate_limited"),
+        ("网络问题 https://example.invalid/hidden", "parse_failed"),
+    ] {
+        reply.error = Some(message.into());
+        assert_eq!(parse_failure_class(&reply), Some(kind));
+    }
+    reply.ok = true;
+    reply.error = None;
+    assert_eq!(parse_failure_class(&reply), None);
+}
+
 fn create_test_videos(dir: &Path) {
     use vdl_core::media_tools::webp::{self, WebpOptions};
-    // 一秒单声道 PCM 静音，走实际媒体代理，测试无需外部工具或网络。
-    let samples = 8_000u32;
+    // 两秒单声道静音，供本地合成视频做实际双轨播放测试。
+    let rate = 8_000u32;
+    let samples = 2 * rate;
     let mut wav = b"RIFF".to_vec();
     wav.extend((36 + samples).to_le_bytes());
     wav.extend(b"WAVEfmt ");
     wav.extend(16u32.to_le_bytes());
     wav.extend(1u16.to_le_bytes());
     wav.extend(1u16.to_le_bytes());
-    wav.extend(samples.to_le_bytes());
-    wav.extend(samples.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
     wav.extend(1u16.to_le_bytes());
     wav.extend(8u16.to_le_bytes());
     wav.extend(b"data");
@@ -533,8 +684,10 @@ fn create_test_videos(dir: &Path) {
         let image =
             image::RgbImage::from_fn(160, 90, |x, y| image::Rgb([x as u8, y as u8, 50 + 70 * i]));
         image.save(&source).unwrap();
+        // 静态 WebP 每帧 100 ms，独立音轨的预览使用 20 帧合成的两秒视频。
+        let sources = vec![source; if i == 1 { 20 } else { 1 }];
         webp::convert(
-            &[source],
+            &sources,
             &dir.join(format!("stream-{i}.mp4")),
             &WebpOptions {
                 background: "#fff".into(),
@@ -608,6 +761,7 @@ fn webview_renders_original_pages() {
     })
     .build(&window)
     .unwrap();
+    mute_test_window(&view);
     let mut layout_errors = Vec::new();
     let mut snapshot = |name: &str, params: &serde_json::Value| {
         let layout = params["layout"].as_str().expect("缺少截图尺寸");
@@ -631,6 +785,7 @@ fn webview_renders_original_pages() {
     let mut extra_shots = 0;
     let mut downloads = 0;
     let mut parses = 0;
+    let mut held_requests = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(if extended { 85 } else { 55 });
     loop {
         assert!(Instant::now() < deadline, "等待界面超时，已渲染 {shots} 页");
@@ -649,8 +804,9 @@ fn webview_renders_original_pages() {
             "test.error" => panic!("页面异常 {}", req.params),
             "test.done" => {
                 assert_eq!(shots, 14);
-                assert_eq!(extra_shots, if extended { 14 } else { 0 }, "扩展截图数量");
+                assert_eq!(extra_shots, if extended { 16 } else { 0 }, "扩展截图数量");
                 assert_eq!(parses, 1, "明确限制后不应再发请求");
+                assert!(held_requests.is_empty(), "仍有未确认的解析结果");
                 break;
             }
             "test.capture" => {
@@ -664,7 +820,7 @@ fn webview_renders_original_pages() {
                 let suffix = req.params["value"].as_str().unwrap();
                 assert!(matches!(
                     suffix,
-                    "links" | "menu" | "gif" | "frames" | "bottom" | "queue"
+                    "links" | "menu" | "gif" | "frames" | "bottom" | "queue" | "accounts"
                 ));
                 snapshot(&format!("page-{shots:02}-{suffix}.png"), &req.params);
                 extra_shots += 1;
@@ -716,6 +872,61 @@ fn webview_renders_original_pages() {
                 view.evaluate_script("window.gotWebScreenshot=true")
                     .unwrap();
             }
+            "system.open_work" => {
+                let text = req.params["text"].as_str().unwrap();
+                let url = vdl_parsers::official_work_page(text).unwrap();
+                assert_eq!(text, url);
+                assert!(url.starts_with("https://www.youtube.com/"));
+                let reply = ipc::IpcResponse {
+                    id: req.id,
+                    ok: true,
+                    data: Some(json!({"ok": true})),
+                    error: None,
+                };
+                let name = serde_json::to_string(&url).unwrap();
+                view.evaluate_script(&format!(
+                    "{}window.workCommand={};window.requestedWork={name};",
+                    reply_script(reply),
+                    serde_json::to_string(&req.cmd).unwrap()
+                ))
+                .unwrap();
+            }
+            "parse.share" if req.params["text"] == "sample-delayed" => {
+                held_requests.push(req.id);
+                view.evaluate_script("window.heldRequest=true").unwrap();
+            }
+            "test.release" => {
+                let count = held_requests.len();
+                let mut script = String::new();
+                for id in held_requests.drain(..) {
+                    let reply = if req.params["success"] == true {
+                        ipc::ipc_result(id, Ok(quality_sample(&state, "xiaohongshu", &dir)))
+                    } else {
+                        let error = vdl_parsers::ShareError {
+                            message: "[verification_required] 离线样本（HTTP 403）".into(),
+                            work_page: Some("https://www.youtube.com/watch?v=Abc_def-123".into()),
+                        };
+                        ipc::ipc_result(id, Err(error))
+                    };
+                    script.push_str(&reply_script(reply));
+                }
+                script.push_str(&format!("window.releasedCount={count};"));
+                view.evaluate_script(&script).unwrap();
+            }
+            "parse.share"
+                if req.params["prepare_preview"] != false
+                    && vdl_parsers::official_work_page(req.params["text"].as_str().unwrap())
+                        .is_some() =>
+            {
+                let text = req.params["text"].as_str().unwrap();
+                let url = vdl_parsers::official_work_page(text).unwrap();
+                let error = vdl_parsers::ShareError {
+                    message: "[verification_required] YouTube 需要安全验证".into(),
+                    work_page: Some(url),
+                };
+                let reply = ipc::ipc_result(req.id, Err(error));
+                view.evaluate_script(&reply_script(reply)).unwrap();
+            }
             "parse.share" if req.params["prepare_preview"] != false => {
                 let key = req.params["text"].as_str().unwrap();
                 let data = if key == "bili-site" {
@@ -749,12 +960,9 @@ fn webview_renders_original_pages() {
             "parse.share" => {
                 parses += 1;
                 assert_eq!(req.params["prepare_preview"], false);
-                let reply = ipc::IpcResponse {
-                    id: req.id,
-                    ok: false,
-                    data: None,
-                    error: Some("[rate_limited] 测试限流".into()),
-                };
+                let error = vdl_parsers::ShareError::from("[rate_limited] 测试限流".to_owned());
+                let reply = ipc::ipc_result(req.id, Err(error));
+                assert!(reply.data.is_none());
                 view.evaluate_script(&reply_script(reply)).unwrap();
             }
             "batch.resolve_user"
@@ -792,6 +1000,7 @@ fn webview_renders_original_pages() {
                 view.evaluate_script(&reply_script(reply)).unwrap();
             }
             "preview.select"
+            | "clipboard.suppress"
             | "settings.accounts"
             | "settings.update"
             | "library.videos.load"
@@ -817,17 +1026,48 @@ fn webview_renders_original_pages() {
     );
 }
 
+fn mute_test_window(web: &wry::WebView) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+    use windows::core::Interface;
+    unsafe {
+        web.controller()
+            .CoreWebView2()
+            .unwrap()
+            .cast::<ICoreWebView2_8>()
+            .unwrap()
+            .SetIsMuted(true)
+            .unwrap();
+    }
+}
+
 /// 手动联网验收。仅在显式指定样本和专用 VDL 站点目录时执行。
 #[test]
 #[ignore = "需要 B 站公开链接和 VDL 的专属官网登录目录"]
 fn bilibili_single_parse_from_home() {
+    let url = std::env::var("VDL_BILI_TEST_URL").unwrap();
+    let root = std::path::PathBuf::from(std::env::var_os("VDL_BILI_TEST_ROOT").unwrap());
+    assert!(root.join("bilibili-webview").is_dir());
+    assert!(url.starts_with("https://www.bilibili.com/video/BV"));
+    preview_public_video(&url, Some(root));
+}
+
+/// 手动验收公开单视频。只用新建的临时配置，复现空白手动代理的旧设置。
+#[test]
+#[ignore = "需要 VDL_PUBLIC_TEST_URL 指定公开的小红书或 YouTube 视频链接"]
+fn public_video_from_home() {
+    let url = std::env::var("VDL_PUBLIC_TEST_URL").unwrap();
+    assert!(matches!(
+        vdl_parsers::detect_platform(&url),
+        Ok(vdl_core::domain::Platform::Xiaohongshu | vdl_core::domain::Platform::Youtube)
+    ));
+    preview_public_video(&url, None);
+}
+
+fn preview_public_video(url: &str, official_root: Option<std::path::PathBuf>) {
     use tao::platform::run_return::EventLoopExtRunReturn;
     let viewport = test_viewport();
     let dir = std::path::PathBuf::from(std::env::var_os("VDL_UI_TEST_DIR").unwrap());
-    let root = std::path::PathBuf::from(std::env::var_os("VDL_BILI_TEST_ROOT").unwrap());
-    let url = std::env::var("VDL_BILI_TEST_URL").unwrap();
-    assert!(root.join("bilibili-webview").is_dir());
-    assert!(url.starts_with("https://www.bilibili.com/video/BV"));
+    let bili = official_root.is_some();
     fs::create_dir(&dir).unwrap();
     let mut builder = EventLoopBuilder::<UserEvent>::with_user_event();
     builder.with_any_thread(true);
@@ -844,13 +1084,17 @@ fn bilibili_single_parse_from_home() {
         app_base_dir: dir.clone(),
         config_path: dir.join("test.json"),
         seed_config_path: None,
-        profile_root_dir: root,
+        profile_root_dir: official_root.unwrap_or_else(|| dir.clone()),
     };
     let cfg = ConfigStore::load_or_default(&paths.config_path);
     cfg.update(|c| {
         c.clipboard_sniff = false;
         c.auto_copy_file = false;
         c.download_path = dir.to_string_lossy().into_owned();
+        if !bili {
+            c.proxy_mode = "manual".into();
+            c.proxy_value.clear();
+        }
     })
     .unwrap();
     let (tx, _) = tokio::sync::mpsc::unbounded_channel();
@@ -872,20 +1116,7 @@ fn bilibili_single_parse_from_home() {
             }
         })
         .build(&window).unwrap();
-    // 测试时只静音整个隐藏窗口，保留并实际播放页面中的独立音轨。
-    {
-        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
-        use windows::core::Interface;
-        unsafe {
-            web.controller()
-                .CoreWebView2()
-                .unwrap()
-                .cast::<ICoreWebView2_8>()
-                .unwrap()
-                .SetIsMuted(true)
-                .unwrap();
-        }
-    }
+    mute_test_window(&web);
     let mut official = bili_window::OfficialWindow::default();
     let mut parses = 0;
     let mut lookups = 0;
@@ -903,37 +1134,55 @@ fn bilibili_single_parse_from_home() {
             const mute = el("btnPreviewMute");
             const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
             const report = {label:sel.title, count:sel.options.length, selected:sel.selectedIndex,
-                buttons:input.parentElement.querySelectorAll("button").length,
-                status:el("parseStatus").textContent, split:!!audio.getAttribute("src"),
+                buttons:input.querySelectorAll("button").length,
+                status:el("parseStatus").dataset.mode, split:!!audio.getAttribute("src"),
                 visible:slider.offsetWidth > 0 && mute.offsetWidth > 0};
+            if (report.status !== "ready") {
+                report.stage = "parse";
+                report.failure = window.parseFailure || "parse_failed";
+                report.officialAction = !!el("parseStatus").querySelector("button");
+                el("shareInput").value = "";
+                window.ipc.postMessage(JSON.stringify({id:0,cmd:"test.result",params:report}));
+                return;
+            }
+            report.stage = "playback";
             try {
                 const level = n => {
                     slider.value = String(n);
                     slider.dispatchEvent(new Event("input", {bubbles: true}));
                 };
-                if (!video || !report.split || !report.visible) throw new Error("分轨预览未出现");
-                level(21);
+                if (!video) throw new Error("没有视频元素");
+                if (report.split) {
+                    if (!report.visible) throw new Error("分轨控件未出现");
+                    level(21);
+                }
                 await Promise.race([video.play(), wait(14000).then(() => { throw new Error("播放等待超时"); })]);
-                for (let i=0; i<80 && (audio.paused || audio.currentTime < 0.2); i++) await wait(100);
-                report.playing = !video.paused && !audio.paused && audio.readyState >= 2;
-                report.start = audio.currentTime;
-                report.initial = Math.round(audio.volume * 100);
-                mute.click();
-                await wait(120);
-                report.silent = audio.muted && video.muted;
-                mute.click();
-                await wait(120);
-                report.restored = !audio.muted && Math.round(audio.volume * 100) === 21;
-                level(63);
+                const track = report.split ? audio : video;
+                for (let i=0; i<80 && (track.paused || track.currentTime < 0.2); i++) await wait(100);
+                report.playing = !video.paused && !track.paused && track.readyState >= 2;
+                report.width = video.videoWidth;
+                report.height = video.videoHeight;
+                report.start = track.currentTime;
+                if (report.split) {
+                    report.initial = Math.round(audio.volume * 100);
+                    mute.click();
+                    await wait(120);
+                    report.silent = audio.muted && video.muted;
+                    mute.click();
+                    await wait(120);
+                    report.restored = !audio.muted && Math.round(audio.volume * 100) === 21;
+                    level(63);
+                }
                 await wait(400);
-                report.level = Math.round(audio.volume * 100);
-                report.end = audio.currentTime;
-                report.delta = Math.abs(video.currentTime - audio.currentTime);
+                report.level = Math.round(track.volume * 100);
+                report.end = track.currentTime;
+                report.delta = Math.abs(video.currentTime - track.currentTime);
                 report.readout = el("previewVolumeText").textContent;
             } catch(e) { report.error = e.name; }
             video?.pause();
             await wait(160);
-            report.paused = audio.paused;
+            report.paused = audio.paused && (!video || video.paused);
+            el("shareInput").value = "";
             window.ipc.postMessage(JSON.stringify({id:0,cmd:"test.result",params:report}));
         }, 400);
     "##;
@@ -970,8 +1219,13 @@ fn bilibili_single_parse_from_home() {
                             let sender = events.clone();
                             rt.spawn(async move {
                                 let reply = dispatch_ipc(st, req).await;
+                                let failure = parse_failure_class(&reply);
                                 let mut script = reply_script(reply);
-                                if parse { script.push_str(RESULT); }
+                                if parse {
+                                    let code = serde_json::to_string(&failure).unwrap();
+                                    script.push_str(&format!("window.parseFailure={code};"));
+                                    script.push_str(RESULT);
+                                }
                                 let _ = sender.send_event(UserEvent::EvalScript(script));
                             });
                         }
@@ -986,20 +1240,32 @@ fn bilibili_single_parse_from_home() {
     let result = status.expect("未能取得单击结果");
     println!("解析次数 {parses}，官网加载次数 {lookups}，返回 {result}");
     assert_eq!(parses, 1);
-    assert_eq!(lookups, 1);
+    if result["stage"] == "parse" {
+        panic!("站点解析未通过，未进入播放器，原因 {}", result["failure"]);
+    }
+    assert_eq!(lookups, usize::from(bili));
+    assert_eq!(result["stage"], "playback");
     assert_eq!(result["buttons"], 3);
     assert_eq!(result["selected"], 0);
-    for flag in [
-        "split", "visible", "playing", "silent", "restored", "paused",
-    ] {
-        assert_eq!(result[flag], true, "{flag}");
-    }
-    assert_eq!(result["initial"], 21);
-    assert_eq!(result["level"], 63);
-    assert_eq!(result["readout"], "63%");
+    assert!(result["count"].as_u64().unwrap_or_default() > 0);
+    assert!(result["width"].as_u64().unwrap_or_default() > 0);
+    assert!(result["height"].as_u64().unwrap_or_default() > 0);
+    assert_eq!(result["playing"], true);
+    assert_eq!(result["paused"], true);
     assert!(result["end"].as_f64().unwrap() > result["start"].as_f64().unwrap());
     assert!(result["delta"].as_f64().unwrap() < 0.5);
-    assert!(result["label"]
-        .as_str()
-        .is_some_and(|v| v.contains("1080P") || v.contains("4K") || v.contains("8K")));
+    if result["split"] == true {
+        for flag in ["visible", "silent", "restored"] {
+            assert_eq!(result[flag], true, "{flag}");
+        }
+        assert_eq!(result["initial"], 21);
+        assert_eq!(result["level"], 63);
+        assert_eq!(result["readout"], "63%");
+    }
+    if bili {
+        assert_eq!(result["split"], true);
+        assert!(result["label"]
+            .as_str()
+            .is_some_and(|v| v.contains("1080P") || v.contains("4K") || v.contains("8K")));
+    }
 }

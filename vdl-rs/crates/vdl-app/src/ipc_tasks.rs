@@ -1,27 +1,23 @@
-use super::parse::{ensure_jm_cover_cached, jm_picture_bytes, write_picture};
+use super::parse::{effective_cookie_for_info, media_info_from_ipc};
 use super::AppState;
 use chrono::{DateTime, Local};
 use serde_json::{json, Value};
 use std::fs;
-use std::hash::Hasher;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use vdl_core::applog;
 use vdl_core::config::AppConfig;
 use vdl_core::download_plan::build_download_candidates;
 use vdl_core::downloader::{copy_file_to_clipboard, DownloadCandidate, EnqueueRequest};
-use vdl_core::library::{
-    count_manga_pages, find_downloaded_cover, remove_manga_entry, update_manga, upsert_manga_book,
-};
+use vdl_core::library::{find_downloaded_cover, remove_manga_entry};
 use vdl_core::models::{sanitize_filename_part, TaskStatus, VideoInfo};
 use vdl_core::transport::cleanup_temp_artifacts;
-use vdl_parsers::{manga, parse_block_reason};
+use vdl_parsers::parse_block_reason;
 
 pub(super) async fn handle(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Value, String> {
     match cmd {
         "download.enqueue" => enqueue_download(&state, params),
-        "download.enqueue_cover" => enqueue_cover(&state, params).await,
+        "download.enqueue_cover" => enqueue_cover(&state, params),
         "download.list" => Ok(json!({ "tasks": state.downloader.all_tasks() })),
         "download.cancel" => {
             state.downloader.cancel(params["task_id"].as_str().unwrap_or(""));
@@ -66,9 +62,8 @@ pub(super) async fn handle(state: Arc<AppState>, cmd: &str, params: Value) -> Re
     }
 }
 
-fn enqueue_download(state: &Arc<AppState>, params: Value) -> Result<Value, String> {
-    let info: VideoInfo =
-        serde_json::from_value(params["info"].clone()).map_err(|e| format!("参数 info 无效: {e}"))?;
+fn enqueue_download(state: &AppState, params: Value) -> Result<Value, String> {
+    let info = media_info_from_ipc(&params)?;
     let selected_idx = params["quality_index"].as_u64().unwrap_or(0) as usize;
     let live_as_gif = params["live_as_gif"].as_bool().unwrap_or(false);
     let is_batch = params["is_batch"].as_bool().unwrap_or(false);
@@ -79,108 +74,11 @@ fn enqueue_download(state: &Arc<AppState>, params: Value) -> Result<Value, Strin
     let cfg = state.config.snapshot();
     let base_dir = PathBuf::from(&cfg.download_path);
     let target_dir = resolve_download_dir(&base_dir, cfg.create_author_folder, is_batch, batch_author);
-    if info.source.eq_ignore_ascii_case("jmcomic") {
-        return enqueue_jmcomic_download(state, &info, &target_dir);
-    }
-    let cookie = super::parse::effective_cookie_for_info(state, &info);
+    let cookie = effective_cookie_for_info(state, &info);
     if info.is_image && !info.image_urls.is_empty() {
         return enqueue_image_album_downloads(state, &info, &target_dir, &cfg, &cookie, live_as_gif);
     }
     enqueue_video_download(state, &info, &target_dir, &cfg, &cookie, selected_idx)
-}
-
-fn enqueue_jmcomic_download(
-    state: &Arc<AppState>,
-    info: &VideoInfo,
-    target_dir: &Path,
-) -> Result<Value, String> {
-    if let Some(reason) = info.extra.get("unavailable") {
-        return Err(reason.clone());
-    }
-    let spec = manga::spec(if info.play_url.is_empty() {
-        &info.aweme_id
-    } else {
-        &info.play_url
-    })?;
-    let id = spec.rsplit('/').next().ok_or("禁漫车号无效")?;
-    if !info.aweme_id.is_empty() && info.aweme_id != id {
-        return Err("漫画编号与所选作品不符".into());
-    }
-    let target = target_dir.join(build_jmcomic_folder_name(info, id));
-    let weak_state = Arc::downgrade(state);
-    let pool = state.pool.clone();
-    let cache = state.rt_paths.app_base_dir.join("_preview_cache");
-    let lib_path = state.manga_lib_path();
-    let title = info.title.clone();
-    let task_url = spec.clone();
-    let ext_task = state.downloader.enqueue_external(
-        &info.safe_title(48),
-        "禁漫本子",
-        &task_url,
-        move |task_id, cancel| {
-            let weak_state = weak_state.clone();
-            let pool = pool.clone();
-            let cache = cache.clone();
-            let spec = spec.clone();
-            let lib_path = lib_path.clone();
-            let title = title.clone();
-            let target = target.clone();
-            async move {
-                let transfer = async {
-                    let book = manga::open(&pool, &spec).await?;
-                    let pages = book.download_pages(&pool).await?;
-                    let staging = StagedManga::create(&target)?;
-                    let mut fingerprints = std::collections::HashSet::new();
-                    for (index, picture) in pages.iter().enumerate() {
-                        if cancel.load(Ordering::Relaxed) {
-                            return Err("已取消".to_owned());
-                        }
-                        let bytes = jm_picture_bytes(&pool, &cache, picture, false).await?;
-                        let mut digest = std::hash::DefaultHasher::new();
-                        digest.write(&bytes);
-                        if !fingerprints.insert(digest.finish()) {
-                            return Err("站点返回重复图片，已停止下载".into());
-                        }
-                        let number = index + 1;
-                        let page = staging.path.join(format!("{number:04}.{}", picture.extension));
-                        write_picture(&page, &bytes)?;
-                        if let Some(state) = weak_state.upgrade() {
-                            state.downloader.update_external_progress(
-                                &task_id,
-                                number as u64,
-                                pages.len() as u64,
-                            );
-                        }
-                    }
-                    Ok((staging, pages.len()))
-                };
-                let (staging, expected) = tokio::select! {
-                    biased;
-                    _ = wait_cancelled(&cancel) => return Err("已取消".into()),
-                    result = transfer => result?,
-                };
-                let final_dir = staging.publish(&target, expected, &cancel)?;
-                let folder = final_dir.to_string_lossy().into_owned();
-                let shelf =
-                    tokio::task::spawn_blocking(move || add_downloaded_manga(&lib_path, &final_dir, title))
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r);
-                match shelf {
-                    Ok(()) => applog::info("jmcomic", format!("本子下载完成并已入书架：{folder}")),
-                    Err(err) => applog::error("jmcomic", format!("本子已保存，加入书架失败：{err}")),
-                }
-                Ok(folder)
-            }
-        },
-    );
-    Ok(json!({ "tasks": [ext_task] }))
-}
-
-async fn wait_cancelled(cancel: &AtomicBool) {
-    while !cancel.load(Ordering::Relaxed) {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
 }
 
 fn enqueue_image_album_downloads(
@@ -318,31 +216,15 @@ fn enqueue_video_download(
     Ok(json!({ "tasks": [task] }))
 }
 
-async fn enqueue_cover(state: &AppState, params: Value) -> Result<Value, String> {
-    let info: VideoInfo =
-        serde_json::from_value(params["info"].clone()).map_err(|e| format!("参数 info 无效: {e}"))?;
+fn enqueue_cover(state: &AppState, params: Value) -> Result<Value, String> {
+    let info = media_info_from_ipc(&params)?;
     if info.cover_url.is_empty() {
         return Err("该作品没有可下载的封面地址".into());
     }
     let cfg = state.config.snapshot();
     let base_dir = PathBuf::from(&cfg.download_path);
-    let stem = if info.source.eq_ignore_ascii_case("jmcomic") {
-        build_jmcomic_folder_name(&info, &info.aweme_id)
-    } else {
-        build_stem(&info, &cfg.naming_rule)
-    };
-    let (dl_url, ext) = if info.source.eq_ignore_ascii_case("jmcomic") {
-        let cached = ensure_jm_cover_cached(state, &info.cover_url).await?;
-        let ext = cached
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("jpg")
-            .to_owned();
-        (state.media_proxy.register_local_file(cached), ext)
-    } else {
-        (info.cover_url.clone(), "jpg".to_owned())
-    };
-    let save_path = unique_path(&base_dir.join(format!("{stem}_cover.{ext}")));
+    let stem = build_stem(&info, &cfg.naming_rule);
+    let save_path = unique_path(&base_dir.join(format!("{stem}_cover.jpg")));
     let task = state.downloader.enqueue(EnqueueRequest {
         name: format!("{} · 封面", info.safe_title(38)),
         quality: "封面图".into(),
@@ -352,7 +234,7 @@ async fn enqueue_cover(state: &AppState, params: Value) -> Result<Value, String>
         convert_to_gif: false,
         gif_path: None,
         plans: vec![DownloadCandidate {
-            video_urls: vec![dl_url],
+            video_urls: vec![info.cover_url],
             ..Default::default()
         }],
     });
@@ -393,77 +275,9 @@ async fn delete_task_file(state: Arc<AppState>, params: Value) -> Result<Value, 
     .map_err(|e| e.to_string())?
 }
 
-fn add_downloaded_manga(lib_path: &Path, final_dir: &Path, title: String) -> Result<(), String> {
-    let page_count = count_manga_pages(final_dir).map_err(|e| e.to_string())?;
-    update_manga(lib_path, |doc| {
-        if !final_dir.is_dir() {
-            return Ok(((), false));
-        }
-        let inserted = upsert_manga_book(doc, final_dir, page_count, Some(&title), "禁漫本子", false);
-        Ok(((), inserted))
-    })
-}
-
-struct StagedManga {
-    path: PathBuf,
-    published: bool,
-}
-
-impl StagedManga {
-    fn create(target: &Path) -> Result<Self, String> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let parent = target.parent().ok_or("漫画目标缺少父目录")?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        loop {
-            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!(".jm_tmp_{}_{seq}", std::process::id()));
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    return Ok(Self {
-                        path,
-                        published: false,
-                    })
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(format!("创建漫画暂存目录失败: {e}")),
-            }
-        }
-    }
-
-    fn publish(mut self, target: &Path, expected: usize, cancel: &AtomicBool) -> Result<PathBuf, String> {
-        if expected == 0 || count_manga_pages(&self.path).map_err(|e| e.to_string())? != expected {
-            return Err("实际保存页数与漫画页数不一致，已停止".into());
-        }
-        let destination = publish_download_directory(target, |path| {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "已取消"));
-            }
-            fs::rename(&self.path, path)
-        })?;
-        self.published = true;
-        Ok(destination)
-    }
-}
-
-impl Drop for StagedManga {
-    fn drop(&mut self) {
-        if !self.published {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-}
-
 pub(super) fn create_album_dir(target: &Path) -> Result<PathBuf, String> {
     let parent = target.parent().ok_or("图集目标缺少父目录")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    publish_download_directory(target, |path| fs::create_dir(path))
-}
-
-fn publish_download_directory(
-    target: &Path,
-    mut publish: impl FnMut(&Path) -> std::io::Result<()>,
-) -> Result<PathBuf, String> {
-    let parent = target.parent().ok_or("下载目录缺少父目录")?;
     let name = target.file_name().ok_or("下载目录缺少名称")?.to_string_lossy();
     for i in 0..1000 {
         let path = if i == 0 {
@@ -474,7 +288,7 @@ fn publish_download_directory(
         if path.exists() {
             continue;
         }
-        match publish(&path) {
+        match fs::create_dir(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || path.exists() => continue,
             Err(e) => return Err(format!("提交下载目录失败: {e}")),
@@ -499,17 +313,6 @@ pub(crate) fn resolve_download_dir(
         base_dir.to_path_buf()
     } else {
         base_dir.join(safe_author)
-    }
-}
-
-pub(crate) fn build_jmcomic_folder_name(info: &VideoInfo, jm_id: &str) -> String {
-    let cleaned = sanitize_filename_part(info.title.trim(), 120)
-        .trim_matches([' ', '.'])
-        .to_string();
-    if cleaned.trim_matches('_').is_empty() {
-        format!("JM{}", jm_id.trim())
-    } else {
-        cleaned
     }
 }
 
@@ -609,43 +412,5 @@ mod quality_tests {
         info.quality_options.clear();
         assert_eq!(video_plan(&info, 0).unwrap().1[0].video_urls[0], "high");
         assert!(video_plan(&info, 1).is_err());
-    }
-}
-
-#[cfg(test)]
-mod jm_tests {
-    use super::*;
-
-    #[test]
-    fn stage_cleans_cancelled_incomplete_and_never_overwrites() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("_tmp_jm_stage_{}_{nonce}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let target = root.join("漫画");
-        let stop = AtomicBool::new(false);
-        for (expected, cancelled) in [(0, false), (2, false), (1, true)] {
-            stop.store(cancelled, Ordering::Relaxed);
-            let staging = StagedManga::create(&target).unwrap();
-            let path = staging.path.clone();
-            write_picture(&path.join("0001.jpg"), b"sample").unwrap();
-            assert!(staging.publish(&target, expected, &stop).is_err());
-            assert!(!target.exists() && !path.exists());
-        }
-        stop.store(false, Ordering::Relaxed);
-        fs::create_dir(&target).unwrap();
-        let sentinel = target.join("keep.jpg");
-        write_picture(&sentinel, b"existing").unwrap();
-        assert!(write_picture(&sentinel, b"changed").is_err());
-        let staging = StagedManga::create(&target).unwrap();
-        write_picture(&staging.path.join("0001.png"), b"one").unwrap();
-        write_picture(&staging.path.join("0002.webp"), b"two").unwrap();
-        let published = staging.publish(&target, 2, &stop).unwrap();
-        assert_eq!(published, root.join("漫画_1"));
-        assert_eq!(count_manga_pages(&published).unwrap(), 2);
-        assert_eq!(fs::read(&sentinel).unwrap(), b"existing");
-        fs::remove_dir_all(root).unwrap();
     }
 }

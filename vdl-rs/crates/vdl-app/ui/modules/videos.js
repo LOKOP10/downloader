@@ -451,7 +451,7 @@ function openDeleteMangaPrompt(book, exists) {
   if (exists === false) { execDeleteLibraryItem({ kind: "manga", book }, false); return; }
   pendingDeleteTarget = { kind: "manga", book };
   const titleEl = document.getElementById("delVidTitle");
-  if (titleEl) titleEl.textContent = "移除漫画 / 本子";
+  if (titleEl) titleEl.textContent = "移除漫画";
   document.getElementById("delVidName").textContent = book.title || folderNameOf(book.folder) || "漫画";
   document.getElementById("delVidMeta").textContent = `共 ${book.page_count || "?"} 页 · 目录 ${book.folder} · 删除源文件将清理整个文件夹且不可撤销：`;
   document.getElementById("deleteVideoModal").classList.add("open");

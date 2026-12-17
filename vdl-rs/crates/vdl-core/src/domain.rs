@@ -16,7 +16,6 @@ pub enum Platform {
     Instagram,
     Bilibili,
     Xiaohongshu,
-    Jmcomic,
     Pornhub,
     Hanime1,
     Youtube,
@@ -24,7 +23,6 @@ pub enum Platform {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformCapabilities {
-    pub comic: bool,
     pub open_label: &'static str,
 }
 
@@ -36,7 +34,6 @@ impl Platform {
             Platform::Instagram => "instagram",
             Platform::Bilibili => "bilibili",
             Platform::Xiaohongshu => "xiaohongshu",
-            Platform::Jmcomic => "jmcomic",
             Platform::Pornhub => "pornhub",
             Platform::Hanime1 => "hanime1",
             Platform::Youtube => "youtube",
@@ -45,16 +42,10 @@ impl Platform {
 
     pub fn capabilities(self) -> PlatformCapabilities {
         match self {
-            Platform::Jmcomic => PlatformCapabilities {
-                comic: true,
-                open_label: "分享",
-            },
             Platform::Youtube => PlatformCapabilities {
-                comic: false,
                 open_label: "观看",
             },
             _ => PlatformCapabilities {
-                comic: false,
                 open_label: "分享",
             },
         }
@@ -66,7 +57,6 @@ impl Platform {
             Platform::Instagram => "https://www.instagram.com/",
             Platform::Bilibili => "https://www.bilibili.com/",
             Platform::Xiaohongshu => "https://www.xiaohongshu.com/",
-            Platform::Jmcomic => "https://18comic.vip/",
             Platform::Pornhub => "https://www.pornhub.com/",
             Platform::Hanime1 => "https://hanime1.me/",
             Platform::Youtube => "https://www.youtube.com/",
@@ -85,7 +75,6 @@ impl Platform {
             Platform::Instagram => &["instagram", "cdninstagram", "fbcdn"],
             Platform::Bilibili => &["bilibili", "bilivideo", "hdslb", "akamaized", "b23.tv"],
             Platform::Xiaohongshu => &["xhscdn", "xiaohongshu", "xhslink"],
-            Platform::Jmcomic => &["18comic", "jmcomic", "jmapinode", "jmapiproxy", "jm-comic"],
             Platform::Pornhub => &["pornhub.com", "phncdn.com"],
             Platform::Hanime1 => &["hanime1.me", "hembed.com"],
             Platform::Youtube => &[
@@ -98,13 +87,12 @@ impl Platform {
     }
 }
 
-const ALL_PLATFORMS: [Platform; 9] = [
+const ALL_PLATFORMS: [Platform; 8] = [
     Platform::Douyin,
     Platform::X,
     Platform::Instagram,
     Platform::Bilibili,
     Platform::Xiaohongshu,
-    Platform::Jmcomic,
     Platform::Pornhub,
     Platform::Hanime1,
     Platform::Youtube,
@@ -112,9 +100,8 @@ const ALL_PLATFORMS: [Platform; 9] = [
 
 const OFFICIAL_TLDS: [&str; 6] = ["com", "tv", "me", "net", "org", "vip"];
 
-/// 零分配提取 URL 主机名切片（若含端口或 userinfo 则剥离；不创建堆字符串）。
 #[inline]
-pub fn host_slice(raw_url: &str) -> &str {
+fn authority_slice(raw_url: &str) -> &str {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return "";
@@ -123,7 +110,11 @@ pub fn host_slice(raw_url: &str) -> &str {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(trimmed);
-    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    without_scheme.split(['/', '?', '#']).next().unwrap_or("")
+}
+
+#[inline]
+fn host_from_authority(authority: &str) -> &str {
     let host_port = authority.rsplit('@').next().unwrap_or("");
     if host_port.starts_with('[') {
         if let Some(end) = host_port.find(']') {
@@ -131,6 +122,12 @@ pub fn host_slice(raw_url: &str) -> &str {
         }
     }
     host_port.split(':').next().unwrap_or("")
+}
+
+/// 零分配提取 URL 主机名切片（若含端口或 userinfo 则剥离；不创建堆字符串）。
+#[inline]
+pub fn host_slice(raw_url: &str) -> &str {
+    host_from_authority(authority_slice(raw_url))
 }
 
 /// 提取 URL 主机名（小写、去掉 userinfo 与端口）。
@@ -208,7 +205,6 @@ pub fn platform_of_source(source: &str) -> Option<Platform> {
         "instagram" | "ins" | "ig" => Some(Platform::Instagram),
         "bilibili" | "bili" => Some(Platform::Bilibili),
         "xiaohongshu" | "xhs" | "redbook" => Some(Platform::Xiaohongshu),
-        "jmcomic" | "jm" | "18comic" => Some(Platform::Jmcomic),
         "pornhub" | "ph" => Some(Platform::Pornhub),
         "hanime1" | "hanime" | "hanime1.me" | "hanime1me" => Some(Platform::Hanime1),
         "youtube" | "yt" => Some(Platform::Youtube),
@@ -238,7 +234,6 @@ pub fn capabilities_for(source: &str) -> PlatformCapabilities {
     platform_of_source(source)
         .map(Platform::capabilities)
         .unwrap_or(PlatformCapabilities {
-            comic: false,
             open_label: "分享",
         })
 }
@@ -271,7 +266,7 @@ pub fn extract_first_url_slice(text: &str) -> Option<&str> {
             if scheme_len > 0 {
                 let slice = &text[i..];
                 let end = slice
-                    .find(|c: char| c.is_whitespace() || matches!(c, '，' | '。' | '"' | '\''))
+                    .find(|c: char| c.is_whitespace() || matches!(c, '，' | '。' | '；' | '"' | '\''))
                     .unwrap_or(slice.len());
                 let cleaned = slice[..end].trim_end_matches(['。', '.', ',', ';']);
                 return (cleaned.len() > scheme_len).then_some(cleaned);
@@ -291,6 +286,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn platform_names_round_trip() {
+        for platform in ALL_PLATFORMS {
+            assert_eq!(platform_of_source(platform.as_str()), Some(platform));
+        }
+    }
+
+    #[test]
     fn host_boundary_blocks_phishing() {
         assert!(host_is("www.douyin.com", "douyin.com"));
         assert!(host_is("v11-weba.douyinvod.com", "douyinvod.com"));
@@ -308,6 +310,13 @@ mod tests {
             extract_first_url(s).as_deref(),
             Some("https://v.douyin.com/rGSuBvJJtOk/")
         );
+    }
+
+    #[test]
+    fn chinese_semicolon_ends_a_shared_url() {
+        let link = "https://www.xiaohongshu.com/explore/123?xsec_source=";
+        let text = format!("{link}；https://www.youtube.com/watch?v=1abc_def-GH");
+        assert_eq!(extract_first_url_slice(&text), Some(link));
     }
 
     #[test]

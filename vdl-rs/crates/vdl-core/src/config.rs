@@ -13,7 +13,6 @@ pub struct AppConfig {
     pub ins_cookie: String,
     pub bili_cookie: String,
     pub xhs_cookie: String,
-    pub jm_cookie: String,
     pub yt_cookie: String,
     pub naming_rule: String,
     pub max_concurrent: usize,
@@ -41,7 +40,6 @@ impl Default for AppConfig {
             ins_cookie: String::new(),
             bili_cookie: String::new(),
             xhs_cookie: String::new(),
-            jm_cookie: String::new(),
             yt_cookie: String::new(),
             naming_rule: "unique_id".to_string(),
             max_concurrent: 3,
@@ -216,6 +214,16 @@ pub fn resolve_theme_dark(theme: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_legacy_options_do_not_override_supported_settings() {
+        let raw = r#"{"theme":"light","obsolete_site":"disabled","clipboard_sniff":false}"#;
+        let mut cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        cfg.sanitize();
+        assert_eq!(cfg.theme, "light");
+        assert!(!cfg.clipboard_sniff);
+        assert!(serde_json::to_value(&cfg).unwrap().get("obsolete_site").is_none());
+    }
 
     #[test]
     fn corrupt_config_is_backed_up_and_sanitized() {

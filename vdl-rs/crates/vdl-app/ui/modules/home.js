@@ -1,5 +1,6 @@
-// ==================== 1. 首页解析 & DASH伴音同步 & 禁漫在线预览 ====================
-let homeParseRequest = 0;
+// ==================== 1. 首页解析 & DASH伴音同步 ====================
+// 用请求对象区分迟到的回包，完成后仍允许用户主动重新解析。
+let homeParseRequest = null;
 let biliLastCheck = "";
 let biliSettingsRevision = 0;
 
@@ -13,6 +14,25 @@ function setParseStatus(text, mode) {
 function sourceName(source) {
   const entry = PLATFORMS.find(([key]) => key === source);
   return entry?.[1] || ({ pornhub: "Pornhub", hanime1: "Hanime1" })[source] || source || "视频";
+}
+
+function addWorkAction(text, target) {
+  const request = homeParseRequest;
+  const action = document.createElement("button");
+  action.type = "button";
+  action.className = "link-toggle";
+  action.textContent = "在官网查看";
+  action.title = "在默认浏览器中打开作品页";
+  action.onclick = async () => {
+    if (action.disabled) return;
+    action.disabled = true;
+    try {
+      if (!action.isConnected || request !== homeParseRequest || shareInput.value.trim() !== text) return;
+      await rpc("system.open_work", { text: target });
+    } catch (e) { toast(e.message); }
+    finally { action.disabled = false; }
+  };
+  document.getElementById("parseStatus").appendChild(action);
 }
 
 function presentParseResult(res) {
@@ -36,17 +56,20 @@ async function doParse(textOverride) {
   const inp = document.getElementById("shareInput");
   const text = (textOverride ?? inp.value).trim();
   if (!text) return toast("请输入链接或分享文案");
-  const request = ++homeParseRequest;
+  if (homeParseRequest?.pending && homeParseRequest.text === text && homeParseRequest.settings === settingsSave) return;
+  const request = { text, settings: settingsSave, pending: true };
+  homeParseRequest = request;
+  if (state.currentInfo) resetHomePreview();
   const proxyRevision = proxyDescRevision;
   setParseStatus("正在解析…", "busy");
   try {
     // 等设置写入结束后再解析，避免第一次读取仍沿用旧配置。
-    await settingsSave;
+    await request.settings;
     if (request !== homeParseRequest) return;
     const settingsRevision = biliSettingsRevision;
     const res = await rpc("parse.share", { text });
     if (request !== homeParseRequest) return;
-    if (!res.info.play_url && !(res.info.image_urls || []).length && res.info.source !== "jmcomic") {
+    if (!res.info.play_url && !(res.info.image_urls || []).length) {
       throw new Error("本次未获取到可用媒体，请检查链接或稍后再试");
     }
     if (res.proxy_desc && proxyRevision === proxyDescRevision) applyProxyDescription(res.proxy_desc);
@@ -57,8 +80,17 @@ async function doParse(textOverride) {
     presentParseResult(res);
   } catch (e) {
     if (request !== homeParseRequest) return;
-    setParseStatus(`解析失败 · ${e.message}`, "error");
-    toast(e.message);
+    // 清除旧作品的下载入口，避免在新链接失败后误下载上一次的结果。
+    resetHomePreview();
+    const detail = e.message.replace(/^\[(access_denied|verification_required|login_required|rate_limited)\] /, "");
+    setParseStatus(`解析失败 · ${detail}`, "error");
+    if (e.workPage && inp.value.trim() === text) {
+      addWorkAction(text, e.workPage);
+    } else {
+      toast(detail);
+    }
+  } finally {
+    request.pending = false;
   }
 }
 
@@ -274,20 +306,12 @@ function renderParseResult(res) {
     toggleTitleBtn.textContent = collapsed ? "展开全文 ▾" : "收起 ▴";
   };
 
-  const isJm = info.source === "jmcomic";
-  const authorTail = (!isJm && info.music_title) ? ` · ${info.music_title}` : "";
+  const authorTail = info.music_title ? ` · ${info.music_title}` : "";
   document.getElementById("resAuthor").textContent = `@${info.author || "未知作者"} · ID ${info.aweme_id || "-"}${authorTail}`;
   document.getElementById("statDigg").textContent = fmtCount(info.digg_count);
   document.getElementById("statComment").textContent = fmtCount(info.comment_count);
   document.getElementById("statThird").textContent = fmtCount(info.share_count);
-  document.getElementById("statThirdLbl").textContent = info.source === "youtube" ? "观看" : (isJm ? "浏览" : "分享");
-
-  const allTags = [...tags];
-  if (isJm && info.music_title) {
-    info.music_title.split("/").map(s => s.trim()).filter(Boolean).forEach(t => {
-      if (!allTags.includes(t)) allTags.push(t);
-    });
-  }
+  document.getElementById("statThirdLbl").textContent = info.source === "youtube" ? "观看" : "分享";
 
   const chips = document.getElementById("resChips");
   const hasLive = (info.image_live_url_groups || []).some(g => g && g.length);
@@ -302,18 +326,18 @@ function renderParseResult(res) {
       return s;
     };
     addChip(sourceName(info.source));
-    addChip(isJm ? `禁漫本子 ${(info.extra?.pages || "?")}P` : (info.is_image ? `图集 ${info.image_urls.length}P` : "视频"));
+    addChip(info.is_image ? `图集 ${info.image_urls.length}P` : "视频");
     const durTxt = fmtDuration(info.duration);
     if (durTxt) addChip(durTxt);
     if (hasLive) addChip("含 Live 动图", "ok");
 
-    const visibleTags = tagsExpanded ? allTags : allTags.slice(0, 3);
+    const visibleTags = tagsExpanded ? tags : tags.slice(0, 3);
     visibleTags.forEach(t => addChip(t));
-    if (allTags.length > 3) {
+    if (tags.length > 3) {
       const more = document.createElement("button");
       more.type = "button";
       more.className = "chip chip-toggle";
-      more.textContent = tagsExpanded ? "收起标签 ▴" : `+${allTags.length - 3} 个标签 ▾`;
+      more.textContent = tagsExpanded ? "收起标签 ▴" : `+${tags.length - 3} 个标签 ▾`;
       more.onclick = () => { tagsExpanded = !tagsExpanded; renderChips(); };
       chips.appendChild(more);
     }
@@ -344,25 +368,12 @@ function renderParseResult(res) {
   const stage = document.getElementById("previewStage");
   const thumbs = document.getElementById("galleryThumbs");
   const hintBar = document.getElementById("previewHintBar");
-  const jmBar = document.getElementById("jmPreviewBar");
   stage.innerHTML = "";
   thumbs.innerHTML = "";
   thumbs.style.display = "none";
   hintBar.style.display = "none";
   stopHomePreviewAudio();
-
-  // 重置禁漫与预览循环状态
-  state.jmSessionId = "";
-  const openJmPreview = document.getElementById("btnJmOpenPreview");
-  const unavailable = isJm ? info.extra?.unavailable : "";
-  openJmPreview.disabled = !!unavailable;
-  document.getElementById("btnDownloadSolo").disabled = !!unavailable;
-  document.getElementById("btnDownloadNow").disabled = !!unavailable;
-  openJmPreview.textContent = "在线预览本子";
-  document.getElementById("jmChapterSel").style.display = "none";
-  document.getElementById("jmPageNav").style.display = "none";
   document.getElementById("btnPreviewLoop").style.display = "none";
-  jmBar.style.display = info.source === "jmcomic" ? "block" : "none";
 
   const setStageNote = (text) => {
     stage.innerHTML = "";
@@ -377,15 +388,13 @@ function renderParseResult(res) {
     img.src = src;
     img.onerror = () => {
       if (state.currentInfo === info && img.parentNode === stage) {
-        setStageNote(fallbackText || "封面暂时无法加载（可直接在线预览或下载）");
+        setStageNote(fallbackText);
       }
     };
     stage.appendChild(img);
   };
 
-  if (unavailable) {
-    setStageNote(unavailable);
-  } else if (info.is_image && res.image_proxies?.length) {
+  if (info.is_image && res.image_proxies?.length) {
     showStageImage(res.image_proxies[0], "图片加载失败");
     if (res.image_proxies.length > 1) {
       thumbs.style.display = "flex";
@@ -428,121 +437,52 @@ function renderParseResult(res) {
       }
     };
   } else if (res.cover_proxy) {
-    showStageImage(res.cover_proxy, isJm ? "暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）" : "封面加载失败");
-  } else if (isJm && (info.cover_url || "").startsWith("jmcover://")) {
-    setStageNote("正在拉取本子封面…");
-    rpc("preview.jm_cover", { cover_url: info.cover_url }).then(r => {
-      if (state.currentInfo !== info || state.jmSessionId) return;
-      if (r?.cover_proxy) {
-        showStageImage(r.cover_proxy, "暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）");
-      } else {
-        setStageNote("暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）");
-      }
-    }).catch(() => {
-      if (state.currentInfo === info && !state.jmSessionId) {
-        setStageNote("暂无本子封面（可直接点下方「在线预览本子」或「立即下载」）");
-      }
-    });
+    showStageImage(res.cover_proxy, "封面加载失败");
   } else {
     setStageNote("暂无可视化预览（可直接下载）");
   }
-  const copyUrlBtn = document.getElementById("btnCopyUrl");
-  if (copyUrlBtn) copyUrlBtn.textContent = isJm ? "复制车号" : "复制直链";
 }
-
-// 禁漫在线逐话逐页预览
-let jmPageRequest = 0;
-async function loadJmPreviewPage(chapterIdx, pageIdx) {
-  const sessionId = state.jmSessionId;
-  const info = state.currentInfo;
-  if (!sessionId || !info) return;
-  const request = ++jmPageRequest;
-  const isCurrent = () => state.currentInfo === info && state.jmSessionId === sessionId && request === jmPageRequest;
-  document.getElementById("jmPageBadge").textContent = "加载中...";
-  try {
-    const r = await rpc("preview.jm_page", {
-      session_id: sessionId,
-      chapter: chapterIdx,
-      page: pageIdx
-    });
-    if (!isCurrent()) return;
-    state.jmChapterIdx = r.chapter;
-    state.jmPageIdx = r.page;
-    state.jmPageCount = r.page_count || 1;
-    const stage = document.getElementById("previewStage");
-    stage.innerHTML = "";
-    const img = document.createElement("img");
-    img.src = r.image_url;
-    stage.appendChild(img);
-    document.getElementById("jmChapterSel").value = String(state.jmChapterIdx);
-    document.getElementById("jmPageBadge").textContent = `${state.jmPageIdx + 1} / ${state.jmPageCount}`;
-  } catch (e) {
-    if (isCurrent()) toast(e.message);
-  }
-}
-document.getElementById("btnJmOpenPreview").onclick = async () => {
-  const info = state.currentInfo;
-  if (info?.source !== "jmcomic") return;
-  const btn = document.getElementById("btnJmOpenPreview");
-  btn.disabled = true;
-  btn.textContent = "打开中...";
-  try {
-    const r = await rpc("preview.jm_open", { spec: info.play_url || info.aweme_id });
-    if (state.currentInfo !== info) return;
-    state.jmSessionId = r.session_id;
-    state.jmChapters = r.chapters || [];
-    const chSel = document.getElementById("jmChapterSel");
-    chSel.innerHTML = "";
-    state.jmChapters.forEach(c => {
-      const op = document.createElement("option");
-      op.value = String(c.index);
-      op.textContent = c.title || `第 ${c.index + 1} 话`;
-      chSel.appendChild(op);
-    });
-    chSel.style.display = state.jmChapters.length > 1 ? "inline-block" : "none";
-    document.getElementById("jmPageNav").style.display = "flex";
-    await loadJmPreviewPage(0, 0);
-  } catch (e) {
-    if (state.currentInfo === info) toast(e.message);
-  } finally {
-    if (state.currentInfo === info) {
-      btn.disabled = false;
-      btn.textContent = "在线预览本子";
-    }
-  }
-};
-document.getElementById("jmChapterSel").onchange = (e) => loadJmPreviewPage(Number(e.target.value), 0);
-document.getElementById("btnJmPrevPg").onclick = () => {
-  if (state.jmPageIdx > 0) loadJmPreviewPage(state.jmChapterIdx, state.jmPageIdx - 1);
-};
-document.getElementById("btnJmNextPg").onclick = () => {
-  if (state.jmPageIdx + 1 < state.jmPageCount) loadJmPreviewPage(state.jmChapterIdx, state.jmPageIdx + 1);
-};
-document.getElementById("btnJmPrevCh").onclick = () => {
-  if (state.jmChapterIdx > 0) loadJmPreviewPage(state.jmChapterIdx - 1, 0);
-};
-document.getElementById("btnJmNextCh").onclick = () => {
-  if (state.jmChapterIdx + 1 < state.jmChapters.length) loadJmPreviewPage(state.jmChapterIdx + 1, 0);
-};
 
 document.getElementById("btnParse").onclick = () => doParse();
-document.getElementById("btnClearInput").onclick = () => {
-  homeParseRequest++;
+function resetHomePreview() {
   state.currentInfo = null;
+  state.previewOptions = [];
   document.querySelector("#previewStage video")?.pause();
-  document.getElementById("shareInput").value = "";
-  setParseStatus("就绪，等待输入", "idle");
   document.getElementById("resultPanel").style.display = "none";
   const sb = document.getElementById("homeStandby");
   if (sb) sb.style.display = "block";
   stopHomePreviewAudio();
+}
+
+document.getElementById("btnClearInput").onclick = () => {
+  homeParseRequest = null;
+  resetHomePreview();
+  document.getElementById("shareInput").value = "";
+  setParseStatus("就绪，等待输入", "idle");
 };
-document.getElementById("shareInput").addEventListener("keydown", (e) => { if (e.key === "Enter") doParse(); });
+const shareInput = document.getElementById("shareInput");
+shareInput.addEventListener("input", () => {
+  const text = shareInput.value.trim();
+  if (homeParseRequest?.text === text) return;
+  homeParseRequest = null;
+  const mode = document.getElementById("parseStatus").dataset.mode;
+  if (mode === "busy" || mode === "error") {
+    setParseStatus("就绪，等待输入", "idle");
+  }
+});
+shareInput.addEventListener("keydown", e => {
+  if (e.key !== "Enter" || e.repeat || e.isComposing) return;
+  doParse();
+});
+function useClipboardInput(raw) {
+  shareInput.value = raw;
+  return doParse(raw);
+}
+
 document.getElementById("btnPasteParse").onclick = async () => {
   const clip = (await readClipboardSafe()).trim();
   if (!clip) return toast("剪贴板为空或读取失败，请直接 Ctrl+V 粘贴");
-  document.getElementById("shareInput").value = clip;
-  doParse(clip);
+  useClipboardInput(clip);
 };
 
 (() => {
@@ -568,8 +508,7 @@ document.getElementById("btnPasteParse").onclick = async () => {
     if (!p) return;
     const raw = p.raw_text || p.target;
     switchPage("home");
-    document.getElementById("shareInput").value = raw;
-    doParse(raw);
+    useClipboardInput(raw);
   };
   document.getElementById("btnClipSniffBatch").onclick = () => {
     const p = state.clipSniffPayload;
@@ -588,7 +527,7 @@ const triggerDownload = async () => {
   const live_as_gif = document.getElementById("chkLiveGif").checked;
   try {
     const res = await rpc("download.enqueue", { info, quality_index: idx, live_as_gif });
-    toast(info.source === "jmcomic" ? "已加入禁漫异步下载队列" : `已加入下载队列 (${res.tasks.length} 项)`);
+    toast(`已加入下载队列 (${res.tasks.length} 项)`);
   } catch (e) { toast(e.message); }
 };
 document.getElementById("btnDownloadNow").onclick = triggerDownload;
@@ -627,13 +566,11 @@ document.getElementById("btnDownloadCover").onclick = async () => {
 };
 document.getElementById("btnCopyUrl").onclick = async () => {
   if (!state.currentInfo?.play_url) return toast("当前作品没有直链");
-  const isJm = state.currentInfo.source === "jmcomic";
   const idx = Number(document.getElementById("qualitySelect").value || 0);
   const selected = state.currentInfo.quality_options?.[idx]?.[1] || state.currentInfo.play_url;
-  const copyVal = (isJm && state.currentInfo.aweme_id) ? `JM${state.currentInfo.aweme_id}` : selected;
-  suppressSelfCopy(copyVal);
-  await navigator.clipboard.writeText(copyVal);
-  toast(isJm ? `已复制禁漫车号：${copyVal}` : "已复制直链地址");
+  suppressSelfCopy(selected);
+  await navigator.clipboard.writeText(selected);
+  toast("已复制直链地址");
 };
 document.getElementById("btnAuthorBatch").onclick = () => {
   if (!state.currentInfo?.sec_uid) return;

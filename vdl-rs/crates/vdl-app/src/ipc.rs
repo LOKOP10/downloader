@@ -315,7 +315,16 @@ impl AppState {
 
 pub async fn dispatch_ipc(state: Arc<AppState>, req: IpcRequest) -> IpcResponse {
     let id = req.id;
-    match handle_cmd(state, &req.cmd, req.params).await {
+    let result = if req.cmd == "parse.share" {
+        parse::parse_share_cmd(&state, req.params).await
+    } else {
+        handle_cmd(state, &req.cmd, req.params).await.map_err(vdl_parsers::ShareError::from)
+    };
+    ipc_result(id, result)
+}
+
+pub(super) fn ipc_result(id: u64, result: Result<Value, vdl_parsers::ShareError>) -> IpcResponse {
+    match result {
         Ok(data) => IpcResponse {
             id,
             ok: true,
@@ -325,8 +334,8 @@ pub async fn dispatch_ipc(state: Arc<AppState>, req: IpcRequest) -> IpcResponse 
         Err(err) => IpcResponse {
             id,
             ok: false,
-            data: None,
-            error: Some(err),
+            data: err.work_page.map(|url| json!({ "work_page": url })),
+            error: Some(err.message),
         },
     }
 }
@@ -383,10 +392,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
 
 #[cfg(test)]
 mod tests {
-    use super::parse::cached_jm_cover_if_exists;
-    use super::tasks::{
-        build_jmcomic_folder_name, build_stem_at, create_album_dir, resolve_download_dir,
-    };
+    use super::tasks::{build_stem_at, create_album_dir, resolve_download_dir};
     use super::*;
     use chrono::{Local, TimeZone};
     use std::fs;
@@ -402,6 +408,22 @@ mod tests {
             source: "douyin".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn preview_and_download_reject_retired_media_fields() {
+        for info in [
+            json!({"source":"jmcomic"}),
+            json!({"play_url":"jmcomic://album/123"}),
+            json!({"cover_url":"jmcover://123"}),
+            json!({"image_urls":["https://www.18comic.vip/photo/123"]}),
+            json!({"url_backups":{"a":["https://comic18j-fufi.com/album/123"]}}),
+        ] {
+            let result = parse::media_info_from_ipc(&json!({"info":info}));
+            assert!(result.unwrap_err().contains("已停止支持"));
+        }
+        let actual = parse::media_info_from_ipc(&json!({"info":sample_info()})).unwrap();
+        assert_eq!(actual.source, "douyin");
     }
 
     #[test]
@@ -494,9 +516,9 @@ mod tests {
             state.downloader.set_completion_sender(completed);
             let folder = book_dir.to_string_lossy().into_owned();
             let task = state.downloader.enqueue_external(
-                "董卓 上+下",
-                "禁漫本子",
-                "jmcomic://album/350234",
+                "本地漫画示例",
+                "本地目录",
+                &book_dir.to_string_lossy(),
                 move |_, _| {
                     let folder = folder.clone();
                     async move { Ok(folder) }
@@ -515,7 +537,7 @@ mod tests {
             revision: 1,
             books: vec![MangaBook {
                 folder: book_dir.to_string_lossy().into_owned(),
-                title: "董卓 上+下".into(),
+                title: "本地漫画示例".into(),
                 page_count: 1,
                 ..Default::default()
             }],
@@ -535,50 +557,25 @@ mod tests {
             },
         ));
         assert!(resp.ok, "delete_file failed: {:?}", resp.error);
-        assert!(!book_dir.exists(), "本子目录应已被删除");
+        assert!(!book_dir.exists(), "漫画目录应已被删除");
         assert!(state.downloader.all_tasks().is_empty());
         let after_lib: MangaLibraryDoc = load_json_or_default(&lib_path);
-        assert!(after_lib.books.is_empty(), "书架中的关联本子记录也应已移出");
+        assert!(after_lib.books.is_empty(), "书架中的关联记录也应已移出");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn jmcomic_folder_name_uses_title_directly_without_timestamp() {
-        let info = VideoInfo {
-            aweme_id: "1224178".into(),
-            title: "[spongbog] mika nagisa ntr (Patreon) [AI Generated] [Chinese]".into(),
-            source: "jmcomic".into(),
-            ..Default::default()
-        };
-        let folder = build_jmcomic_folder_name(&info, "1224178");
-        assert_eq!(folder, "[spongbog] mika nagisa ntr (Patreon) [AI Generated] [Chinese]");
-
-        // 含点号与重名文件夹不误加 .mp4 扩展名
-        let dir = std::env::temp_dir().join(format!("vdl_jm_dir_uniq_{}", std::process::id()));
+    fn album_with_a_dotted_name_never_overwrites_existing_files() {
+        let dir = std::env::temp_dir().join(format!("_tmp_vdl_album_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let first = dir.join("Vol.1");
         fs::create_dir_all(&first).unwrap();
+        let original = first.join("001.jpg");
+        fs::write(&original, b"existing").unwrap();
         let next = create_album_dir(&first).unwrap();
-        assert_eq!(next.file_name().and_then(|s| s.to_str()), Some("Vol.1_1"));
-
-        // 空标题兜底 JM 车号
-        let empty = VideoInfo {
-            aweme_id: "1224178".into(),
-            title: "///".into(),
-            source: "jmcomic".into(),
-            ..Default::default()
-        };
-        assert_eq!(build_jmcomic_folder_name(&empty, "1224178"), "JM1224178");
-
-        // 命中本地 jmcover 缓存文件
-        let cache_dir = dir.join("_preview_cache");
-        fs::create_dir_all(&cache_dir).unwrap();
-        let cover_file = cache_dir.join("jm_cover_1224178.jpg");
-        fs::write(&cover_file, b"jpeg_bytes").unwrap();
-        assert_eq!(
-            cached_jm_cover_if_exists(&dir, "jmcover://1224178"),
-            Some(cover_file)
-        );
+        assert_eq!(next, dir.join("Vol.1_1"));
+        assert!(next.is_dir());
+        assert_eq!(fs::read(original).unwrap(), b"existing");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -611,6 +608,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         rt_paths.app_base_dir = dir.clone();
         rt_paths.config_path = dir.join("cfg.json");
+        rt_paths.profile_root_dir = dir.clone();
 
         let cfg = ConfigStore::load_or_default(rt_paths.config_path.clone());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -652,7 +650,9 @@ mod tests {
             },
         ));
         assert!(accounts_resp.ok);
-        assert!(accounts_resp.data.as_ref().and_then(|v| v.get("accounts")).is_some());
+        let accounts = accounts_resp.data.as_ref().unwrap()["accounts"].as_object().unwrap();
+        assert_eq!(accounts.len(), 6);
+        assert!(accounts.contains_key("bilibili"));
 
         let warmed = state.build_boot_init_payload(false);
         assert!(warmed.get("accounts").is_some(), "预热/查询后应直接复用 accounts 缓存");

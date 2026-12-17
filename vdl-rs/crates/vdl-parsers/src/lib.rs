@@ -4,7 +4,6 @@ pub mod douyin;
 pub mod other_sites;
 pub mod pornhub;
 pub mod kernel_update;
-pub mod manga;
 pub mod ytdlp;
 pub mod x;
 
@@ -23,7 +22,6 @@ pub struct SiteContext {
     pub ins_cookie: String,
     pub bili_cookie: String,
     pub xhs_cookie: String,
-    pub jm_cookie: String,
     pub yt_cookie: String,
     pub base_dir: PathBuf,
     pub dy_profile_dir: PathBuf,
@@ -31,7 +29,6 @@ pub struct SiteContext {
     pub ins_profile_dir: PathBuf,
     pub bili_profile_dir: PathBuf,
     pub xhs_profile_dir: PathBuf,
-    pub jm_profile_dir: PathBuf,
     pub yt_profile_dir: PathBuf,
     pub proxy_mode: String,
     pub proxy_value: String,
@@ -76,7 +73,6 @@ impl SiteContext {
             ins_cookie: cfg.ins_cookie.clone(),
             bili_cookie: cfg.bili_cookie.clone(),
             xhs_cookie: cfg.xhs_cookie.clone(),
-            jm_cookie: cfg.jm_cookie.clone(),
             yt_cookie: cfg.yt_cookie.clone(),
             base_dir: rt.app_base_dir.clone(),
             dy_profile_dir: prof_root.join("edge_profile"),
@@ -84,7 +80,6 @@ impl SiteContext {
             ins_profile_dir: prof_root.join("edge_profile_ins"),
             bili_profile_dir: prof_root.join("edge_profile_bili"),
             xhs_profile_dir: prof_root.join("edge_profile_xhs"),
-            jm_profile_dir: prof_root.join("edge_profile_jm"),
             yt_profile_dir: prof_root.join("edge_profile_yt"),
             proxy_mode: cfg.proxy_mode.clone(),
             proxy_value: cfg.proxy_value.clone(),
@@ -98,7 +93,6 @@ impl SiteContext {
             Platform::Instagram => &self.ins_cookie,
             Platform::Bilibili => &self.bili_cookie,
             Platform::Xiaohongshu => &self.xhs_cookie,
-            Platform::Jmcomic => &self.jm_cookie,
             Platform::Youtube => &self.yt_cookie,
             Platform::Pornhub | Platform::Hanime1 => "",
         }
@@ -111,7 +105,6 @@ impl SiteContext {
             Platform::Instagram => Some((&self.ins_profile_dir, "instagram.com")),
             Platform::Bilibili => Some((&self.bili_profile_dir, "bilibili.com")),
             Platform::Xiaohongshu => Some((&self.xhs_profile_dir, "xiaohongshu.com")),
-            Platform::Jmcomic => Some((&self.jm_profile_dir, "18comic.vip")),
             Platform::Youtube => Some((&self.yt_profile_dir, "youtube.com")),
             Platform::Pornhub | Platform::Hanime1 => None,
         }
@@ -151,16 +144,14 @@ pub fn detect_platform(text: &str) -> Result<Platform, String> {
         if let Some(p) = platform_of_host(&url) {
             return Ok(p);
         }
-        if other_sites::try_parse_jm(&url).is_some() {
-            return Ok(Platform::Jmcomic);
-        }
         let host = host_of(&url);
         return Err(format!(
-            "暂不支持该链接（{host}）。目前支持 抖音 / X / Instagram / B站 / 小红书 / YouTube / Pornhub / hanime1 / 禁漫"
+            "暂不支持该链接（{host}）。目前支持抖音 / X / Instagram / B站 / 小红书 / YouTube / Pornhub / Hanime1"
         ));
     }
-    if other_sites::try_parse_jm(text).is_some() {
-        return Ok(Platform::Jmcomic);
+    // 数字本身无法标识站点，不能当成另一平台的视频 ID。
+    if text.trim().bytes().all(|b| b.is_ascii_digit()) {
+        return Err("请粘贴完整的视频链接或分享文案".into());
     }
     if !pornhub::pornhub_viewkey(text).is_empty() {
         return Ok(Platform::Pornhub);
@@ -168,7 +159,12 @@ pub fn detect_platform(text: &str) -> Result<Platform, String> {
     if !other_sites::hanime1_video_id(text).is_empty() {
         return Ok(Platform::Hanime1);
     }
-    Err("未在文本中检测到链接，请粘贴分享文案、链接或禁漫车号（JM123）".into())
+    Err("未在文本中检测到链接，请粘贴视频链接或分享文案".into())
+}
+
+/// 仅生成已识别作品的官网地址，不传递原始分享参数或浏览器状态。
+pub fn official_work_page(text: &str) -> Option<String> {
+    ytdlp::watch_page(&extract_first_url(text)?)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,7 +187,26 @@ pub fn platform_display_label(p: Platform) -> &'static str {
         Platform::Youtube => "YouTube",
         Platform::Pornhub => "Pornhub",
         Platform::Hanime1 => "Hanime1",
-        Platform::Jmcomic => "禁漫天堂",
+    }
+}
+
+/// 仅用于本地拒绝旧来源和旧任务，防止未知站点回退到通用内核。
+pub fn is_retired_input(raw: &str) -> bool {
+    let raw = raw.trim();
+    if ["jmcomic", "jm", "18comic"].iter().any(|s| raw.eq_ignore_ascii_case(s)) {
+        return true;
+    }
+    let Ok(url) = url::Url::parse(raw) else { return false };
+    matches!(url.scheme(), "jmcomic" | "jmcover") || url.domain().is_some_and(is_retired_host)
+}
+
+fn is_retired_host(host: &str) -> bool {
+    // 按完整标签匹配，避免包含相似字样的普通视频站点被误拦。
+    let mut labels = host.trim_end_matches('.').rsplit('.');
+    match (labels.next(), labels.next()) {
+        (Some("com"), Some("comic18j-fufi" | "comic18j-bubu" | "comic18j-kiki")) => true,
+        (Some(_), Some("18comic" | "jmcomic" | "jm-comic" | "jmapinode" | "jmapiproxy")) => true,
+        _ => false,
     }
 }
 
@@ -200,7 +215,7 @@ fn is_generic_fallback_candidate(url: &str) -> bool {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return false;
     }
-    !is_direct_cdn_or_asset_url(url)
+    !is_retired_input(url) && !is_direct_cdn_or_asset_url(url)
 }
 
 fn is_direct_cdn_or_asset_url(url: &str) -> bool {
@@ -216,8 +231,6 @@ fn is_direct_cdn_or_asset_url(url: &str) -> bool {
         "xhscdn",
         "phncdn.com",
         "googlevideo.com",
-        "jmapinode",
-        "jmapiproxy",
     ];
     let host = host_slice(url);
     if CDN_ONLY_HOSTS.iter().any(|kw| host_is(host, kw)) {
@@ -245,72 +258,22 @@ pub fn extract_sniffable_link(text: &str) -> Option<SniffedLink> {
         return None;
     }
 
-    if let Some(url) = extract_first_url(trimmed) {
-        if is_direct_cdn_or_asset_url(&url) {
-            return None;
-        }
-        let platform = platform_of_host(&url).or_else(|| {
-            let low = url.to_ascii_lowercase();
-            (low.contains("/album/") || low.contains("/photo/"))
-                .then(|| other_sites::try_parse_jm(&url))
-                .flatten()
-                .map(|_| Platform::Jmcomic)
-        })?;
-        let is_user_profile = platform == Platform::Douyin
-            && (url.contains("/user/") || url.contains("sec_uid="));
-        let raw_text: String = if trimmed.chars().count() <= 400 {
-            trimmed.to_string()
-        } else {
-            url.clone()
-        };
-        return Some(SniffedLink {
-            platform: platform.as_str().to_string(),
-            label: platform_display_label(platform).to_string(),
-            dedup_key: format!("{}:{}", platform.as_str(), url),
-            target: url,
-            raw_text,
-            is_user_profile,
-        });
+    let url = extract_first_url(trimmed)?;
+    if is_direct_cdn_or_asset_url(&url) {
+        return None;
     }
-
-    // 无 HTTP 链接时，仅识别明确带独立 `JM` 前缀的短禁漫车号，避免纯数字验证码/订单号或英文 token 误报
-    if trimmed.chars().count() <= 80 && trimmed.lines().count() <= 2 {
-        let lower = trimmed.to_ascii_lowercase();
-        let lbytes = lower.as_bytes();
-        let mut idx = 0usize;
-        while let Some(rel) = lower[idx..].find("jm") {
-            let pos = idx + rel;
-            let prev_ok = pos == 0 || !lbytes[pos - 1].is_ascii_alphanumeric();
-            if prev_ok {
-                let after = &lower[pos + 2..];
-                let after_trimmed = after.trim_start();
-                let digits_len = after_trimmed
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit())
-                    .count();
-                let after_digits = &after_trimmed[digits_len..];
-                let next_ok = after_digits
-                    .chars()
-                    .next()
-                    .is_none_or(|c| !c.is_ascii_alphanumeric());
-                if (2..=10).contains(&digits_len) && next_ok {
-                    let digits = &after_trimmed[..digits_len];
-                    let canonical = format!("JM{digits}");
-                    return Some(SniffedLink {
-                        platform: Platform::Jmcomic.as_str().to_string(),
-                        label: platform_display_label(Platform::Jmcomic).to_string(),
-                        dedup_key: format!("jmcomic:{canonical}"),
-                        target: canonical.clone(),
-                        raw_text: canonical,
-                        is_user_profile: false,
-                    });
-                }
-            }
-            idx = pos + 2;
-        }
-    }
-
-    None
+    let platform = platform_of_host(&url)?;
+    let is_user_profile = platform == Platform::Douyin
+        && (url.contains("/user/") || url.contains("sec_uid="));
+    let raw_text = if trimmed.chars().count() <= 400 { trimmed.to_owned() } else { url.clone() };
+    Some(SniffedLink {
+        platform: platform.as_str().to_string(),
+        label: platform_display_label(platform).to_string(),
+        dedup_key: format!("{}:{}", platform.as_str(), url),
+        target: url,
+        raw_text,
+        is_user_profile,
+    })
 }
 
 pub use vdl_core::http_pool::AccessRestriction as ParseBlockReason;
@@ -402,8 +365,37 @@ fn log_parse_success(path: &str, info: &VideoInfo) {
     );
 }
 
+/// 首页可手动打开已验证的作品页。命令行和批量解析仍只接收错误说明。
+#[derive(Clone, Debug)]
+pub struct ShareError {
+    pub message: String,
+    pub work_page: Option<String>,
+}
+
+impl From<String> for ShareError {
+    fn from(message: String) -> Self {
+        Self { message, work_page: None }
+    }
+}
+
+impl ShareError {
+    fn for_work(message: String, page: &str) -> Self {
+        let work_page = parse_block_reason(&message).and_then(|_| official_work_page(page));
+        Self { message, work_page }
+    }
+}
+
 /// 解析分享文案或链接。原生可用时直接返回，明确限制立即反馈给调用方。
 pub async fn parse_share(pool: &HttpPool, text: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
+    parse_share_for_preview(pool, text, ctx).await.map_err(|e| e.message)
+}
+
+/// 首页单条解析可在网站受限时附带已校验的官网入口。
+pub async fn parse_share_for_preview(
+    pool: &HttpPool,
+    text: &str,
+    ctx: &SiteContext,
+) -> Result<VideoInfo, ShareError> {
     parse_share_inner(pool, text, ctx, true).await
 }
 
@@ -413,7 +405,7 @@ pub async fn parse_share_for_download(
     text: &str,
     ctx: &SiteContext,
 ) -> Result<VideoInfo, String> {
-    parse_share_inner(pool, text, ctx, false).await
+    parse_share_inner(pool, text, ctx, false).await.map_err(|e| e.message)
 }
 
 async fn parse_share_inner(
@@ -421,13 +413,13 @@ async fn parse_share_inner(
     text: &str,
     ctx: &SiteContext,
     interactive: bool,
-) -> Result<VideoInfo, String> {
+) -> Result<VideoInfo, ShareError> {
     let url = extract_first_url(text);
     let platform = match detect_platform(text) {
         Ok(platform) => platform,
         Err(detect_err) => {
             if !url.as_deref().is_some_and(is_generic_fallback_candidate) {
-                return Err(detect_err);
+                return Err(detect_err.into());
             }
             vdl_core::applog::info("parse", "未识别平台，交给 yt-dlp 通用兜底解析…");
             return match parse_kernel(url.as_deref().unwrap_or_default(), ctx).await {
@@ -435,8 +427,8 @@ async fn parse_share_inner(
                     log_parse_success("yt-dlp 兜底", &info);
                     Ok(info)
                 }
-                Err(error) if parse_block_reason(&error).is_some() => Err(error),
-                Err(error) => Err(format!("{detect_err}（yt-dlp 兜底也未成功：{error}）")),
+                Err(error) if parse_block_reason(&error).is_some() => Err(error.into()),
+                Err(error) => Err(format!("{detect_err}（yt-dlp 兜底也未成功：{error}）").into()),
             };
         }
     };
@@ -452,27 +444,74 @@ async fn parse_share_inner(
         Platform::Xiaohongshu => other_sites::parse_xiaohongshu_fast(pool, target, &eff_cookie()).await,
         Platform::Hanime1 => other_sites::parse_hanime1_fast(pool, target).await,
         Platform::Youtube => {
-            let info = parse_kernel(target, ctx).await?;
+            let info = parse_kernel(target, ctx).await.map_err(|e| ShareError::for_work(e, target))?;
             log_parse_success("yt-dlp", &info);
             return Ok(info);
         }
-        Platform::Jmcomic => manga::parse(pool, target).await,
     };
 
-    match native {
-        Ok(info) => {
-            // 已获得结果，避免重复访问同一作品。
-            log_parse_success("原生", &info);
-            Ok(info)
-        }
-        // 已知站点不在失败后跨引擎重试。
-        Err(error) => Err(error),
-    }
+    // 已知站点不在失败后跨引擎重试。
+    let info = native?;
+    log_parse_success("原生", &info);
+    Ok(info)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_verified_work_links_are_returned_on_a_site_block() {
+        let denied = || ParseBlockReason::VerificationRequired.error("需要验证");
+        let share = "https://youtu.be/Abc_def-123?list=RD";
+        let error = ShareError::for_work(denied(), share);
+        assert_eq!(error.work_page.as_deref(), Some("https://www.youtube.com/watch?v=Abc_def-123"));
+        assert!(ShareError::for_work("连接失败".into(), share).work_page.is_none());
+        assert!(ShareError::for_work(denied(), "https://example.org/album/123").work_page.is_none());
+        assert!(ShareError::from(error.message).work_page.is_none());
+    }
+
+    #[test]
+    fn retired_inputs_are_rejected_before_any_network_fallback() {
+        for raw in [
+            "JM1443509", "350234", "1443509", "1234567890123", "jmcomic://album/123", "jmcover://123",
+            "https://18comic.vip/album/123", "https://www.18comic.vip/photo/5678/part/",
+            "https://comic18j-fufi.com/album/123", "https://comic18j-bubu.com/photo/123",
+            "https://www.comic18j-kiki.com/album/123", "https://JMCOMIC.me./album/123",
+        ] {
+            assert!(detect_platform(raw).is_err(), "{raw}");
+            assert!(official_work_page(raw).is_none(), "{raw}");
+            assert!(extract_sniffable_link(raw).is_none(), "{raw}");
+            assert!(!is_generic_fallback_candidate(raw), "{raw}");
+        }
+        for retired in ["jmcomic", "JM", "18comic", "JMCOMIC://photo/123", "jmcover://photo/123"] {
+            assert!(is_retired_input(retired), "{retired}");
+        }
+        for allowed in [
+            "https://example.org/album/123", "https://example.com/photo/123",
+            "https://example.org/watch?name=jmcomic", "https://18comic.vip.example.com/video/123",
+            "https://not18comic.vip/video/123", "https://comic18j-fufi.com.example/video/123",
+            "https://www.not18comic.vip/album/123", "https://video.example.org/watch?t=123",
+        ] {
+            assert!(is_generic_fallback_candidate(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn official_pages_preserve_validated_paths_without_query_fields() {
+        assert_eq!(
+            official_work_page("https://youtu.be/Abc_def-123?list=RD").as_deref(),
+            Some("https://www.youtube.com/watch?v=Abc_def-123"),
+        );
+        for invalid in [
+            "https://other.example/album/1234",
+            "https://youtube.com/playlist?list=RD",
+            "https://www.youtube.com/watch?v=123",
+            "file:///test",
+        ] {
+            assert_eq!(official_work_page(invalid), None);
+        }
+    }
 
     #[test]
     fn recognizes_only_explicit_kernel_blocks() {
@@ -511,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    fn route_detection_covers_all_9_platforms() {
+    fn route_detection_covers_all_eight_platforms() {
         assert_eq!(detect_platform("https://v.douyin.com/abc/").unwrap(), Platform::Douyin);
         assert_eq!(detect_platform("https://www.bilibili.com/video/BV1xx411c7mD").unwrap(), Platform::Bilibili);
         assert_eq!(detect_platform("https://x.com/user/status/123456").unwrap(), Platform::X);
@@ -520,7 +559,6 @@ mod tests {
         assert_eq!(detect_platform("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap(), Platform::Youtube);
         assert_eq!(detect_platform("https://www.pornhub.com/view_video.php?viewkey=ph64a1b2c3d4e5f").unwrap(), Platform::Pornhub);
         assert_eq!(detect_platform("https://hanime1.me/watch?v=98765").unwrap(), Platform::Hanime1);
-        assert_eq!(detect_platform("JM422866").unwrap(), Platform::Jmcomic);
     }
 
     #[test]
@@ -534,14 +572,8 @@ mod tests {
         let user = extract_sniffable_link("https://www.douyin.com/user/MS4wLjABAAAA12345").unwrap();
         assert!(user.is_user_profile);
 
-        let jm = extract_sniffable_link("车号 jm422866").unwrap();
-        assert_eq!(jm.platform, "jmcomic");
-        assert_eq!(jm.target, "JM422866");
-
         // 绝不误报纯数字验证码、乱码 token、JSON、CDN媒体直链、不支持域名与超长文档
         assert!(extract_sniffable_link("684920").is_none());
-        assert!(extract_sniffable_link("xxjm123abc").is_none());
-        assert!(extract_sniffable_link("jm12abc").is_none());
         assert!(extract_sniffable_link(r#"{"url":"https://v.douyin.com/abc/"}"#).is_none());
         assert!(extract_sniffable_link("https://upos-sz-mirrorcos.bilivideo.com/a.m4s").is_none());
         assert!(extract_sniffable_link("https://www.douyin.com/video.mp4?a=1").is_none());

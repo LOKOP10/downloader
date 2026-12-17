@@ -40,6 +40,24 @@ fn filters(raw: &str) -> Vec<(HSTRING, HSTRING)> {
 }
 
 fn execute(cmd: &str, params: &Value) -> windows::core::Result<Value> {
+    if cmd == "system.open_work" {
+        let url = vdl_parsers::official_work_page(params["text"].as_str().unwrap_or_default())
+            .ok_or_else(|| windows::core::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                "没有可打开的官网作品页",
+            ))?;
+        let target = HSTRING::from(url);
+        let result = unsafe {
+            ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+        };
+        if result.0 as isize <= 32 {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "无法打开默认浏览器",
+            ));
+        }
+        return Ok(json!({ "ok": true }));
+    }
     if cmd == "system.open" {
         let s = params["target"].as_str().unwrap_or("");
         let path = Path::new(s);

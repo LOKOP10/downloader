@@ -42,18 +42,17 @@ document.getElementById("btnCookieSave").onclick = async () => {
 
 function renderAccounts() {
   const wrap = document.getElementById("accountRows");
-  wrap.innerHTML = "";
-  PLATFORMS.forEach(([key, label, cfgField]) => {
+  PLATFORMS.forEach(([key, label, cfgField], index) => {
+    const row = wrap.children[index] || wrap.appendChild(document.createElement("div"));
+    row.className = "account-slot";
+    const code = sourceLabel(key);
     const st = state.accounts[key] || {};
-    const managed = key !== "youtube" && key !== "jmcomic";
+    const managed = key !== "youtube";
     const isBili = key === "bilibili";
     const status = { signed_in: "已确认登录", signed_out: "站点返回未登录", guest: "未登录", unknown: "登录状态未确认", official: "已使用官网画质" };
     const ledCls = isBili ? (["signed_in", "official"].includes(biliLastCheck) ? "live" : biliLastCheck === "signed_out" ? "warn" : "") : managed && st.cookie ? "live" : "";
     const statusText = isBili ? (status[biliLastCheck] || (st.cookie ? "已保存 · 待验证" : "未配置")) :
       managed ? (st.cookie ? "已配置" : "未配置") : "公开内容";
-    const code = sourceLabel(key);
-    const row = document.createElement("div");
-    row.className = "account-slot";
     row.innerHTML = `<div class="account-slot-left"><span class="plat-badge">${code}</span><div style="min-width:0"><div class="setting-label">${label}</div><div class="setting-desc account-st-line"><span class="led-dot ${ledCls}"></span><span>${statusText}</span></div></div></div><div class="row"><button class="btn btn-sm btn-login">说明</button><button class="btn btn-sm btn-ck">Cookie</button></div>`;
     const login = row.querySelector(".btn-login");
     if (isBili) {
@@ -77,7 +76,6 @@ function renderAccounts() {
     edit.disabled = !managed;
     if (managed) edit.onclick = () => openCookieDialog(key, label, cfgField);
     else edit.title = "此站点仅使用公开数据";
-    wrap.appendChild(row);
   });
 }
 
@@ -137,7 +135,7 @@ function persistSettings(silent = false) {
     proxy_mode: document.getElementById("cfgProxyMode").value,
     proxy_value: document.getElementById("cfgProxyVal").value.trim(),
   };
-  settingsSave = settingsSave.then(async () => {
+  const save = settingsSave.then(async () => {
     const r = await rpc("settings.update", { config: next });
     state.config = r.config;
     if (r.system_theme) state.systemTheme = r.system_theme;
@@ -149,7 +147,12 @@ function persistSettings(silent = false) {
     renderAccounts();
     if (!silent) toast("设置已保存并立即生效");
     return true;
-  }).catch(e => { toast(`设置未保存：${e.message}`); return false; });
+  }).catch(e => {
+    if (settingsSave === save) settingsSave = Promise.resolve();
+    toast(`设置未保存：${e.message}`);
+    return false;
+  });
+  settingsSave = save;
   return settingsSave;
 }
 

@@ -128,10 +128,7 @@ impl VideoInfo {
     }
 
     pub fn type_text(&self) -> &'static str {
-        let src = self.source.to_ascii_lowercase();
-        if matches!(src.as_str(), "jmcomic" | "jm" | "18comic") {
-            "禁漫本子"
-        } else if self.is_image {
+        if self.is_image {
             "图集"
         } else {
             "视频"

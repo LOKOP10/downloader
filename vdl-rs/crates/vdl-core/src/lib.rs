@@ -1,4 +1,4 @@
-//! vdl-core: 原生高性能视频与漫画下载核心引擎
+//! vdl-core: 原生媒体下载引擎与本地媒体库。
 pub mod applog;
 pub mod clipboard;
 pub mod config;

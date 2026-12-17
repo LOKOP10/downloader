@@ -78,6 +78,36 @@ fn public_url(raw: &str) -> Option<Url> {
     Some(url)
 }
 
+fn youtube_id(url: &Url) -> Option<String> {
+    let path = url.path().trim_matches('/');
+    let mut ids = url.query_pairs().filter(|(key, _)| key == "v");
+    let id = if host_is(url.domain()?, "youtu.be") {
+        path.into()
+    } else if path == "watch" {
+        ids.next()?.1
+    } else if let Some(("shorts" | "live" | "embed" | "v", id)) = path.split_once('/') {
+        id.into()
+    } else {
+        return None;
+    };
+    // 路径和查询串合计只能指定一次 ID，避免与内核对重复参数的取值不同。
+    (ids.next().is_none()
+        && id.len() == 11
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+    .then(|| id.into_owned())
+}
+
+pub(crate) fn watch_page(raw: &str) -> Option<String> {
+    let url = public_url(raw)?;
+    match url.domain()? {
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
+        | "youtu.be" | "www.youtu.be" => {
+            Some(format!("https://www.youtube.com/watch?v={}", youtube_id(&url)?))
+        }
+        _ => None,
+    }
+}
+
 fn is_manifest(url: &Url) -> bool {
     let path = url
         .path()
@@ -116,23 +146,24 @@ fn target(raw: &str) -> Result<(Url, String), String> {
         return Err("请提供视频网页链接，不能使用媒体文件或播放清单地址".into());
     }
     let host = url.domain().unwrap_or_default();
+    if crate::is_retired_host(host) {
+        return Err("该站点已停止支持".into());
+    }
     let source = if platform_of_host(url.as_str()) == Some(Platform::Youtube) {
-        let path = url.path().trim_matches('/');
-        let valid_id = |s: &str| {
-            s.len() == 11
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        };
-        let single = if host_is(host, "youtu.be") {
-            valid_id(path)
-        } else if path == "watch" {
-            url.query_pairs()
-                .any(|(key, value)| key == "v" && valid_id(&value))
-        } else {
-            matches!(path.split_once('/'), Some(("shorts" | "live" | "embed" | "v", id)) if valid_id(id))
-        };
-        if !single {
-            return Err("请提供单个 YouTube 视频链接，暂不支持频道、列表或搜索页".into());
+        let id = youtube_id(&url).ok_or("请提供单个 YouTube 视频链接，暂不支持频道、列表或搜索页")?;
+        if url.path().trim_matches('/') == "watch" {
+            // 只传单条视频和时间参数，避免 list、start_radio 等把分享链接变成列表。
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("v", &id);
+            for (key, value) in url.query_pairs() {
+                if matches!(key.as_ref(), "t" | "start" | "end" | "time_continue") {
+                    query.append_pair(&key, &value);
+                }
+            }
+            url.set_query(Some(&query.finish()));
+            if url.as_str().len() > MAX_URL {
+                return Err("YouTube 视频链接过长".into());
+            }
         }
         "youtube".to_string()
     } else {
@@ -142,13 +173,20 @@ fn target(raw: &str) -> Result<(Url, String), String> {
 }
 
 fn proxy_arg(ctx: &SiteContext) -> Result<String, String> {
-    let proxy = match ProxyMode::parse(&ctx.proxy_mode) {
+    let proxy = match ProxyMode::parse(&ctx.proxy_mode).effective(&ctx.proxy_value) {
         ProxyMode::Off => return Ok(String::new()),
         ProxyMode::System => match read_windows_system_proxy() {
             Some(value) => value,
             None => return Ok(String::new()),
         },
-        ProxyMode::Manual => format!("http://{}", normalize_manual(&ctx.proxy_value)),
+        ProxyMode::Manual => {
+            let raw = ctx.proxy_value.trim();
+            let address = normalize_manual(raw);
+            if address.is_empty() || raw.contains(char::is_whitespace) {
+                return Err("手动代理地址无效，请检查主机名和端口".into());
+            }
+            format!("http://{address}")
+        }
     };
     if proxy.len() > 512
         || proxy.contains('@')
@@ -206,8 +244,9 @@ fn command(path: &Path, proxy: &str) -> Command {
             "--no-check-formats",
             "--format",
             "best*",
+            // 单次慢连接可用的时间仍受外层 45 秒总超时限制，不增加重试次数。
             "--socket-timeout",
-            "12",
+            "22",
             "--retries",
             "0",
             "--extractor-retries",
@@ -257,7 +296,7 @@ fn bind_job(child: &tokio::process::Child) -> Result<std::os::windows::io::Owned
 }
 
 // stderr 只在内存中逐行判因，连同站点回显的 URL、请求参数一起丢弃。
-fn restriction(line: &str) -> Option<String> {
+fn restriction(line: &str) -> Option<ParseBlockReason> {
     static BLOCK: LazyLock<regex::RegexSet> = LazyLock::new(|| {
         regex::RegexSetBuilder::new([
             r"\[rate_limited\]|\b(?:http(?: error| status)?[ :]+429|429 client error|too many requests|rate[ -]limit(?:ed| exceeded)?)\b|请求过于频繁",
@@ -268,10 +307,26 @@ fn restriction(line: &str) -> Option<String> {
     });
     use ParseBlockReason::*;
     Some(match BLOCK.matches(line).iter().next()? {
-        0 => RateLimited.error("站点限制了请求频率，已停止解析"),
-        1 => VerificationRequired.error("站点要求安全验证，已停止解析"),
-        2 => LoginRequired.error("站点要求登录，内核仅解析公开内容"),
-        _ => AccessDenied.error("站点拒绝访问该内容"),
+        0 => RateLimited,
+        1 => VerificationRequired,
+        2 => LoginRequired,
+        _ => AccessDenied,
+    })
+}
+
+fn block_error(reason: ParseBlockReason, source: &str) -> String {
+    use ParseBlockReason::*;
+    reason.error(match reason {
+        VerificationRequired if source == "youtube" => {
+            "需要安全验证，已停止解析。请在 YouTube 官网确认访问权限"
+        }
+        LoginRequired if source == "youtube" => {
+            "需要登录，请在 YouTube 官网确认访问权限。内核仅解析公开内容"
+        }
+        RateLimited => "站点限制了请求频率，已停止解析",
+        VerificationRequired => "站点要求安全验证，已停止解析",
+        LoginRequired => "站点要求登录，内核仅解析公开内容",
+        AccessDenied => "站点拒绝访问该内容",
     })
 }
 
@@ -279,10 +334,37 @@ fn pipe_error(_: std::io::Error) -> String {
     "无法与 yt-dlp 内核通信".into()
 }
 
-async fn diagnostics(stream: impl AsyncRead + Unpin) -> Result<(), String> {
+// 只保留诊断类别。内核可能在原始信息中回显完整媒体地址。
+fn public_failure(line: &str) -> Option<&'static str> {
+    let text = line.to_ascii_lowercase();
+    if !text.starts_with("error:") { return None; }
+    let has = |patterns: &[&str]| patterns.iter().any(|s| text.contains(s));
+    if has(&["timed out", "timeout", "time-out"]) {
+        Some("yt-dlp 连接站点超时，请检查网络和代理设置")
+    } else if has(&["proxyerror", "proxy error", "unable to connect to proxy"]) {
+        Some("yt-dlp 无法连接代理，请检查代理地址和端口")
+    } else if has(&["certificate verify failed", "certificate_verify_failed"]) {
+        Some("yt-dlp 无法验证站点证书，请检查系统时间和网络连接")
+    } else if has(&[
+        "connection reset", "connection refused", "connection aborted", "remote end closed",
+        "failed to resolve", "name resolution", "network is unreachable", "unable to download webpage",
+        "unable to download api page", "connectionreseterror",
+    ]) {
+        Some("yt-dlp 连接站点失败，请检查网络和代理设置")
+    } else if has(&["requested format is not available", "no video formats found"]) {
+        Some(NO_MP4)
+    } else if has(&["video unavailable", "video is unavailable", "this video has been removed"]) {
+        Some("视频目前不可用，请在官网确认作品状态")
+    } else {
+        None
+    }
+}
+
+async fn diagnostics(stream: impl AsyncRead + Unpin, source: &str) -> Result<Option<&'static str>, String> {
     let mut input = BufReader::new(stream.take(MAX_DIAGNOSTICS as u64 + 1));
     let mut line = Vec::new();
     let mut total = 0;
+    let mut hint = None;
     loop {
         line.clear();
         let n = input
@@ -290,11 +372,13 @@ async fn diagnostics(stream: impl AsyncRead + Unpin) -> Result<(), String> {
             .await
             .map_err(pipe_error)?;
         if n == 0 {
-            return Ok(());
+            return Ok(hint);
         }
-        if let Some(reason) = restriction(&String::from_utf8_lossy(&line)) {
-            return Err(reason);
+        let text = String::from_utf8_lossy(&line);
+        if let Some(reason) = restriction(&text) {
+            return Err(block_error(reason, source));
         }
+        hint = public_failure(&text).or(hint);
         total += n;
         if total > MAX_DIAGNOSTICS {
             return Err("yt-dlp 诊断信息过多，已停止解析".into());
@@ -315,7 +399,7 @@ async fn read_json(stream: impl AsyncRead + Unpin) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-async fn run(mut cmd: Command, url: &str) -> Result<Vec<u8>, String> {
+async fn run(mut cmd: Command, url: &str, source: &str) -> Result<Vec<u8>, String> {
     let mut child = cmd.spawn().map_err(|_| "无法启动 yt-dlp 独立内核")?;
     #[cfg(windows)]
     let _job = bind_job(&child)?;
@@ -323,17 +407,17 @@ async fn run(mut cmd: Command, url: &str) -> Result<Vec<u8>, String> {
     let stdout = child.stdout.take().ok_or("内核输出管道不可用")?;
     let stderr = child.stderr.take().ok_or("内核诊断管道不可用")?;
     // 进程受管后才发送单条链接。并发收发，任一输出超限或出现明确拒绝即终止。
-    let (_, _, data, status) = tokio::try_join!(
+    let (_, hint, data, status) = tokio::try_join!(
         async move {
             stdin.write_all(url.as_bytes()).await.map_err(pipe_error)?;
             stdin.shutdown().await.map_err(pipe_error)
         },
-        diagnostics(stderr),
+        diagnostics(stderr, source),
         read_json(stdout),
         async { child.wait().await.map_err(pipe_error) },
     )?;
     if !status.success() {
-        return Err("yt-dlp 无法解析该公开链接，请检查链接和内核版本".into());
+        return Err(hint.unwrap_or("yt-dlp 无法解析该公开链接，请检查链接和内核版本").into());
     }
     Ok(data)
 }
@@ -342,7 +426,7 @@ pub async fn parse(url: &str, ctx: &SiteContext) -> Result<VideoInfo, String> {
     let (url, source) = target(url)?;
     let path = executable().ok_or("未找到可用的独立 yt-dlp 内核，请先安装内核")?;
     let cmd = command(&path, &proxy_arg(ctx)?);
-    let data = tokio::time::timeout(Duration::from_secs(45), run(cmd, url.as_str()))
+    let data = tokio::time::timeout(Duration::from_secs(45), run(cmd, url.as_str(), &source))
         .await
         .map_err(|_| "yt-dlp 解析超时，已停止")??;
     let json = serde_json::from_slice(&data).map_err(|_| "yt-dlp 返回了无效的视频信息")?;
@@ -509,9 +593,9 @@ fn fill_formats(info: &mut VideoInfo, data: &Value, generic: bool) -> Result<(),
     Ok(())
 }
 
-fn check_availability(data: &Value) -> Result<(), String> {
+fn check_availability(data: &Value, source: &str) -> Result<(), String> {
     match text(&data["availability"]) {
-        "needs_auth" => return Err(ParseBlockReason::LoginRequired.error("站点要求登录")),
+        "needs_auth" => return Err(block_error(ParseBlockReason::LoginRequired, source)),
         "private" | "subscriber_only" | "premium_only" => {
             return Err(ParseBlockReason::AccessDenied.error("视频未公开或需要订阅"))
         }
@@ -528,11 +612,11 @@ fn check_availability(data: &Value) -> Result<(), String> {
 
 fn video_info(mut data: &Value, source: &str) -> Result<VideoInfo, String> {
     let generic = source != "youtube";
-    check_availability(data)?;
+    check_availability(data, source)?;
     // 仅使用内核已展开的首条视频。列表与视频两层的访问限制都必须生效。
     if generic && matches!(text(&data["_type"]), "playlist" | "multi_video") {
         data = &data["entries"][0];
-        check_availability(data)?;
+        check_availability(data, source)?;
     }
     if !matches!(text(&data["_type"]), "" | "video") {
         return Err("请提供单个视频链接".into());
@@ -599,6 +683,7 @@ mod tests {
             "https://site.example/v\nhttps://next.example/",
             "https://site.example/a.MPD?x=1",
             "https://site.example/a.mp4",
+            "https://www.18comic.vip/album/123",
             "https://youtube.com/@channel",
             "https://youtube.com/playlist?list=1",
             "https://youtube.com/watch?v=bad",
@@ -617,6 +702,45 @@ mod tests {
         let (url, source) = target("https://host.example/视频#fragment").unwrap();
         assert_eq!(source, "host.example");
         assert!(url.as_str().is_ascii() && url.fragment().is_none());
+    }
+
+    #[test]
+    fn youtube_watch_keeps_one_id_and_time_only() {
+        let share = "https://www.youtube.com/watch?list=RD&start_radio=1&index=2&v=Abc_def-123&t=1m2s&start=3&end=90&si=extra#fragment";
+        let (url, source) = target(share).unwrap();
+        assert_eq!(source, "youtube");
+        assert_eq!(url.query(), Some("v=Abc_def-123&t=1m2s&start=3&end=90"));
+        assert!(url.fragment().is_none());
+        for link in [
+            share,
+            "http://youtu.be/Abc_def-123?t=2",
+            "https://m.youtube.com/shorts/Abc_def-123?si=extra",
+            "https://youtube.com/watch?%76=Abc%5Fdef-123",
+        ] {
+            assert_eq!(
+                watch_page(link).as_deref(),
+                Some("https://www.youtube.com/watch?v=Abc_def-123")
+            );
+        }
+    }
+
+    #[test]
+    fn youtube_watch_rejects_ambiguous_ids_and_unrelated_hosts() {
+        for link in [
+            "https://youtube.com/watch?list=RD&start_radio=1",
+            "https://youtube.com/watch?v=Abc_def-123&v=Abc_def-123",
+            "https://youtube.com/watch?v=Abc_def-123&%76=Abc_def-456",
+            "https://youtube.com/watch?v=bad&v=Abc_def-123",
+            "https://youtube.com/watch?v=Abc_def-123%26list=RD",
+            "https://youtu.be/Abc_def-123?v=Abc_def-456",
+            "https://user@youtube.com/watch?v=Abc_def-123",
+        ] {
+            assert!(target(link).is_err());
+            assert!(watch_page(link).is_none());
+        }
+        for host in ["youtube.com.example", "other.example", "googlevideo.com", "youtube-nocookie.com"] {
+            assert!(watch_page(&format!("https://{host}/watch?v=Abc_def-123")).is_none());
+        }
     }
 
     #[test]
@@ -685,6 +809,16 @@ mod tests {
         assert_eq!(proxy_arg(&ctx).unwrap(), "http://127.0.0.1:7897");
         ctx.proxy_value = "http://user:pw@server.example:8080".into();
         assert!(proxy_arg(&ctx).is_err());
+        let system = SiteContext { proxy_mode: "system".into(), ..Default::default() };
+        for blank in ["", " \t\n "] {
+            ctx.proxy_value = blank.into();
+            assert_eq!(proxy_arg(&ctx), proxy_arg(&system));
+        }
+        for invalid in ["bad", "0", "localhost:65536", "bad host:7897"] {
+            ctx.proxy_value = invalid.into();
+            let error = proxy_arg(&ctx).unwrap_err();
+            assert!(error.contains("代理地址无效") && !error.contains(invalid));
+        }
         ctx.proxy_mode = "off".into();
         assert!(proxy_arg(&ctx).unwrap().is_empty());
     }
@@ -837,13 +971,18 @@ mod tests {
             let input = format!("WARNING: {msg} https://secret.example/hidden\n");
             let (mut writer, reader) = tokio::io::duplex(1024);
             writer.write_all(input.as_bytes()).await.unwrap();
-            let error = tokio::time::timeout(Duration::from_secs(1), diagnostics(reader))
+            let error = tokio::time::timeout(Duration::from_secs(1), diagnostics(reader, "youtube"))
                 .await
                 .unwrap()
                 .unwrap_err();
             assert_eq!(crate::parse_block_reason(&error), Some(expected));
+            assert_eq!(
+                error.contains("YouTube 官网"),
+                matches!(expected, VerificationRequired | LoginRequired)
+            );
             assert!(!error.contains("secret"));
         }
+        assert!(!block_error(VerificationRequired, "site.example").contains("YouTube"));
         assert!(restriction("HTTP 4290 HTTP 4030 作品 401 JS challenge solving failed").is_none());
         for (value, reason) in [
             ("needs_auth", LoginRequired),
@@ -851,7 +990,20 @@ mod tests {
         ] {
             let err = video_info(&json!({"availability":value}), "youtube").unwrap_err();
             assert_eq!(crate::parse_block_reason(&err), Some(reason));
+            assert_eq!(err.contains("YouTube 官网"), reason == LoginRequired);
         }
+    }
+
+    #[tokio::test]
+    async fn failure_details_are_redacted_and_access_restrictions_take_precedence() {
+        let text = b"WARNING: missing runtime\nERROR: download timed out for https://user.invalid/?secret=key\n";
+        let hint = diagnostics(&text[..], "youtube").await.unwrap().unwrap();
+        assert!(hint.contains("超时") && !hint.contains("secret"));
+        let blocked = b"ERROR: Connection reset\nERROR: Sign in to confirm you are not a bot\n";
+        let error = diagnostics(&blocked[..], "youtube").await.unwrap_err();
+        assert_eq!(crate::parse_block_reason(&error), Some(ParseBlockReason::VerificationRequired));
+        let warning = b"WARNING: Connection reset\n";
+        assert_eq!(diagnostics(&warning[..], "youtube").await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -859,7 +1011,7 @@ mod tests {
         let bytes = vec![b'a'; MAX_JSON + 1];
         assert_eq!(read_json(&bytes[..MAX_JSON]).await.unwrap().len(), MAX_JSON);
         assert!(read_json(bytes.as_slice()).await.is_err());
-        assert!(diagnostics(&bytes[..MAX_DIAGNOSTICS]).await.is_ok());
-        assert!(diagnostics(&bytes[..=MAX_DIAGNOSTICS]).await.is_err());
+        assert!(diagnostics(&bytes[..MAX_DIAGNOSTICS], "site.example").await.is_ok());
+        assert!(diagnostics(&bytes[..=MAX_DIAGNOSTICS], "site.example").await.is_err());
     }
 }

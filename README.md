@@ -1,6 +1,6 @@
 # VDL MK.II · 本地媒体工作站
 
-[下载 Windows x64 便携版 v2.2.1](https://github.com/LOKOP10/downloader/releases/download/v2.2.1/VideoDownloader-2.2.1-portable.zip) · [查看发布说明和校验值](https://github.com/LOKOP10/downloader/releases/tag/v2.2.1)
+[下载 Windows x64 便携版 v2.2.1 修复版](https://github.com/LOKOP10/downloader/releases/download/v2.2.1-local-fix/VideoDownloader-2.2.1-portable-fix.zip) · [查看发布说明和校验值](https://github.com/LOKOP10/downloader/releases/tag/v2.2.1-local-fix)
 
 便携版只包含 `vdl-app.exe` 和 `yt-dlp.exe`。将两者解压到同一可写目录，双击 `vdl-app.exe`。无需另装 Python、Node.js 或 FFmpeg。
 
@@ -25,7 +25,7 @@
 单条解析支持粘贴分享链接、选择画质并加入队列。批量列表可以按作品去重，任务页显示进度、错误和日志。视频库、漫画书架和媒体工具可以离线使用。
 
 - 支持 Windows 10/11 x64，需要 Microsoft Edge WebView2 Runtime 和 Windows 媒体组件。界面和插画已内嵌，独立解析内核使用官方 [yt-dlp Windows x64 发行版](https://github.com/yt-dlp/yt-dlp/releases)。
-- 抖音、Bilibili、X、Instagram、小红书、Pornhub、Hanime1 和公开漫画页由 Rust 解析。已知站点解析失败不会跨引擎重试，遇到明确的限流、拒绝、登录要求或验证时停止。作者主页只能读取公开作品，在线漫画仅支持页面完整列出的有序直连静图。
+- 抖音、Bilibili、X、Instagram、小红书、Pornhub 和 Hanime1 由 Rust 解析。已知站点解析失败不会跨引擎重试，遇到明确的限流、拒绝、登录要求或验证时停止。作者主页只能读取公开作品。漫画书架可导入本地图片目录离线阅读。
 - YouTube 和通用公开网页通过独立 yt-dlp 读取媒体信息。禁用用户脚本、插件、外部 JavaScript 运行时与自动重试。仅接收可直接传输的媒体地址，实际下载、合流和保存由 Rust 执行。需要登录、脚本求解或特殊清单的链接可能无法处理。
 - 本地配置、日志和媒体库保存在程序目录，移动版本前请保留它们。发布工具不会打包个人配置或本地媒体。
 
