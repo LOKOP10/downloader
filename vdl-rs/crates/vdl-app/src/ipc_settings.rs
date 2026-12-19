@@ -123,6 +123,7 @@ pub(super) async fn handle(state: &AppState, cmd: &str, params: Value) -> Result
         "settings.probe_proxy" => {
             state.proxy.invalidate_cache();
             let (desc, active) = state.proxy.describe();
+            let active = active.as_deref().map(vdl_core::proxy::redact_proxy_url);
             applog::info(
                 "proxy",
                 format!(

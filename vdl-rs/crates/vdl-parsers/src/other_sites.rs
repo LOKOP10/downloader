@@ -1,6 +1,9 @@
 //! Instagram / 小红书 / Hanime1 / YouTube 原生快路径与识别规则。
 use crate::douyin::find_key_recursive;
-use crate::{check_cloudflare_page, check_http_block, ParseBlockReason};
+use crate::{
+    check_cloudflare_page, check_http_block, read_json_limited, read_text_limited, ParseBlockReason,
+    MAX_RESPONSE_BYTES,
+};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -50,7 +53,9 @@ pub async fn parse_hanime1_fast(pool: &HttpPool, text: &str) -> Result<VideoInfo
         .map_err(|e| format!("Hanime1 请求被断开（可能需要浏览器 TLS 指纹）: {e}"))?;
     check_http_block(&resp, Platform::Hanime1)?;
     let status = resp.status();
-    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let html = read_text_limited(resp, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
     check_cloudflare_page(&html, Platform::Hanime1)?;
     if !status.is_success() {
         return Err(format!("Hanime1 返回 HTTP {}", status.as_u16()));
@@ -526,7 +531,7 @@ async fn parse_instagram_fast_with_bases(
                 {
                     check_ig_response(&resp)?;
                     if resp.status().is_success() {
-                        if let Ok(data) = resp.json::<Value>().await {
+                        if let Ok(data) = read_json_limited::<Value>(resp, MAX_RESPONSE_BYTES).await {
                             check_ig_body(&data)?;
                             if let Some(first) = data["items"].as_array().and_then(|a| a.first()) {
                                 if let Some(node) = ig_node_from_item(first, &sc) {
@@ -558,7 +563,9 @@ async fn parse_instagram_fast_with_bases(
         let resp = req.send().await.map_err(|e| e.to_string())?;
         check_ig_response(&resp)?;
         let status = resp.status();
-        let html = resp.text().await.map_err(|e| e.to_string())?;
+        let html = read_text_limited(resp, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
         check_cloudflare_page(&html, Platform::Instagram)?;
         if status.is_success() {
             if let Some(info) = parse_ig_embed_html(&html, &sc, is_reel) {
@@ -585,7 +592,9 @@ async fn parse_instagram_fast_with_bases(
         if !page_resp.status().is_success() {
             return Err(format!("Instagram 快路径未命中（HTTP {}）", page_resp.status().as_u16()));
         }
-        let html = page_resp.text().await.map_err(|e| e.to_string())?;
+        let html = read_text_limited(page_resp, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
         check_cloudflare_page(&html, Platform::Instagram)?;
         if html.is_empty() {
             return Err("Instagram 快路径未命中，页面为空".into());
@@ -642,7 +651,7 @@ async fn parse_instagram_fast_with_bases(
         if let Ok(gql_resp) = gql_req.send().await {
             check_ig_response(&gql_resp)?;
             if gql_resp.status().is_success() {
-                if let Ok(gdata) = gql_resp.json::<Value>().await {
+                if let Ok(gdata) = read_json_limited::<Value>(gql_resp, MAX_RESPONSE_BYTES).await {
                     check_ig_body(&gdata)?;
                     let media = gdata["data"]
                         .get("xdt_shortcode_media")
@@ -1099,18 +1108,34 @@ enum XhsTarget {
     Page { html: String, note_id: String },
 }
 
+fn xhs_host_allowed(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && ["xiaohongshu.com", "xhslink.com", "xhslink.cn"]
+            .iter()
+            .any(|domain| host_is(url.host_str().unwrap_or_default(), domain))
+}
+
 async fn resolve_xhs_target(
     pool: &HttpPool,
     raw_url: &str,
     cookie: &str,
 ) -> Result<XhsTarget, String> {
+    let trusted_start = Url::parse(raw_url).ok().is_some_and(|url| xhs_host_allowed(&url));
     if let Ok(url) = Url::parse(raw_url) {
         check_xiaohongshu_landing(&url)?;
     }
     let (note_id, token) = extract_xhs_ids(raw_url);
     if !note_id.is_empty() {
+        let request_url = build_xhs_note_request_url(raw_url, &note_id, &token);
+        if trusted_start
+            && !Url::parse(&request_url)
+                .ok()
+                .is_some_and(|url| xhs_host_allowed(&url))
+        {
+            return Err("小红书分享链接跳转到非小红书域名，已停止".into());
+        }
         return Ok(XhsTarget::Link {
-            url: build_xhs_note_request_url(raw_url, &note_id, &token),
+            url: request_url,
             note_id,
         });
     }
@@ -1127,36 +1152,64 @@ async fn resolve_xhs_target(
             .header("User-Agent", DEFAULT_USER_AGENT)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .timeout(Duration::from_secs(10));
-        if !cookie.is_empty() {
+        let current_url = Url::parse(&cur).ok();
+        let current_allowed = current_url.as_ref().is_some_and(xhs_host_allowed);
+        if trusted_start && !current_allowed {
+            return Err("小红书短链跳转到非小红书域名，已停止".into());
+        }
+        if !cookie.is_empty() && current_allowed {
             req = req.header("Cookie", cookie);
         }
         let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
         check_http_block(&resp, Platform::Xiaohongshu)?;
+        if trusted_start && !xhs_host_allowed(resp.url()) {
+            return Err("小红书短链跳转到非小红书域名，已停止".into());
+        }
         check_xiaohongshu_landing(resp.url())?;
         if resp.status().is_redirection() {
             let next = resp.headers().get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|loc| resp.url().join(loc).ok())
                 .ok_or_else(|| "小红书短链缺少有效跳转地址".to_string())?;
+            if trusted_start && !xhs_host_allowed(&next) {
+                return Err("小红书短链跳转到非小红书域名，已停止".into());
+            }
             check_xiaohongshu_landing(&next)?;
             let (id, token) = extract_xhs_ids(next.as_str());
             if !id.is_empty() {
+                let request_url = build_xhs_note_request_url(next.as_str(), &id, &token);
+                if trusted_start
+                    && !Url::parse(&request_url)
+                        .ok()
+                        .is_some_and(|url| xhs_host_allowed(&url))
+                {
+                    return Err("小红书短链跳转到非小红书域名，已停止".into());
+                }
                 return Ok(XhsTarget::Link {
-                    url: build_xhs_note_request_url(next.as_str(), &id, &token),
+                    url: request_url,
                     note_id: id,
                 });
             }
             cur = next.to_string();
             continue;
         }
-        let html = resp.text().await.map_err(|e| e.without_url().to_string())?;
+        let html = read_text_limited(resp, MAX_RESPONSE_BYTES)
+            .await?;
         check_cloudflare_page(&html, Platform::Xiaohongshu)?;
         if let Some(m) = XHS_LANDING_RE.find(&html) {
             let landing = m.as_str().trim_end_matches(['.', ')', ',', ';', ']']).to_string();
             let (nid, tok) = extract_xhs_ids(&landing);
             if !nid.is_empty() && !tok.is_empty() && !visited.contains(&landing) {
+                let request_url = build_xhs_note_request_url(&landing, &nid, &tok);
+                if trusted_start
+                    && !Url::parse(&request_url)
+                        .ok()
+                        .is_some_and(|url| xhs_host_allowed(&url))
+                {
+                    return Err("小红书页面包含非小红书跳转地址，已停止".into());
+                }
                 return Ok(XhsTarget::Link {
-                    url: build_xhs_note_request_url(&landing, &nid, &tok),
+                    url: request_url,
                     note_id: nid,
                 });
             }
@@ -1203,19 +1256,24 @@ pub async fn parse_xiaohongshu_fast(
     let (html, expected_id) = match resolve_xhs_target(pool, url, &ck).await? {
         XhsTarget::Page { html, note_id } => (html, note_id),
         XhsTarget::Link { url: fetch_url, note_id } => {
+            let trusted_fetch = Url::parse(&fetch_url).ok().is_some_and(|url| xhs_host_allowed(&url));
             let client = pool.client_for(&fetch_url).map_err(|_| "无法创建小红书网页连接")?;
             let mut req = client
                 .get(&fetch_url)
                 .header("User-Agent", MOBILE_USER_AGENT)
                 .header("Referer", "https://www.xiaohongshu.com/")
                 .timeout(Duration::from_secs(12));
-            if !ck.is_empty() {
+            if !ck.is_empty() && trusted_fetch {
                 req = req.header("Cookie", ck);
             }
             let resp = req.send().await.map_err(|e| e.without_url().to_string())?;
             check_http_block(&resp, Platform::Xiaohongshu)?;
+            if trusted_fetch && !xhs_host_allowed(resp.url()) {
+                return Err("小红书页面跳转到非小红书域名，已停止".into());
+            }
             check_xiaohongshu_landing(resp.url())?;
-            let html = resp.text().await.map_err(|e| e.without_url().to_string())?;
+            let html = read_text_limited(resp, MAX_RESPONSE_BYTES)
+                .await?;
             check_cloudflare_page(&html, Platform::Xiaohongshu)?;
             (html, note_id)
         }
@@ -1698,6 +1756,54 @@ mod tests {
         assert_eq!(build_xhs_note_request_url(&base, id, ""), base);
         let other = "https://other.example/?xsec_token=demo&xsec_source=";
         assert_eq!(build_xhs_note_request_url(other, id, "demo"), other);
+    }
+
+    #[test]
+    fn xhs_cookie_hosts_are_strict() {
+        assert!(xhs_host_allowed(
+            &Url::parse("https://www.xiaohongshu.com/explore/65a1b2c3d4e5f60708090a1b").unwrap()
+        ));
+        assert!(xhs_host_allowed(&Url::parse("https://xhslink.com/a/abc").unwrap()));
+        assert!(!xhs_host_allowed(
+            &Url::parse("https://a.evilxiaohongshu.com/explore/65a1b2c3d4e5f60708090a1b").unwrap()
+        ));
+        assert!(!xhs_host_allowed(
+            &Url::parse("https://evil.example\\@www.xiaohongshu.com/explore/65a1b2c3d4e5f60708090a1b")
+                .unwrap()
+        ));
+        assert!(!xhs_host_allowed(&Url::parse("file:///C:/xiaohongshu.com/a").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn xhs_never_sends_cookie_to_untrusted_host() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let read = socket.read(&mut buf).await.unwrap();
+            let _ = seen_tx.send(String::from_utf8_lossy(&buf[..read]).to_string());
+            let body = r#"<meta property="og:video" content="https://cdn.example/clip.mp4">"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+        let note_id = "65a1b2c3d4e5f60708090a1b";
+        let info = parse_xiaohongshu_fast(
+            &pool,
+            &format!("{base}/explore/{note_id}"),
+            "web_session=secret",
+        )
+        .await
+        .unwrap();
+        let request = seen_rx.await.unwrap().to_ascii_lowercase();
+        assert!(!request.contains("cookie:"));
+        assert!(!request.contains("web_session"));
+        assert_eq!(info.play_url, "https://cdn.example/clip.mp4");
     }
 
     #[test]

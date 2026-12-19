@@ -1,5 +1,5 @@
 //! X (Twitter) 单作品解析（Syndication / Guest Token + 多 GraphQL queryId 轮询 + 兜底）。
-use crate::{check_http_block, ParseBlockReason};
+use crate::{check_http_block, read_json_limited, ParseBlockReason, MAX_RESPONSE_BYTES};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -408,7 +408,7 @@ async fn read_x_json(resp: reqwest::Response) -> Result<Option<Value>, String> {
         return Err(ParseBlockReason::LoginRequired.error("X 要求登录"));
     }
     let success = resp.status().is_success();
-    let Ok(data) = resp.json::<Value>().await else {
+    let Ok(data) = read_json_limited::<Value>(resp, MAX_RESPONSE_BYTES).await else {
         return Ok(None);
     };
     check_x_api_errors(&data)?;

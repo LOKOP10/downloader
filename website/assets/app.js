@@ -35,10 +35,9 @@
     var caption = document.getElementById("shotCaption");
     var tabs = shotsRoot.querySelectorAll(".tab");
     var meta = {
-      home: "粘贴一条链接，选清晰度并支持循环预览或直接下载；边栏实时显示引擎与代理状态。",
-      batch: "支持抖音作者主页全量抓取与多行混排并发入队，按作者自动建目录并支持增量去重。",
+      home: "粘贴一条链接，选清晰度并支持循环预览或直接下载；边栏实时显示解析内核与网络代理状态。",
       task: "多线程分段并发进度与失败重试控制台，底部可随时展开实时 SYS.LOG 终端流水。",
-      manga: "从本地文件夹导入漫画，按自然顺序翻页，支持搜索、收藏和阅读进度。",
+      frames: "按时间轴定位并导出原始帧，支持起始时间、数量和输出目录设置。",
       converter: "本地媒体处理工坊：WebP 转 MP4、调色板 MP4 转 GIF 与精密时间轴原始帧导出。",
       setting: "站点账号、下载参数、深浅两种主题与 10 套强调色。"
     };

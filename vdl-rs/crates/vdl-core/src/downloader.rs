@@ -708,6 +708,11 @@ impl DownloadManager {
                     .await;
                     cleanup_temp_artifacts(&clean_target);
                     merged?;
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = fs::remove_file(&clean_target);
+                        cleanup_temp_artifacts(&clean_target);
+                        return Err(DOWNLOAD_CANCELLED.into());
+                    }
                     self.finish_live_gif(task_id, req, &clean_target, cancel.clone()).await?;
                     return Ok(fs::metadata(&clean_target).map_or(v_bytes, |m| m.len()));
                 }
@@ -743,6 +748,9 @@ impl DownloadManager {
                     };
                     if cancel.load(Ordering::Relaxed) {
                         let _ = fs::remove_file(&video_dest);
+                        if upgrade.is_ok() {
+                            let _ = fs::remove_file(&clean_target);
+                        }
                         cleanup_temp_artifacts(&clean_target);
                         return Err(DOWNLOAD_CANCELLED.into());
                     }
@@ -872,6 +880,10 @@ async fn mux_atomic(
         }
         merged?;
         fs::rename(&guard.mux_part, &dst).map_err(|e| format!("提交合并结果失败: {e}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&dst);
+            return Err(DOWNLOAD_CANCELLED.into());
+        }
         Ok(())
     })
     .await

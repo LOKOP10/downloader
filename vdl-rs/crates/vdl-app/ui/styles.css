@@ -385,14 +385,7 @@ input[type="checkbox"]:checked::after { transform: translateX(16px); background:
 .aux-actions { gap:6px; }
 .aux-actions .btn { flex:1; font-size:12px; padding-inline:8px; min-height:32px; }
 
-/* 批量、队列与日志 */
-#batchTableWrap .data-table { min-width:660px; }
-#batchUserPane .panel-flush { background-color:var(--bg-panel); }
-#batchUserPane .toolbar-split { margin-bottom:8px; }
-#batchUserStatus { border-top:1px solid var(--border-subtle); }
-#batchLinksPane textarea { min-height:205px; }
-#batchLinksPane .row { flex-wrap:wrap; }
-#batchLinksLog { max-width:100%; flex:1 1 200px; }
+/* 队列与日志 */
 .table-wrap { overflow-x: auto; max-height: 460px; overflow-y: auto; }
 .data-table {
   width: 100%;
@@ -827,7 +820,7 @@ input[type="checkbox"]:checked::after { transform: translateX(16px); background:
 .empty-state { display:flex; align-items:center; justify-content:center; flex-direction:column; gap:10px; grid-column:1/-1; padding:28px 16px; text-align:center; font-size:13px; color:var(--text-tertiary); }
 .empty-state strong { font-weight:650; color:var(--text-primary);font-size:16px; }
 .empty-ico { width:44px; height:44px; color:var(--accent-text); }
-#batchEmptyState, #taskList > .empty-state { min-height:clamp(190px,36vh,340px); }
+#taskList > .empty-state { min-height:clamp(190px,36vh,340px); }
 .media-grid .empty-state { min-height:clamp(250px,46vh,420px); border:1px dashed var(--border-strong); background:var(--bg-panel); }
 .media-grid .empty-state::before, .queue-box .empty-state::before {
   content:""; width:48px; height:48px; margin-bottom:4px; background:var(--accent-text);

@@ -1,19 +1,15 @@
 use super::AppState;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use vdl_core::applog;
 use vdl_core::domain::platform_of;
-use vdl_core::models::{parse_preview_meta, select_preview_option, DownloadedIndex, VideoInfo};
-use vdl_parsers::douyin::{fetch_public_posts, resolve_douyin_user_with_posts, UserPostsPage};
+use vdl_core::models::{parse_preview_meta, select_preview_option, VideoInfo};
 use vdl_parsers::{is_retired_input, parse_share_for_download, parse_share_for_preview, ShareError};
 
 pub(super) async fn handle(state: &Arc<AppState>, cmd: &str, params: Value) -> Result<Value, String> {
     match cmd {
         "preview.select" => preview_select(state, params),
-        "batch.resolve_user" => batch_resolve_user(state, params).await,
-        "batch.fetch_posts" => batch_fetch_posts(state, params).await,
         _ => Err(format!("未知 IPC 命令: {cmd}")),
     }
 }
@@ -142,88 +138,6 @@ fn preview_select(state: &AppState, params: Value) -> Result<Value, String> {
     Ok(rec)
 }
 
-async fn batch_resolve_user(state: &Arc<AppState>, params: Value) -> Result<Value, String> {
-    let text = params["text"].as_str().unwrap_or("");
-    match resolve_douyin_user_with_posts(&state.pool, text, "").await {
-        Ok((resolved, page)) => {
-            let first_page = match page {
-                Some(data) => Some(batch_page(state, data, 0).await?),
-                None => None,
-            };
-            applog::info("batch", "作者主页解析完成");
-            Ok(json!({
-                "first_page": first_page,
-                "sec_uid": resolved.sec_uid,
-                "resolved_url": resolved.resolved_url,
-            }))
-        }
-        Err(e) => {
-            applog::error("batch", format!("解析作者主页失败: {e}"));
-            Err(e)
-        }
-    }
-}
-
-async fn batch_fetch_posts(state: &Arc<AppState>, params: Value) -> Result<Value, String> {
-    let sec_uid = params["sec_uid"].as_str().unwrap_or("");
-    let max_cursor = params["max_cursor"].as_i64().unwrap_or(0);
-    let data = match fetch_public_posts(&state.pool, sec_uid, max_cursor).await {
-        Ok(page) => page,
-        Err(e) => {
-            applog::error("batch", format!("抓取主页作品失败: {e}"));
-            return Err(e);
-        }
-    };
-    batch_page(state, data, max_cursor).await
-}
-
-async fn batch_page(state: &Arc<AppState>, data: UserPostsPage, max_cursor: i64) -> Result<Value, String> {
-    let UserPostsPage {
-        items,
-        next_cursor,
-        has_more,
-        nickname,
-        limited,
-    } = data;
-    let dl_path = PathBuf::from(state.config.snapshot().download_path);
-    let state_bg = state.clone();
-    let items_out = tokio::task::spawn_blocking(move || {
-        let mut slot = state_bg.downloaded_index.lock().unwrap();
-        if max_cursor == 0
-            || slot.as_ref().is_none_or(|(path, scanned_at, _)| {
-                *path != dl_path || scanned_at.elapsed() >= Duration::from_secs(30)
-            })
-        {
-            let index = DownloadedIndex::from_download_dir(&dl_path, "douyin");
-            *slot = Some((dl_path, Instant::now(), index));
-        }
-        let (_, _, index) = slot.as_ref().unwrap();
-        items
-            .into_iter()
-            .map(|info| {
-                let done = index.contains(&info);
-                json!({ "info": info, "downloaded": done })
-            })
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    applog::info(
-        "batch",
-        format!(
-            "抓取主页作品列表: {} 条 (cursor={max_cursor}, has_more={})",
-            items_out.len(),
-            has_more
-        ),
-    );
-    Ok(json!({
-        "items": items_out,
-        "next_cursor": next_cursor,
-        "has_more": has_more,
-        "nickname": nickname,
-        "limited": limited,
-    }))
-}
 
 fn build_preview_options_json(
     state: &AppState,

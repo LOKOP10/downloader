@@ -99,6 +99,7 @@ impl<T: std::hash::Hash + Eq> MediaRegistry<T> {
 #[derive(Clone)]
 pub struct MediaProxyServer {
     addr: SocketAddr,
+    token: String,
     pool: HttpPool,
     registry: Arc<Mutex<MediaRegistry<MediaEntry>>>,
     local_registry: Arc<Mutex<MediaRegistry<PathBuf>>>,
@@ -108,7 +109,6 @@ fn empty_or_text(status: StatusCode, msg: &'static str) -> Response<RespBody> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(Full::new(Bytes::from_static(msg.as_bytes())).boxed())
         .unwrap()
 }
@@ -117,8 +117,12 @@ impl MediaProxyServer {
     pub async fn start(pool: HttpPool) -> Result<Self, std::io::Error> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(std::io::Error::other)?;
+        let token = random.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
         let server = Self {
             addr,
+            token,
             pool,
             registry: Arc::new(Mutex::new(MediaRegistry::new())),
             local_registry: Arc::new(Mutex::new(MediaRegistry::new())),
@@ -163,22 +167,37 @@ impl MediaProxyServer {
             content_type: content_type.to_string(),
         };
         let id = self.registry.lock().expect("proxy registry lock").register(entry);
-        format!("{}/media/{id}", self.base_url())
+        format!("{}/media/{id}?access={}", self.base_url(), self.token)
     }
 
     /// 登记允许通过本地 HTTP Range 访问的已授权本地视频/封面/漫画文件，返回回环 URL。
     pub fn register_local_file(&self, path: PathBuf) -> String {
         let id = self.local_registry.lock().expect("local registry lock").register(path);
-        format!("{}/local/{id}", self.base_url())
+        format!("{}/local/{id}?access={}", self.base_url(), self.token)
+    }
+
+    fn authorized(&self, req: &Request<Incoming>) -> bool {
+        let Some(query) = req.uri().query() else {
+            return false;
+        };
+        let expected = format!("access={}", self.token);
+        query.split('&').any(|part| {
+            part.len() == expected.len()
+                && part
+                    .bytes()
+                    .zip(expected.bytes())
+                    .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+                    == 0
+        })
     }
 
     async fn handle_request(&self, req: Request<Incoming>) -> Response<RespBody> {
+        if !self.authorized(&req) {
+            return empty_or_text(StatusCode::FORBIDDEN, "Forbidden");
+        }
         if req.method() == Method::OPTIONS {
             return Response::builder()
                 .status(StatusCode::NO_CONTENT)
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
-                .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
                 .body(Full::new(Bytes::new()).boxed())
                 .unwrap();
         }
@@ -328,7 +347,6 @@ impl MediaProxyServer {
 
             let mut builder = Response::builder()
                 .status(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK))
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
                 .header(header::ACCEPT_RANGES, "bytes");
 
             if let Some(cl) = upstream.headers().get(header::CONTENT_LENGTH) {
@@ -462,7 +480,6 @@ async fn serve_local_file(
         .status(status)
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::CONTENT_LENGTH, total_to_send.to_string());
     if is_partial {
         builder = builder.header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"));

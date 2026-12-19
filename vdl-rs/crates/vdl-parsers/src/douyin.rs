@@ -2,11 +2,11 @@
 use crate::{check_cloudflare_page, check_http_block, ParseBlockReason};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 use url::Url;
-use vdl_core::domain::{extract_first_url, host_is, Platform, MOBILE_USER_AGENT};
+use vdl_core::domain::{host_is, Platform, MOBILE_USER_AGENT};
 use vdl_core::http_pool::HttpPool;
 use vdl_core::models::{clean_cookie, VideoInfo};
 
@@ -727,402 +727,7 @@ pub(crate) fn cookie_has_uifid(cookie: &str) -> bool {
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedDouyinUser {
-    pub sec_uid: String,
-    pub resolved_url: String,
-}
-
-fn extract_canonical_user_url(html: &str) -> Option<String> {
-    static TAGS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?is)<(?:link|meta)\b[^>]*?\s(?:rel\s*=\s*["']canonical["']|property\s*=\s*["']og:url["'])[^>]*>"#).unwrap()
-    });
-    static ADDRESS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(?i)\s(?:href|content)\s*=\s*["']([^"']+)["']"#).unwrap());
-    TAGS.find_iter(html).find_map(|tag| {
-        let candidate = ADDRESS.captures(tag.as_str())?.get(1)?.as_str().trim();
-        matches!(parse_douyin_ids(candidate), Some(("user", _))).then(|| candidate.to_owned())
-    })
-}
-
-/// 一次公开主页响应。没有可用的下一页时，游标归零。
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct UserPostsPage {
-    pub items: Vec<VideoInfo>,
-    pub next_cursor: i64,
-    pub has_more: bool,
-    pub nickname: String,
-    pub limited: bool,
-}
-
-fn valid_sec_uid(uid: &str) -> bool {
-    (1..=256).contains(&uid.len())
-        && uid
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-fn public_user_id(url: &Url) -> Result<Option<String>, String> {
-    let host = url.host_str().unwrap_or_default();
-    if !(host_is(host, "douyin.com") || host_is(host, "iesdouyin.com"))
-        || !matches!(url.scheme(), "https" | "http")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-    {
-        return Err("暂不支持该链接，请提供抖音公开主页链接".into());
-    }
-    check_douyin_url(url)?;
-    if matches!(parse_douyin_ids(url.as_str()), Some(("video" | "note", _))) {
-        return Err("该链接不是用户主页链接，请在「首页」解析单个作品".into());
-    }
-    let path = url.path().trim_end_matches('/');
-    let path = path
-        .strip_prefix("/share/")
-        .or_else(|| path.strip_prefix('/'))
-        .unwrap_or(path);
-    let query_uid = url
-        .query_pairs()
-        .find(|(key, v)| key == "sec_uid" && !v.is_empty());
-    let uid = match path {
-        "user" | "" => query_uid.map(|(_, v)| v.into_owned()),
-        _ if path.starts_with("user/") => {
-            let value = &path[5..];
-            if let Some((_, q)) = query_uid {
-                if q != value && !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("链接中的作者信息不一致，请重新复制公开主页链接".into());
-                }
-                Some(q.into_owned())
-            } else {
-                Some(value.to_owned())
-            }
-        }
-        _ if host == "v.douyin.com" && valid_sec_uid(path) => return Ok(None),
-        _ => return Err("该链接不是用户主页链接，请在「首页」解析单个作品".into()),
-    };
-    uid.filter(|v| valid_sec_uid(v))
-        .map(Some)
-        .ok_or_else(|| "无效的抖音作者 ID".into())
-}
-
-fn profile_number(value: &Value) -> Option<i64> {
-    value.as_i64().or_else(|| value.as_str()?.parse().ok())
-}
-
-fn profile_flag(value: &Value) -> Option<bool> {
-    match value.as_str() {
-        Some("true" | "1") => Some(true),
-        Some("false" | "0") => Some(false),
-        _ => value.as_bool().or_else(|| match value.as_i64()? {
-            0 => Some(false),
-            1 => Some(true),
-            _ => None,
-        }),
-    }
-}
-
-// 只检查页面提示和响应状态，作品文案中的“请登录”等字样不影响公开列表。
-fn check_profile_notice(notice: &str) -> Result<(), String> {
-    if notice.contains("访问频繁") || notice.contains("过于频繁") || notice == "rate_limited" {
-        return Err(ParseBlockReason::RateLimited.error("抖音请求过于频繁，已停止读取主页"));
-    }
-    if notice.contains("安全验证") || notice.contains("验证码") || notice == "captcha" {
-        return Err(ParseBlockReason::VerificationRequired.error("抖音要求安全验证，已停止读取主页"));
-    }
-    if notice.contains("登录") || notice == "login_required" {
-        return Err(ParseBlockReason::LoginRequired.error("抖音要求登录，无法公开读取该主页"));
-    }
-    if notice.contains("私密账号") || notice.contains("无权访问") || notice.contains("拒绝访问") {
-        return Err(ParseBlockReason::AccessDenied.error("该主页未公开，已停止读取"));
-    }
-    Ok(())
-}
-
-fn profile_field<'a>(data: &'a Value, snake: &str, camel: &str) -> &'a Value {
-    data.get(snake).unwrap_or(&data[camel])
-}
-
-fn public_post_list(data: &Value, rows: &[Value], sec_uid: &str, cursor: i64) -> Option<UserPostsPage> {
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    let mut incomplete = false;
-    for row in rows {
-        // 列表可能混入推荐作品。缺少明确作者或作品 ID 时不推测归属。
-        if profile_field(&row["author"], "sec_uid", "secUid").as_str() != Some(sec_uid)
-            || profile_flag(profile_field(row, "is_private", "isPrivate")) == Some(true)
-            || profile_flag(profile_field(&row["status"], "is_delete", "isDelete")) == Some(true)
-        {
-            incomplete = true;
-            continue;
-        }
-        let Some(id) = item_id(row) else {
-            incomplete = true;
-            continue;
-        };
-        if seen.contains(&id) {
-            continue;
-        }
-        let Ok(mut info) = build_video_info(row, &id) else {
-            incomplete = true;
-            continue;
-        };
-        info.sec_uid = sec_uid.to_owned();
-        seen.insert(id);
-        items.push(info);
-    }
-    let first = items.first()?;
-    let user = &data["user"];
-    let nickname = user["nickname"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&first.author)
-        .to_owned();
-    let total = profile_number(profile_field(user, "aweme_count", "awemeCount"));
-    let more = profile_flag(profile_field(data, "has_more", "hasMore"));
-    let next = profile_number(profile_field(data, "max_cursor", "maxCursor"))
-        .or_else(|| profile_number(profile_field(data, "next_cursor", "nextCursor")))
-        .filter(|&next| more == Some(true) && next > 0 && next != cursor && !incomplete);
-    // 只有首页能用总作品数判断缺项。后续页的条数不能和整站总数比较。
-    let limited = next.is_none()
-        && (incomplete
-            || more != Some(false)
-            || (cursor == 0 && total.is_some_and(|n| n > items.len() as i64)));
-    Some(UserPostsPage {
-        items,
-        nickname,
-        limited,
-        next_cursor: next.unwrap_or(0),
-        has_more: next.is_some(),
-    })
-}
-
-fn scan_public_lists(
-    node: &Value,
-    uid: &str,
-    cursor: i64,
-    depth: u8,
-    page: &mut Option<UserPostsPage>,
-) -> Result<(), String> {
-    if depth == 0 {
-        return Ok(());
-    }
-    if let Some(map) = node.as_object() {
-        let user = &node["user"];
-        if profile_field(user, "sec_uid", "secUid")
-            .as_str()
-            .is_some_and(|id| id != uid)
-        {
-            return Ok(());
-        }
-        if let Some(msg) = profile_field(node, "status_msg", "statusMsg").as_str() {
-            check_profile_notice(msg)?;
-        }
-        let status = profile_number(profile_field(node, "status_code", "statusCode"));
-        if status == Some(429) {
-            return Err(ParseBlockReason::RateLimited.error("抖音请求过于频繁，已停止读取主页"));
-        }
-        if profile_flag(profile_field(node, "need_verify", "needVerify")) == Some(true) {
-            return Err(ParseBlockReason::VerificationRequired.error("抖音要求安全验证，已停止读取主页"));
-        }
-        if status == Some(401)
-            || profile_flag(profile_field(node, "need_login", "needLogin")) == Some(true)
-            || profile_flag(profile_field(node, "login_required", "loginRequired")) == Some(true)
-        {
-            return Err(ParseBlockReason::LoginRequired.error("抖音要求登录，无法公开读取该主页"));
-        }
-        if status == Some(403) || profile_flag(profile_field(user, "is_private", "isPrivate")) == Some(true) {
-            return Err(ParseBlockReason::AccessDenied.error("该主页未公开，已停止读取"));
-        }
-
-        const LISTS: [&str; 6] = [
-            "aweme_list",
-            "awemeList",
-            "item_list",
-            "itemList",
-            "post_list",
-            "postList",
-        ];
-        if page.is_none() {
-            *page = LISTS.iter().find_map(|key| {
-                let rows = node[*key].as_array()?;
-                public_post_list(node, rows, uid, cursor)
-            });
-        }
-        for (key, value) in map {
-            if LISTS.contains(&key.as_str())
-                || matches!(
-                    key.as_str(),
-                    "recommend" | "recommendations" | "favorites" | "likes"
-                )
-            {
-                continue;
-            }
-            scan_public_lists(value, uid, cursor, depth - 1, page)?;
-        }
-    } else if let Some(list) = node.as_array() {
-        for value in list {
-            scan_public_lists(value, uid, cursor, depth - 1, page)?;
-        }
-    }
-    Ok(())
-}
-
-fn embedded_user_posts(html: &str, sec_uid: &str, cursor: i64) -> Result<UserPostsPage, String> {
-    // 选中列表后仍检查同页其他数据块，避免遗漏后面的登录或验证提示。
-    let mut page = None;
-    for payload in page_payloads(html) {
-        scan_public_lists(&payload, sec_uid, cursor, 12, &mut page)?;
-    }
-    page.ok_or_else(|| "该主页没有可读取的公开作品，或页面未提供作品列表和媒体地址".into())
-}
-
-/// 保留只解析主页地址的调用方式。
-pub async fn resolve_douyin_user(
-    pool: &HttpPool,
-    share_text: &str,
-    cookie: &str,
-) -> Result<ResolvedDouyinUser, String> {
-    resolve_douyin_user_with_posts(pool, share_text, cookie)
-        .await
-        .map(|(user, _)| user)
-}
-
-/// 直链只识别作者，短链若已返回主页正文则立即复用，不另取首页。
-pub async fn resolve_douyin_user_with_posts(
-    pool: &HttpPool,
-    share_text: &str,
-    _cookie: &str,
-) -> Result<(ResolvedDouyinUser, Option<UserPostsPage>), String> {
-    let raw = extract_first_url(share_text)
-        .ok_or_else(|| "未在文本中检测到链接，请粘贴包含抖音链接的分享文案".to_string())?;
-    let url = Url::parse(&raw).map_err(|_| "抖音主页链接无效")?;
-    public_profile(pool, url, None).await
-}
-
-/// 每次调用仅读取指定的一页，不自动请求下一页或补抓单个作品。
-pub async fn fetch_public_posts(
-    pool: &HttpPool,
-    sec_uid: &str,
-    max_cursor: i64,
-) -> Result<UserPostsPage, String> {
-    if !valid_sec_uid(sec_uid) || max_cursor < 0 {
-        return Err("无效的抖音作者 ID 或分页游标".into());
-    }
-    let mut url =
-        Url::parse(&format!("https://www.douyin.com/user/{sec_uid}")).map_err(|_| "抖音主页链接无效")?;
-    if max_cursor > 0 {
-        url.query_pairs_mut()
-            .append_pair("max_cursor", &max_cursor.to_string());
-    }
-    let (_, page) = public_profile(pool, url, Some((sec_uid, max_cursor))).await?;
-    page.ok_or_else(|| "该主页没有可读取的公开作品".into())
-}
-
-async fn public_profile(
-    pool: &HttpPool,
-    mut url: Url,
-    requested: Option<(&str, i64)>,
-) -> Result<(ResolvedDouyinUser, Option<UserPostsPage>), String> {
-    let mut visited = HashSet::new();
-    for _ in 0..4 {
-        url.set_fragment(None);
-        if !visited.insert(url.clone()) {
-            return Err("抖音主页重复跳转，已停止读取".into());
-        }
-        let uid = public_user_id(&url)?;
-        if let Some((expected, cursor)) = requested {
-            if uid.as_deref() != Some(expected) {
-                return Err("主页跳转到了其他作者，已停止读取".into());
-            }
-            if cursor > 0
-                && !url
-                    .query_pairs()
-                    .any(|(k, v)| k == "max_cursor" && v.parse() == Ok(cursor))
-            {
-                return Err("该主页没有提供对应的公开分页，已停止读取".into());
-            }
-        } else if let Some(sec_uid) = uid {
-            return Ok((
-                ResolvedDouyinUser {
-                    sec_uid,
-                    resolved_url: url.into(),
-                },
-                None,
-            ));
-        }
-
-        let mut resp = request_public_profile(pool, &url).await?;
-        if resp.status().is_redirection() {
-            let next = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|loc| url.join(loc).ok())
-                .filter(|next| next != &url)
-                .ok_or("抖音主页跳转无效")?;
-            url = next;
-            continue;
-        }
-        let html = read_public_html(&mut resp).await?;
-        let canonical = extract_canonical_user_url(&html)
-            .map(|s| url.join(&s).map_err(|_| "主页中的作者链接无效"))
-            .transpose()?;
-        let url = canonical.unwrap_or(url);
-        let sec_uid = public_user_id(&url)?.ok_or("无法从抖音分享页确认作者，请粘贴公开主页链接")?;
-        if requested.is_some_and(|(expected, _)| expected != sec_uid) {
-            return Err("页面中的作者信息不一致，已停止读取".into());
-        }
-        let page = embedded_user_posts(&html, &sec_uid, requested.map_or(0, |(_, cursor)| cursor))?;
-        return Ok((
-            ResolvedDouyinUser {
-                sec_uid,
-                resolved_url: url.into(),
-            },
-            Some(page),
-        ));
-    }
-    Err("抖音主页跳转过多，已停止读取".into())
-}
-
-async fn request_public_profile(pool: &HttpPool, url: &Url) -> Result<reqwest::Response, String> {
-    // 不沿用共享连接池中的 Cookie，也不在重定向间传递会话。
-    let client = pool
-        .isolated_fork()
-        .no_redirect_client_for(url.as_str())
-        .map_err(|_| "无法初始化抖音主页请求")?;
-    let resp = client
-        .get(url.clone())
-        .header("Accept", "text/html,application/xhtml+xml")
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|_| "无法读取抖音公开主页，请检查网络连接")?;
-    check_http_block(&resp, Platform::Douyin)?;
-    Ok(resp)
-}
-
 const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
-
-async fn read_public_html(resp: &mut reqwest::Response) -> Result<String, String> {
-    if !resp.status().is_success() {
-        return Err(format!("无法读取抖音公开主页（HTTP {}）", resp.status().as_u16()));
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| "抖音主页读取中断")? {
-        if chunk.len() > MAX_PROFILE_BYTES - buf.len() {
-            return Err("抖音主页数据过大，已停止读取".into());
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    let html = String::from_utf8(buf).map_err(|_| "无法识别抖音主页编码")?;
-    check_cloudflare_page(&html, Platform::Douyin)?;
-    static NOTICE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?is)<(?:title|h1)\b[^>]*>\s*([^<]{1,160})<").unwrap());
-    for cap in NOTICE.captures_iter(&html) {
-        check_profile_notice(cap[1].trim())?;
-    }
-    Ok(html)
-}
 
 fn check_douyin_url(url: &Url) -> Result<(), String> {
     let host = url.host_str().unwrap_or_default();
@@ -1139,11 +744,18 @@ fn check_douyin_url(url: &Url) -> Result<(), String> {
     Ok(())
 }
 
+fn douyin_host_allowed(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && (host_is(url.host_str().unwrap_or_default(), "douyin.com")
+            || host_is(url.host_str().unwrap_or_default(), "iesdouyin.com"))
+}
+
 async fn resolve_douyin_target(
     pool: &HttpPool,
     url: &str,
     auth_cookie: Option<&str>,
 ) -> Result<(String, String), String> {
+    let trusted_start = Url::parse(url).ok().is_some_and(|parsed| douyin_host_allowed(&parsed));
     if let Ok(parsed) = Url::parse(url) {
         check_douyin_url(&parsed)?;
     }
@@ -1164,7 +776,11 @@ async fn resolve_douyin_target(
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             )
             .timeout(Duration::from_secs(10));
-        if let Some(ck) = auth_cookie {
+        let current_allowed = Url::parse(&cur).ok().is_some_and(|parsed| douyin_host_allowed(&parsed));
+        if trusted_start && !current_allowed {
+            return Err("抖音短链跳转到非抖音域名，已停止".into());
+        }
+        if let Some(ck) = auth_cookie.filter(|_| current_allowed) {
             req = req.header("Cookie", ck);
         }
         let Ok(resp) = req.send().await else {
@@ -1178,6 +794,9 @@ async fn resolve_douyin_target(
                 .and_then(|v| v.to_str().ok())
             {
                 if let Ok(joined) = resp.url().join(loc) {
+                    if trusted_start && !douyin_host_allowed(&joined) {
+                        return Err("抖音短链跳转到非抖音域名，已停止".into());
+                    }
                     check_douyin_url(&joined)?;
                     cur = joined.to_string();
                     if parse_douyin_ids(&cur).is_some() {
@@ -1306,7 +925,7 @@ fn video_from_payloads(payloads: &[Value], aweme_id: &str) -> Option<VideoInfo> 
     build_with_videos(matching[0], &selected_id, &videos).ok()
 }
 
-/// 只在单作品缺档时尝试一次同 ID 的公开页面。批量入口不产生补充请求。
+/// 只在单作品缺档时尝试一次同 ID 的公开页面。
 async fn complete_single_video(
     pool: &HttpPool,
     mut payloads: Vec<Value>,
@@ -1341,6 +960,43 @@ async fn complete_single_video(
         }
     }
     original.ok_or_else(missing)
+}
+
+fn profile_number(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| value.as_str()?.parse().ok())
+}
+
+fn profile_flag(value: &Value) -> Option<bool> {
+    match value.as_str() {
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        _ => value.as_bool().or_else(|| match value.as_i64()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }),
+    }
+}
+
+// 只检查页面提示和响应状态，作品文案中的“请登录”等字样不影响公开列表。
+fn check_profile_notice(notice: &str) -> Result<(), String> {
+    if notice.contains("访问频繁") || notice.contains("过于频繁") || notice == "rate_limited" {
+        return Err(ParseBlockReason::RateLimited.error("抖音请求过于频繁，已停止读取公开页面"));
+    }
+    if notice.contains("安全验证") || notice.contains("验证码") || notice == "captcha" {
+        return Err(ParseBlockReason::VerificationRequired.error("抖音要求安全验证，已停止读取主页"));
+    }
+    if notice.contains("登录") || notice == "login_required" {
+        return Err(ParseBlockReason::LoginRequired.error("抖音要求登录，无法公开读取该主页"));
+    }
+    if notice.contains("私密账号") || notice.contains("无权访问") || notice.contains("拒绝访问") {
+        return Err(ParseBlockReason::AccessDenied.error("该页面未公开，已停止读取"));
+    }
+    Ok(())
+}
+
+fn profile_field<'a>(data: &'a Value, snake: &str, camel: &str) -> &'a Value {
+    data.get(snake).unwrap_or(&data[camel])
 }
 
 fn checked_post_payloads(html: &str) -> Result<Vec<Value>, String> {
@@ -1400,7 +1056,7 @@ pub(crate) async fn parse_douyin_post(
         return Err(format!("未能识别抖音作品 ID: {final_url}"));
     };
     if kind == "user" {
-        return Err("检测到用户主页链接，请在「批量抓拍」页面解析作者作品".into());
+        return Err("检测到抖音用户主页链接，请粘贴单个作品链接".into());
     }
     if aweme_id.len() > 24 || !aweme_id.bytes().all(|b| b.is_ascii_digit()) {
         return Err("抖音作品 ID 无效".into());
@@ -1667,198 +1323,6 @@ mod tests {
         assert!(page_video_info(&oversized, "8").is_none());
     }
 
-    #[test]
-    fn author_list_deduplicates_and_keeps_only_confirmed_public_posts() {
-        let entry = serde_json::json!({"aweme_id":"1", "author":{"sec_uid":"user1", "nickname":"作者"},
-            "video":{"bit_rate":[{"play_addr":{"url_list":["https://example.test/clip.mp4"]}}]}});
-        let mut data = serde_json::json!({"aweme_list":[entry, entry], "has_more":0});
-        let parse = |value: &Value| {
-            let html = format!("<script>window._ROUTER_DATA={{\"loaderData\":{value}}};</script>");
-            embedded_user_posts(&html, "user1", 0)
-        };
-        let page = parse(&data).unwrap();
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.nickname, "作者");
-        assert_eq!(page.items[0].play_url, "https://example.test/clip.mp4");
-        assert!(!page.has_more && !page.limited);
-        data["user"]["aweme_count"] = 8.into();
-        assert!(parse(&data).unwrap().limited);
-        data["user"]["aweme_count"] = 1.into();
-        data["aweme_list"][0]["author"]["sec_uid"] = "other".into();
-        data["aweme_list"][0]["aweme_id"] = "99".into();
-        let partial = parse(&data).unwrap();
-        assert!(partial.limited && !partial.has_more);
-        assert_eq!(partial.items.len(), 1);
-        assert_eq!(partial.items[0].aweme_id, "1");
-        data["user"]["sec_uid"] = "other".into();
-        assert!(parse(&data).is_err());
-        data["user"]["sec_uid"] = "user1".into();
-        data["aweme_list"][1]["is_private"] = true.into();
-        assert!(parse(&data).is_err());
-        data["aweme_list"][1]["is_private"] = false.into();
-        data["aweme_list"][1]["author"] = Value::Null;
-        assert!(parse(&data).is_err());
-        data["aweme_list"] = serde_json::json!([]);
-        assert!(parse(&data).unwrap_err().contains("没有可读取的公开作品"));
-    }
-
-    #[test]
-    fn author_pagination_requires_an_explicit_new_cursor() {
-        let mut data = serde_json::json!({
-            "itemList":[{"aweme_id":42, "author":{"secUid":"alice"}, "desc":"请先登录",
-                "images":[{"url_list":["https://example.test/a%20b.jpg"]}]}],
-            "hasMore":true, "user":{"awemeCount":3, "nickname":"小明"}
-        });
-        let parse = |value: &Value, cursor| {
-            let html = format!("<script type='application/json' id='RENDER_DATA'>{value}</script>");
-            embedded_user_posts(&html, "alice", cursor).unwrap()
-        };
-        let no_cursor = parse(&data, 0);
-        assert!(no_cursor.limited && !no_cursor.has_more);
-        assert_eq!(no_cursor.items[0].image_urls, ["https://example.test/a%20b.jpg"]);
-        assert_eq!(no_cursor.items[0].sec_uid, "alice");
-        data["maxCursor"] = "123".into();
-        let page = parse(&data, 0);
-        assert!(page.has_more && !page.limited);
-        assert_eq!(page.next_cursor, 123);
-        assert_eq!(page.nickname, "小明");
-        for invalid in ["123", "0", "-5", "abc", "9223372036854775808"] {
-            data["maxCursor"] = invalid.into();
-            let page = parse(&data, 123);
-            assert!(!page.has_more && page.limited);
-            assert_eq!(page.next_cursor, 0);
-        }
-        data["hasMore"] = false.into();
-        let last = parse(&data, 123);
-        assert!(!last.has_more && !last.limited);
-    }
-
-    #[test]
-    fn author_restrictions_take_priority_over_preview_data() {
-        let preview = serde_json::json!({"aweme_list":[{
-            "aweme_id":1, "author":{"sec_uid":"alice"},
-            "images":[{"url_list":["https://example.test/image.jpg"]}]
-        }]});
-        for (status, reason) in [
-            (
-                serde_json::json!({"need_login":true}),
-                ParseBlockReason::LoginRequired,
-            ),
-            (
-                serde_json::json!({"status_msg":"请求过于频繁"}),
-                ParseBlockReason::RateLimited,
-            ),
-            (
-                serde_json::json!({"status_msg":"请完成安全验证"}),
-                ParseBlockReason::VerificationRequired,
-            ),
-            (
-                serde_json::json!({"user":{"is_private":true}}),
-                ParseBlockReason::AccessDenied,
-            ),
-            (
-                serde_json::json!({"status_code":"403"}),
-                ParseBlockReason::AccessDenied,
-            ),
-        ] {
-            let html = format!(
-                r#"<script id="RENDER_DATA">{preview}</script>
-                <script>window._ROUTER_DATA = {status};</script>"#
-            );
-            let error = embedded_user_posts(&html, "alice", 0).unwrap_err();
-            assert_eq!(crate::parse_block_reason(&error), Some(reason));
-        }
-    }
-
-    #[tokio::test]
-    async fn author_invalid_requests_fail_before_sending() {
-        use vdl_core::proxy::{ProxyManager, ProxyMode};
-        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
-        for (uid, cursor) in [("", 0), ("../bob", 0), ("alice?x=y", 0), ("alice", -1)] {
-            assert!(fetch_public_posts(&pool, uid, cursor).await.is_err());
-        }
-        for bad in [
-            "https://www.douyin.com/user/alice?sec_uid=bob",
-            "https://www.douyin.com/user/alice/other",
-            "https://www.douyin.com/user/alice?modal_id=42",
-            "https://www.douyin.com.example.test/user/alice",
-            "https://example.test/?next=https://www.douyin.com/user/alice",
-        ] {
-            assert!(resolve_douyin_user_with_posts(&pool, bad, "").await.is_err());
-        }
-        let direct = "https://www.iesdouyin.com/share/user/123?sec_uid=alice";
-        let (user, page) = resolve_douyin_user_with_posts(&pool, direct, "").await.unwrap();
-        assert_eq!(user.sec_uid, "alice");
-        assert!(page.is_none());
-    }
-
-    #[tokio::test]
-    async fn public_profile_http_is_anonymous_bounded_and_stops_on_restrictions() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use vdl_core::proxy::{ProxyManager, ProxyMode};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = Url::parse(&format!("http://{}/user/alice", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move {
-            for (status, body) in [
-                ("200 OK", String::new()),
-                ("200 OK", "<title>请先登录</title>".to_owned()),
-                ("200 OK", "x".repeat(MAX_PROFILE_BYTES + 1)),
-                ("429 Too Many Requests", String::new()),
-            ] {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = [0; 2048];
-                let n = socket.read(&mut buf).await.unwrap();
-                let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                assert!(!request.contains("\r\ncookie:"));
-                let headers = format!(
-                    "HTTP/1.1 {status}\r\nSet-Cookie: sample=1; Path=/\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                socket.write_all(headers.as_bytes()).await.unwrap();
-                socket.write_all(body.as_bytes()).await.unwrap();
-            }
-        });
-        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
-        // 让共享客户端先收到本地测试 Cookie，后续主页请求不得回传。
-        let shared = pool.no_redirect_client_for(url.as_str()).unwrap();
-        shared.get(url.clone()).send().await.unwrap();
-        let mut resp = request_public_profile(&pool, &url).await.unwrap();
-        let err = read_public_html(&mut resp).await.unwrap_err();
-        assert_eq!(
-            crate::parse_block_reason(&err),
-            Some(ParseBlockReason::LoginRequired)
-        );
-        let mut resp = request_public_profile(&pool, &url).await.unwrap();
-        assert!(read_public_html(&mut resp)
-            .await
-            .unwrap_err()
-            .contains("数据过大"));
-        let err = request_public_profile(&pool, &url).await.unwrap_err();
-        assert_eq!(
-            crate::parse_block_reason(&err),
-            Some(ParseBlockReason::RateLimited)
-        );
-        server.await.unwrap();
-    }
-
-    #[test]
-    fn author_encoded_page_and_reversed_canonical_attributes() {
-        let data = serde_json::json!({"item_list":[{
-            "aweme_id":"1", "author":{"sec_uid":"alice"},
-            "images":[{"url_list":["https://example.test/photo.jpg"]}]
-        }]});
-        let encoded: String = url::form_urlencoded::byte_serialize(data.to_string().as_bytes()).collect();
-        let direct = "https://www.douyin.com/user/alice";
-        let html =
-            format!(r#"<link href="{direct}" rel="canonical"><script id="RENDER_DATA">{encoded}</script>"#);
-        assert_eq!(extract_canonical_user_url(&html).as_deref(), Some(direct));
-        let page = embedded_user_posts(&html, "alice", 0).unwrap();
-        assert_eq!(page.items.len(), 1);
-        assert!(page.limited && !page.has_more);
-        assert!(embedded_user_posts(&html, "bob", 0).is_err());
-    }
-
     #[tokio::test]
     async fn shortlink_with_one_embedded_post_only_reads_once() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1868,7 +1332,8 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0; 2048];
-            socket.read(&mut buf).await.unwrap();
+            let read = socket.read(&mut buf).await.unwrap();
+            assert!(read > 0);
             let html = r#"<script>window._ROUTER_DATA={"aweme_detail":{"aweme_id":"123","images":[{"url_list":["only.jpg"]}]}};</script>"#;
             let reply = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{html}", html.len());
             socket.write_all(reply.as_bytes()).await.unwrap();
@@ -2046,6 +1511,48 @@ mod tests {
     }
 
     #[test]
+    fn douyin_cookie_hosts_are_strict() {
+        assert!(douyin_host_allowed(&Url::parse("https://v.douyin.com/abc/").unwrap()));
+        assert!(douyin_host_allowed(
+            &Url::parse("https://www.iesdouyin.com/share/video/7400000000000000001/").unwrap()
+        ));
+        assert!(!douyin_host_allowed(&Url::parse("https://a.evildouyin.com/abc/").unwrap()));
+        assert!(!douyin_host_allowed(
+            &Url::parse("https://evil.example\\@v.douyin.com/abc/").unwrap()
+        ));
+        assert!(!douyin_host_allowed(&Url::parse("file:///C:/douyin.com/a").unwrap()));
+    }
+
+    #[tokio::test]
+    async fn douyin_never_sends_cookie_to_untrusted_host() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vdl_core::proxy::{ProxyManager, ProxyMode};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let read = socket.read(&mut buf).await.unwrap();
+            let _ = seen_tx.send(String::from_utf8_lossy(&buf[..read]).to_string());
+            let response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+        let (_final_url, _html) = resolve_douyin_target(
+            &pool,
+            &format!("{base}/short"),
+            Some("ttwid=secret"),
+        )
+        .await
+        .unwrap();
+        let request = seen_rx.await.unwrap().to_ascii_lowercase();
+        assert!(!request.contains("cookie:"));
+        assert!(!request.contains("ttwid"));
+    }
+
+    #[test]
     fn parse_douyin_ids_extracts_sec_uid_query_fallback() {
         assert_eq!(
             parse_douyin_ids("https://www.iesdouyin.com/share/user/?sec_uid=MS4wLjABAAAA_test_uid"),
@@ -2055,69 +1562,5 @@ mod tests {
             parse_douyin_ids("https://www.douyin.com/video/7400000000000000001?sec_uid=MS4ignored"),
             Some(("video", "7400000000000000001".into()))
         );
-    }
-
-    #[tokio::test]
-    async fn resolve_douyin_user_handles_direct_errors_and_blocks() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-        use vdl_core::proxy::{ProxyManager, ProxyMode};
-
-        let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
-
-        // 1) 直链零网络解析
-        let direct = resolve_douyin_user(
-            &pool,
-            "主页分享 https://www.douyin.com/user/MS4wLjABAAAA_direct_123 看看",
-            "",
-        )
-        .await
-        .unwrap();
-        assert_eq!(direct.sec_uid, "MS4wLjABAAAA_direct_123");
-
-        // 2) 非用户主页视频直链拒绝
-        let video_err = resolve_douyin_user(&pool, "https://www.douyin.com/video/7400000000000000001", "")
-            .await
-            .unwrap_err();
-        assert!(video_err.contains("不是用户主页链接"));
-
-        // 3) 非抖音域拒绝
-        let host_err = resolve_douyin_user(&pool, "https://example.com/user/MS4wLjABAAAA123", "")
-            .await
-            .unwrap_err();
-        assert!(host_err.contains("暂不支持该链接"));
-
-        // 4) 短链 302 跳转（本地模拟 Host 校验边界，直接测试 resolve_douyin_target）
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            for idx in 0..2 {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                if idx == 0 {
-                    let _ = sock.write_all(
-                        b"HTTP/1.1 302 Found\r\nLocation: https://www.douyin.com/user/MS4wLjABAAAA_hop1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    ).await;
-                } else {
-                    let _ = sock.write_all(
-                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    ).await;
-                }
-            }
-        });
-        let (final_url, _) = resolve_douyin_target(&pool, &format!("http://127.0.0.1:{port}/short"), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            parse_douyin_ids(&final_url),
-            Some(("user", "MS4wLjABAAAA_hop1".into()))
-        );
-        let rate_err = resolve_douyin_target(&pool, &format!("http://127.0.0.1:{port}/short2"), None)
-            .await
-            .unwrap_err();
-        assert_eq!(crate::parse_block_reason(&rate_err), Some(ParseBlockReason::RateLimited));
     }
 }

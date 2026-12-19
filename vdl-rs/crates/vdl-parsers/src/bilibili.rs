@@ -1,5 +1,7 @@
 //! Bilibili 单作品解析（原生 Rust WBI MD5 签名 + DASH / durl + upos CDN 优选）。
-use crate::{check_http_block, parse_block_reason, ParseBlockReason};
+use crate::{
+    check_http_block, parse_block_reason, read_json_limited, ParseBlockReason, MAX_RESPONSE_BYTES,
+};
 use md5::{Digest, Md5};
 use regex::Regex;
 use serde_json::Value;
@@ -281,7 +283,7 @@ async fn guest_buvid(pool: &HttpPool) -> Result<String, String> {
         return Ok(String::new());
     };
     check_bili_response(&resp)?;
-    let Ok(payload) = resp.json::<Value>().await else {
+    let Ok(payload) = read_json_limited::<Value>(resp, MAX_RESPONSE_BYTES).await else {
         return Ok(String::new());
     };
     check_bili_api_block("/x/frontend/finger/spi", &payload)?;
@@ -356,7 +358,9 @@ async fn bili_get_raw(
     }
     let resp = req.send().await.map_err(|e| format!("B 站接口请求失败: {e}"))?;
     check_bili_response(&resp)?;
-    let body: Value = resp.json().await.map_err(|e| format!("B 站返回非 JSON: {e}"))?;
+    let body: Value = read_json_limited::<Value>(resp, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| format!("B 站返回非 JSON: {e}"))?;
     api_data(path, body)
 }
 

@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' app: data: blob:; script-src 'self' 'unsafe-inline' app:; style-src 'self' 'unsafe-inline' app:; img-src 'self' data: blob: http://127.0.0.1:* https:; media-src 'self' blob: http://127.0.0.1:* https:; connect-src 'self' http://127.0.0.1:* https:; object-src 'none'; frame-src 'none'; base-uri 'none'" />
   <title>VDL MK.II · 媒体工作台</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <link rel="stylesheet" href="styles.css" />
@@ -65,38 +66,33 @@
         <span class="nav-label">首页解析</span>
         <span class="nav-idx" aria-hidden="true">01</span>
       </button>
-      <button class="nav-item" data-page="batch">
-        <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6l9-4 9 4-9 4zM3 11l9 4 9-4M3 16l9 5 9-5"/></svg>
-        <span class="nav-label">批量下载</span>
-        <span class="nav-idx" aria-hidden="true">02</span>
-      </button>
       <button class="nav-item" data-page="tasks">
         <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M3 15v5h18v-5"/></svg>
         <span class="nav-label">下载任务</span>
         <span class="nav-badge" id="taskBadge" style="display:none">0</span>
-        <span class="nav-idx" aria-hidden="true">03</span>
+        <span class="nav-idx" aria-hidden="true">02</span>
       </button>
       <div class="rail-section-label">媒体库</div>
       <button class="nav-item" data-page="videos">
         <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM10 9l5 3-5 3z"/></svg>
         <span class="nav-label">本地视频</span>
-        <span class="nav-idx" aria-hidden="true">04</span>
+        <span class="nav-idx" aria-hidden="true">03</span>
       </button>
       <button class="nav-item" data-page="manga">
         <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4l9 2 9-2v14l-9 2-9-2zM12 6v14"/></svg>
         <span class="nav-label">漫画书架</span>
-        <span class="nav-idx" aria-hidden="true">05</span>
+        <span class="nav-idx" aria-hidden="true">04</span>
       </button>
       <div class="rail-section-label">管理</div>
       <button class="nav-item" data-page="tools">
         <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10M8 4h4v4H8zM14 10h4v4h-4zM6 16h4v4H6z"/></svg>
         <span class="nav-label">媒体工具</span>
-        <span class="nav-idx" aria-hidden="true">06</span>
+        <span class="nav-idx" aria-hidden="true">05</span>
       </button>
       <button class="nav-item" data-page="settings">
         <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 2.5h6l.8 2.8 2 1 2.5-.4 2 4-2.2 2.1.1 1.4 1.7 2-2.7 4-2.4-.6-1.7.8-.7 2H9l-.8-2-1.9-1-2.6.6-2-4L3.8 13v-2L2 9.2l2.3-3.8 2.5.5 1.6-1zM15.4 12a3.4 3.4 0 11-6.8 0 3.4 3.4 0 016.8 0"/></svg>
         <span class="nav-label">账号与设置</span>
-        <span class="nav-idx" aria-hidden="true">07</span>
+        <span class="nav-idx" aria-hidden="true">06</span>
       </button>
       <div class="rail-spacer"></div>
       <div class="rail-telemetry" aria-label="引擎状态">
@@ -218,93 +214,18 @@
               <div class="row-wrap aux-actions">
                 <button class="btn" id="btnDownloadCover">下载封面</button>
                 <button class="btn" id="btnCopyUrl">复制直链</button>
-                <button class="btn" id="btnAuthorBatch" style="display:none">查看作者作品</button>
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- ==================== 2. 批量抓拍 ==================== -->
-      <section class="page" id="page-batch">
-        <div class="page-header">
-          <div class="page-title-block">
-            <span class="section-index" aria-hidden="true">02</span>
-            <h1 class="page-title">批量下载</h1>
-            <span class="mod-kicker" lang="en">BATCH</span>
-          </div>
-          <div class="seg-tabs" id="batchModeTabs">
-            <button class="seg-tab active" data-mode="user">抖音作者</button>
-            <button class="seg-tab" data-mode="links">多条链接</button>
-          </div>
-        </div>
 
-        <div id="batchUserPane">
-          <div class="panel">
-            <div class="panel-head">
-              <span class="panel-title">作者主页</span><span class="panel-code">抖音公开作品</span>
-            </div>
-            <div class="row">
-              <input class="input grow" id="batchUserInput" aria-label="抖音作者主页" placeholder="粘贴抖音作者主页分享链接或 sec_uid" />
-              <button class="btn" id="btnBatchPaste">粘贴</button>
-              <button class="btn" id="btnBatchLogin">账号设置</button>
-              <button class="btn btn-primary" id="btnBatchFetch">获取作品列表</button>
-            </div>
-            <div class="toolbar-split">
-              <div class="row-wrap">
-                <label class="switch-row" style="font-size:12px;cursor:pointer"><input type="checkbox" id="chkBatchDedup" checked /><span>跳过已下载的作品</span></label>
-                <button class="btn btn-sm" id="btnBatchAll" disabled>全选</button>
-                <button class="btn btn-sm" id="btnBatchNone" disabled>全不选</button>
-                <button class="btn btn-sm" id="btnBatchMore" style="display:none">加载更多</button>
-              </div>
-              <div class="row">
-                <span class="page-meta" id="batchSelCount">已选 0 项</span>
-                <button class="btn btn-primary btn-sm" id="btnBatchDownloadSel" disabled>下载选中</button>
-              </div>
-            </div>
-            <div id="batchUserStatus" class="telemetry-bar" style="margin-top:10px">等待输入作者主页</div>
-          </div>
-          <div class="panel panel-flush">
-            <div class="table-wrap" id="batchTableWrap" style="display:none">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th style="width:52px">选择</th>
-                    <th>作品标题</th>
-                    <th style="width:92px">媒体类型</th>
-                    <th style="width:76px">时长</th>
-                    <th style="width:190px">可用画质</th>
-                    <th style="width:76px">点赞</th>
-                    <th style="width:76px">评论</th>
-                  </tr>
-                </thead>
-                <tbody id="batchTableBody"></tbody>
-              </table>
-            </div>
-            <div class="empty-state" id="batchEmptyState">
-              <svg class="empty-ico" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5" y="7" width="30" height="26" rx="2"/><line x1="5" y1="14" x2="35" y2="14"/><line x1="12" y1="20" x2="28" y2="20"/><line x1="12" y1="26" x2="22" y2="26"/></svg>
-              <div>获取作者作品后，在这里勾选要下载的内容。</div>
-            </div>
-          </div>
-        </div>
-
-        <div id="batchLinksPane" style="display:none">
-          <div class="panel">
-            <div class="panel-head"><span class="panel-title">分享链接</span><span class="panel-code">每行一条链接或分享文案</span></div>
-            <textarea class="input mono" id="batchInput" aria-label="多条链接，每行一条" rows="8" style="width:100%;resize:vertical" placeholder="https://www.bilibili.com/video/BV...&#10;https://v.douyin.com/..."></textarea>
-            <div class="row" style="margin-top:12px;justify-content:space-between">
-              <div id="batchLinksLog" class="page-meta">支持多站点混排，逐条解析入队</div>
-              <button class="btn btn-primary" id="btnBatchRunLinks">解析并入队</button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ==================== 3. 下载任务 ==================== -->
+      <!-- ==================== 2. 下载任务 ==================== -->
       <section class="page" id="page-tasks">
         <div class="page-header">
           <div class="page-title-block">
-            <span class="section-index" aria-hidden="true">03</span>
+            <span class="section-index" aria-hidden="true">02</span>
             <h1 class="page-title">下载任务</h1>
             <span class="mod-kicker" lang="en">QUEUE</span>
           </div>
@@ -345,11 +266,11 @@
         </div>
       </section>
 
-      <!-- ==================== 4. 本地视频库 + 全功能播放器 ==================== -->
+      <!-- ==================== 3. 本地视频库 + 全功能播放器 ==================== -->
       <section class="page" id="page-videos">
         <div class="page-header">
           <div class="page-title-block">
-            <span class="section-index" aria-hidden="true">04</span>
+            <span class="section-index" aria-hidden="true">03</span>
             <h1 class="page-title">本地视频</h1>
             <span class="mod-kicker" lang="en">LIBRARY</span>
           </div>
@@ -444,11 +365,11 @@
         </div>
       </section>
 
-      <!-- ==================== 5. 漫画书架 + 阅读器 ==================== -->
+      <!-- ==================== 4. 漫画书架 + 阅读器 ==================== -->
       <section class="page" id="page-manga">
         <div class="page-header">
           <div class="page-title-block">
-            <span class="section-index" aria-hidden="true">05</span>
+            <span class="section-index" aria-hidden="true">04</span>
             <h1 class="page-title">漫画书架</h1>
             <span class="mod-kicker" lang="en">READER</span>
           </div>
@@ -545,11 +466,11 @@
         </div>
       </section>
 
-      <!-- ==================== 6. 媒体处理工具箱三套件 ==================== -->
+      <!-- ==================== 5. 媒体处理工具箱三套件 ==================== -->
       <section class="page" id="page-tools">
         <div class="page-header">
           <div class="page-title-block">
-            <span class="section-index" aria-hidden="true">06</span>
+            <span class="section-index" aria-hidden="true">05</span>
             <h1 class="page-title">媒体工具</h1>
             <span class="mod-kicker" lang="en">TOOLS</span>
           </div>
@@ -743,11 +664,11 @@
         </div>
       </section>
 
-      <!-- ==================== 7. 账号与设置 ==================== -->
+      <!-- ==================== 6. 账号与设置 ==================== -->
       <section class="page" id="page-settings">
         <div class="page-header">
           <div class="page-title-block">
-            <span class="section-index" aria-hidden="true">07</span>
+            <span class="section-index" aria-hidden="true">06</span>
             <h1 class="page-title">账号与设置</h1>
             <span class="mod-kicker" lang="en">SETTINGS</span>
           </div>
@@ -765,10 +686,6 @@
               <input class="input mono" id="cfgDownloadPath" aria-label="下载保存目录" style="width:320px" />
               <button class="btn btn-sm" id="btnPickDlPath">选择</button>
             </div>
-          </div>
-          <div class="setting-row">
-            <div><div class="setting-label">批量下载按作者分文件夹</div><div class="setting-desc">单条视频仍保存到下载目录</div></div>
-            <input type="checkbox" id="cfgAuthorDir" aria-label="批量下载按作者分文件夹" />
           </div>
           <div class="setting-row">
             <div><div class="setting-label">下载完成后</div><div class="setting-desc">封面单独保存，复制的文件可直接粘贴</div></div>
@@ -1059,7 +976,6 @@
   <div class="clip-sniff-url mono" id="clipSniffText" title=""></div>
   <div class="clip-sniff-actions">
     <button class="btn btn-sm btn-primary" id="btnClipSniffParse">立即解析</button>
-    <button class="btn btn-sm" id="btnClipSniffBatch" style="display:none">批量下载</button>
     <button class="btn btn-sm" id="btnClipSniffIgnore">忽略</button>
   </div>
 </div>

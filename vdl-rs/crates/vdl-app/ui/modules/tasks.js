@@ -69,7 +69,6 @@ function replaceTasks(tasks, updates) {
 
 function onTaskSnapshotEvent(tasks) {
   if (!Array.isArray(tasks)) return;
-  if (batchRun) tasks.forEach(observeBatchTask);
   taskSnapshotVersion++;
   pendingTaskClear?.clear();
   replaceTasks(tasks);
@@ -77,7 +76,6 @@ function onTaskSnapshotEvent(tasks) {
 
 function onTaskUpdateEvent(t) {
   if (!t?.task_id || state.removedTaskIds.has(t.task_id)) return;
-  observeBatchTask(t);
   const id = t.task_id;
   const wasActive = activeTaskStatuses.has(state.tasks.get(id)?.status);
   const isActive = activeTaskStatuses.has(t.status);

@@ -170,11 +170,18 @@ pub fn remove_manga_entry(
 ) -> Result<RemoveMangaOutcome, String> {
     update_manga(lib_path, |doc| {
         let mut outcome = RemoveMangaOutcome::default();
+        let target_key = norm_path_key(Path::new(folder));
         if delete_disk && !folder.trim().is_empty() {
+            let recorded = doc
+                .books
+                .iter()
+                .any(|book| norm_path_key(Path::new(&book.folder)) == target_key);
+            if !recorded {
+                return Err("拒绝删除未登记的漫画目录".into());
+            }
             outcome.deleted_disk = safe_remove_manga_dir(Path::new(folder), download_root)?;
         }
 
-        let target_key = norm_path_key(Path::new(folder));
         let before = doc.books.len();
         doc.books.retain(|b| {
             if target_key.is_empty() {
@@ -200,6 +207,14 @@ pub fn remove_video_entry(
     delete_disk: bool,
 ) -> Result<RemoveVideoOutcome, String> {
     update_videos(lib_path, |doc| {
+        let path_key = norm_path_key(Path::new(path));
+        let recorded = doc
+            .videos
+            .iter()
+            .any(|video| norm_path_key(Path::new(&video.path)) == path_key);
+        if delete_disk && !recorded {
+            return Err("拒绝删除未登记的本地视频".into());
+        }
         let entry_cover = doc
             .videos
             .iter()
@@ -1458,6 +1473,21 @@ mod tests {
         let err = remove_manga_entry(&lib_path, Some(&base), &base.to_string_lossy(), true).unwrap_err();
         assert!(err.contains("拒绝删除"));
         assert!(base.is_dir());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remove_manga_entry_refuses_unregistered_directory() {
+        let base = std::env::temp_dir().join(format!("vdl_manga_unreg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let book = base.join("book");
+        fs::create_dir_all(&book).unwrap();
+        fs::write(book.join("001.jpg"), b"page").unwrap();
+        let lib_path = base.join("manga_library.json");
+        let err = remove_manga_entry(&lib_path, Some(&base), &book.to_string_lossy(), true)
+            .unwrap_err();
+        assert!(err.contains("未登记"));
+        assert!(book.is_dir());
         let _ = fs::remove_dir_all(&base);
     }
 }

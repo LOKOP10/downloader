@@ -84,7 +84,10 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
     use windows_sys::Win32::UI::Shell::DROPFILES;
 
     const CF_HDROP: u32 = 15;
@@ -102,6 +105,7 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
         }
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            GlobalFree(hmem);
             return Err("GlobalLock 失败".into());
         }
         let drop_ptr = ptr as *mut DROPFILES;
@@ -114,12 +118,14 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), String> {
         GlobalUnlock(hmem);
 
         if OpenClipboard(std::ptr::null_mut()) == 0 {
+            GlobalFree(hmem);
             return Err("无法打开剪贴板".into());
         }
         EmptyClipboard();
         let res = SetClipboardData(CF_HDROP, hmem);
         CloseClipboard();
         if res.is_null() {
+            GlobalFree(hmem);
             return Err("SetClipboardData 失败".into());
         }
     }

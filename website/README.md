@@ -14,13 +14,13 @@ python -m http.server 8811
 
 ```bash
 cd website
-npx wrangler@4 pages deploy . --project-name=video-downloader --branch=main
+npx --yes wrangler@4.176.0 pages deploy . --project-name=video-downloader --branch=main
 ```
 
 Windows 下也可以直接双击 `deploy.bat`。首次使用需先登录：
 
 ```bash
-npx wrangler@4 login
+npx --yes wrangler@4.176.0 login
 ```
 
 - 生产地址：https://video-downloader-crq.pages.dev/
@@ -37,7 +37,7 @@ npx wrangler@4 login
 | 截图 | 替换 `assets/shot-*.png`，保持文件名不变 |
 | 配色、间距 | `assets/styles.css` 顶部 CSS 变量 |
 
-截图取自桌面端 `_scratch_x_probe/_shots/light_*.png`，更新界面后重新复制同名文件即可。
+截图取自仓库 `docs/assets/vdl-*.png`，更新界面后重新复制到 `website/assets/shot-*.png` 同名文件即可。
 
 ## 绑定自定义域名
 

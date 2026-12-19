@@ -28,7 +28,6 @@ const CSS_STYLES: &str = include_str!("../ui/styles.css");
 const JS_MODULES: &[&str] = &[
     include_str!("../ui/modules/core.js"),
     include_str!("../ui/modules/home.js"),
-    include_str!("../ui/modules/batch.js"),
     include_str!("../ui/modules/tasks.js"),
     include_str!("../ui/modules/videos.js"),
     include_str!("../ui/modules/manga.js"),
@@ -740,7 +739,6 @@ mod tests {
         for marker in [
             "window.__vdlDispatch",
             "function doParse",
-            "function renderBatchList",
             "function flushTaskUpdates",
             "function loadVideoLibrary",
             "function openMangaBook",

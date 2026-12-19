@@ -4,14 +4,14 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>视频下载器 — 一条链接，把视频和图片存下来</title>
-<meta name="description" content="抖音、B站、小红书、X、Instagram、YouTube 等多站点视频和图文下载工具，支持本地漫画阅读。多连接加速、批量下载、封面入库、WebP 与 GIF 转换，Windows 与 Android 双端，全部在本机完成。" />
+<meta name="description" content="抖音、B站、小红书、X、Instagram、YouTube 等多站点视频和图文下载工具，支持本地漫画阅读。多连接加速、封面入库、WebP 与 GIF 转换，Windows 与 Android 双端，全部在本机完成。" />
 <meta name="theme-color" content="#1A4A8E" />
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml" />
 <link rel="apple-touch-icon" href="assets/icon.png" />
 <meta property="og:type" content="website" />
 <meta property="og:title" content="视频下载器 — 一条链接，把视频和图片存下来" />
 <meta property="og:description" content="视频与图文下载、本地漫画阅读工具，Windows 与 Android 双端，全部在本机完成。" />
-<meta property="og:image" content="assets/shot-home.png" />
+<meta property="og:image" content="https://video-downloader-crq.pages.dev/assets/shot-home.png" />
 <link rel="stylesheet" href="assets/styles.css" />
 </head>
 <body>
@@ -21,7 +21,7 @@
     <a class="brand" href="#top" aria-label="视频下载器首页">
       <img src="assets/icon.svg" alt="" width="30" height="30" />
       <span class="brand-name">视频下载器</span>
-      <span class="pill">v2.1.1</span>
+      <span class="pill">v2.2.1</span>
     </a>
 
     <nav class="nav-links" id="navLinks" aria-label="主导航">
@@ -52,7 +52,7 @@
         <h1>一条链接，<br />全部存到本地。</h1>
         <p class="lead">
           粘贴链接，解析抖音、B站、小红书、X、Instagram、YouTube 等站点的视频和图文。
-          多连接加速、整页批量、封面入库、WebP 与 GIF 转换——全部在你自己的电脑和手机上完成。
+          多连接加速、封面入库、WebP 与 GIF 转换——全部在你自己的电脑和手机上完成。
         </p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#download">
@@ -119,11 +119,6 @@
           <p>单个文件最多 32 条分段连接并发下载，弱网、跨境线路也能尽可能跑满带宽。</p>
         </article>
 
-        <article class="card">
-          <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></div>
-          <h3>主页批量</h3>
-          <p>贴一个作者主页，整页作品一次抓取；按作者自动建目录，失败项可单独重试。</p>
-        </article>
 
         <article class="card">
           <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m2 17 5.5-5.5a2 2 0 0 1 2.8 0L22 23"/></svg></div>
@@ -168,23 +163,22 @@
     <div class="wrap">
       <header class="section-head">
         <p class="eyebrow">界面</p>
-        <h2>七个模块，一个工业控制台</h2>
-        <p class="section-desc">左侧模块通道、引擎遥测指示灯与底部状态条常驻——任务数、Sidecar 与 FFmpeg 状态一眼可见。</p>
+        <h2>六个模块，一个工业控制台</h2>
+        <p class="section-desc">左侧模块通道、解析内核与媒体引擎状态常驻，任务数与网络代理状态一眼可见。</p>
       </header>
 
       <div class="shots" data-shots>
         <div class="tabs" role="tablist" aria-label="界面预览">
           <button class="tab is-active" role="tab" aria-selected="true" data-shot="home">首页解析</button>
-          <button class="tab" role="tab" aria-selected="false" data-shot="batch">批量抓拍</button>
           <button class="tab" role="tab" aria-selected="false" data-shot="task">下载任务</button>
-          <button class="tab" role="tab" aria-selected="false" data-shot="manga">漫画书架</button>
+          <button class="tab" role="tab" aria-selected="false" data-shot="frames">原始帧导出</button>
           <button class="tab" role="tab" aria-selected="false" data-shot="converter">处理工具</button>
           <button class="tab" role="tab" aria-selected="false" data-shot="setting">账号与设置</button>
         </div>
         <figure class="window shot-frame">
           <img id="shotImg" src="assets/shot-home.png" width="1180" height="780" alt="视频下载器界面预览" />
         </figure>
-        <p class="shot-caption" id="shotCaption">粘贴一条链接，选清晰度并支持循环预览或直接下载；边栏实时显示引擎与代理状态。</p>
+        <p class="shot-caption" id="shotCaption">粘贴一条链接，选清晰度并支持循环预览或直接下载；边栏实时显示解析内核与网络代理状态。</p>
       </div>
     </div>
   </section>
@@ -194,7 +188,7 @@
       <header class="section-head section-head-center">
         <p class="eyebrow">下载</p>
         <h2>选你的平台，开始用</h2>
-        <p class="section-desc">绿色便携压缩包与单文件直跑版均发布在 GitHub Releases，附 SHA256 校验值。</p>
+        <p class="section-desc">Windows 修复版以双文件便携包发布在 GitHub Releases，并附 SHA256 校验值。</p>
       </header>
 
       <div class="dl-grid">
@@ -205,14 +199,14 @@
               <h3>Windows</h3>
               <p class="dl-sub">Windows 10 / 11 · Rust 原生 x64</p>
             </div>
-            <span class="pill pill-dark">v2.2.0</span>
+            <span class="pill pill-dark">v2.2.1</span>
           </div>
-          <p class="dl-desc">Rust + WebView2 原生打造，已内置 FFmpeg 首次运行自动释出；新增下载完整性校验、低对抗批量解析与媒体库事务写入。</p>
-          <a class="btn btn-white" href="https://github.com/LOKOP10/downloader/releases/download/v2.2.0/VideoDownloader-2.2.0-portable.zip" rel="noopener">
-            下载绿色便携版 <span class="size">145.75 MiB</span>
+          <p class="dl-desc">Rust + WebView2 原生打造。移除 JM 在线功能与批量下载，保留本地漫画书架；同步加入媒体代理令牌、本地目录删除校验等安全和资源边界修复。</p>
+          <a class="btn btn-white" href="https://github.com/LOKOP10/downloader/releases/download/v2.2.1-local-fix2/VideoDownloader-2.2.1-portable-fix.zip" rel="noopener">
+            下载绿色便携版 <span class="size">25.89 MiB</span>
           </a>
-          <a class="dl-alt" href="https://github.com/LOKOP10/downloader/releases/download/v2.2.0/vdl-app-2.2.0-windows-x64.exe" rel="noopener">单文件版 (vdl-app · 内置 FFmpeg) · 80.27 MiB</a>
-          <a class="dl-alt dl-sha" href="https://github.com/LOKOP10/downloader/releases/download/v2.2.0/SHA256SUMS.txt" rel="noopener">SHA256 校验值</a>
+          <a class="dl-alt" href="https://github.com/LOKOP10/downloader/releases/tag/v2.2.1-local-fix2" rel="noopener">查看 v2.2.1 本地修复版 2 说明（vdl-app.exe + yt-dlp.exe）</a>
+          <a class="dl-alt dl-sha" href="https://github.com/LOKOP10/downloader/releases/download/v2.2.1-local-fix2/SHA256SUMS.txt" rel="noopener">SHA256 校验值</a>
         </article>
 
         <article class="dl-card">
@@ -247,6 +241,38 @@
       </header>
 
       <ol class="timeline">
+        <li>
+          <div class="tl-dot"></div>
+          <div class="tl-body">
+            <div class="tl-meta"><span class="pill">Windows</span><span class="pill">2.2.1-local-fix2</span><time>2026-12-19</time></div>
+            <h3>移除批量下载，保留单条解析与本地媒体库</h3>
+            <p>删除批量下载页面、作者主页入口和批量入队接口；保留单条解析、下载任务、视频库、漫画书架和媒体工具。同步补强媒体代理访问令牌、本地目录删除校验、取消清理等安全和资源边界。</p>
+          </div>
+        </li>
+        <li>
+          <div class="tl-dot"></div>
+          <div class="tl-body">
+            <div class="tl-meta"><span class="pill">Windows</span><span class="pill">2.2.1-local-fix</span><time>2026-12-17</time></div>
+            <h3>移除 JM 在线功能，保留本地漫画书架</h3>
+            <p>移除 JM 在线解析、登录、预览与下载入口，旧输入在本机直接拒绝；本地漫画书架、离线阅读与收藏继续可用。同步改进 B 站实际可用画质与分轨音量、抖音多档保留和原生媒体处理。</p>
+          </div>
+        </li>
+        <li>
+          <div class="tl-dot"></div>
+          <div class="tl-body">
+            <div class="tl-meta"><span class="pill">Windows</span><span class="pill">2.2.1</span><time>2026-12-14</time></div>
+            <h3>桌面界面布局、主题与交互样式更新</h3>
+            <p>调整首页、任务、媒体库与设置页的布局和深浅主题细节，完善窄窗适配与操作反馈。</p>
+          </div>
+        </li>
+        <li>
+          <div class="tl-dot"></div>
+          <div class="tl-body">
+            <div class="tl-meta"><span class="pill">Windows</span><span class="pill">2.2.0</span><time>2026-12-11</time></div>
+            <h3>下载完整性、低对抗批量与媒体库事务写入</h3>
+            <p>分段下载逐段校验 <code>Content-Range</code> 与总长度，统一取消清理与并发上限；批量解析遇限流或验证时停止提交；媒体库改为跨进程事务写入，并统一 Windows 打包流程。</p>
+          </div>
+        </li>
         <li>
           <div class="tl-dot"></div>
           <div class="tl-body">
@@ -348,7 +374,7 @@
       </details>
       <details class="faq-item">
         <summary>B 站 / YouTube 视频下载后没有声音？</summary>
-        <p>B 站与 YouTube 的 1080P 以上都是 DASH 音视频分离，需要 ffmpeg 合并。到「账号与设置 → 合并组件 (ffmpeg)」里一键下载即可。</p>
+        <p>B 站与 YouTube 的 1080P 以上多为 DASH 音视频分离。Windows 端由 Rust 与系统媒体组件自动合流，不需要另装或下载 FFmpeg；若系统缺少所需媒体组件，请先安装 Windows 媒体功能。</p>
       </details>
       <details class="faq-item">
         <summary>支持哪些循环播放与快捷操作？</summary>

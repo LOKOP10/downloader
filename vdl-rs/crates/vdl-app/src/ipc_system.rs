@@ -68,7 +68,14 @@ fn execute(cmd: &str, params: &Value) -> windows::core::Result<Value> {
             ));
         }
         let select = params["select"].as_bool() == Some(true);
-        let target = if path.is_file() && !select && params["open_file"].as_bool() != Some(true) {
+        let open_file = params["open_file"].as_bool() == Some(true);
+        if path.is_file() && !select && open_file && !open_file_allowed(path) {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                "仅允许通过界面打开日志或文本文件",
+            ));
+        }
+        let target = if path.is_file() && !select && !open_file {
             path.parent().unwrap_or(path)
         } else {
             path
@@ -167,6 +174,12 @@ fn execute(cmd: &str, params: &Value) -> windows::core::Result<Value> {
     }
 }
 
+fn open_file_allowed(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "log" | "txt"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -174,5 +187,16 @@ mod tests {
         let values = super::filters("图片|*.jpg;*.png|全部|*.*|损坏");
         assert_eq!(values.len(), 2);
         assert_eq!(values[0].1.to_string_lossy(), "*.jpg;*.png");
+    }
+
+    #[test]
+    fn open_file_only_allows_logs_and_text() {
+        use std::path::Path;
+
+        assert!(super::open_file_allowed(Path::new("app.log")));
+        assert!(super::open_file_allowed(Path::new("notes.TXT")));
+        assert!(!super::open_file_allowed(Path::new("setup.exe")));
+        assert!(!super::open_file_allowed(Path::new("script.bat")));
+        assert!(!super::open_file_allowed(Path::new("no_extension")));
     }
 }

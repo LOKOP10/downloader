@@ -10,10 +10,51 @@ pub mod x;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use vdl_core::config::AppConfig;
-use vdl_core::domain::{extract_first_url, host_is, host_of, host_slice, platform_of_host, Platform};
+use vdl_core::domain::{extract_first_url, host_is, host_of, platform_of_host, Platform};
 use vdl_core::http_pool::{read_profile_cookie_cache, HttpPool};
 use vdl_core::models::{clean_cookie, VideoInfo};
 use vdl_core::paths::RuntimePaths;
+
+pub(crate) const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) async fn read_text_limited(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<String, String> {
+    let charset = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|content_type| {
+            content_type.split(';').skip(1).find_map(|part| {
+                let (key, value) = part.split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("charset")
+                    .then(|| value.trim().trim_matches('"').to_string())
+            })
+        });
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err("响应内容过大，已停止读取".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if let Some(label) = charset {
+        if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+            return Ok(encoding.decode(&bytes).0.into_owned());
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) async fn read_json_limited<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    limit: usize,
+) -> Result<T, String> {
+    let text = read_text_limited(resp, limit).await?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SiteContext {
@@ -232,8 +273,8 @@ fn is_direct_cdn_or_asset_url(url: &str) -> bool {
         "phncdn.com",
         "googlevideo.com",
     ];
-    let host = host_slice(url);
-    if CDN_ONLY_HOSTS.iter().any(|kw| host_is(host, kw)) {
+    let host = host_of(url);
+    if CDN_ONLY_HOSTS.iter().any(|kw| host_is(&host, kw)) {
         return true;
     }
     let path_only = url
@@ -278,7 +319,7 @@ pub fn extract_sniffable_link(text: &str) -> Option<SniffedLink> {
 
 pub use vdl_core::http_pool::AccessRestriction as ParseBlockReason;
 
-/// 从 `parse_share` 返回的错误字符串提取稳定的阻断原因，供批量调用方暂停提交。
+/// 从 `parse_share` 返回的错误字符串提取稳定的阻断原因。
 pub fn parse_block_reason(error: &str) -> Option<ParseBlockReason> {
     let (code, _) = error.strip_prefix('[')?.split_once("] ")?;
     match code {
@@ -365,7 +406,7 @@ fn log_parse_success(path: &str, info: &VideoInfo) {
     );
 }
 
-/// 首页可手动打开已验证的作品页。命令行和批量解析仍只接收错误说明。
+/// 首页可手动打开已验证的作品页。命令行解析仍只接收错误说明。
 #[derive(Clone, Debug)]
 pub struct ShareError {
     pub message: String,
@@ -399,7 +440,7 @@ pub async fn parse_share_for_preview(
     parse_share_inner(pool, text, ctx, true).await
 }
 
-/// 批量与命令行下载直接使用已有流，不为展示额外请求画质或大小信息。
+/// 命令行下载直接使用已有流，不为展示额外请求画质或大小信息。
 pub async fn parse_share_for_download(
     pool: &HttpPool,
     text: &str,
@@ -559,6 +600,16 @@ mod tests {
         assert_eq!(detect_platform("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap(), Platform::Youtube);
         assert_eq!(detect_platform("https://www.pornhub.com/view_video.php?viewkey=ph64a1b2c3d4e5f").unwrap(), Platform::Pornhub);
         assert_eq!(detect_platform("https://hanime1.me/watch?v=98765").unwrap(), Platform::Hanime1);
+        let note = "65a1b2c3d4e5f60708090a1b";
+        assert!(detect_platform(&format!("https://a.evilxiaohongshu.com/explore/{note}")).is_err());
+        assert!(detect_platform(&format!(
+            "https://evil.example\\@www.xiaohongshu.com/explore/{note}"
+        ))
+        .is_err());
+        assert!(extract_sniffable_link(&format!(
+            "https://a.evilxiaohongshu.com/explore/{note}"
+        ))
+        .is_none());
     }
 
     #[test]

@@ -1,5 +1,8 @@
 //! Pornhub 视频解析（纯原生 HTTP + 花括号配对 JSON 状态机 + get_media）。
-use crate::{check_cloudflare_page, check_http_block, ParseBlockReason};
+use crate::{
+    check_cloudflare_page, check_http_block, read_json_limited, read_text_limited, ParseBlockReason,
+    MAX_RESPONSE_BYTES,
+};
 use regex::Regex;
 use serde_json::Value;
 use std::time::Duration;
@@ -88,7 +91,9 @@ pub async fn parse_pornhub(pool: &HttpPool, url_or_key: &str) -> Result<VideoInf
             .await
             .map_err(|e| format!("Pornhub 请求失败: {e}"))?;
         check_pornhub_response(&resp)?;
-        html = resp.text().await.map_err(|e| format!("读取页面失败: {e}"))?;
+        html = read_text_limited(resp, MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|e| format!("读取页面失败: {e}"))?;
         check_cloudflare_page(&html, Platform::Pornhub)?;
         fv_opt = extract_flashvars(&html);
         if fv_opt.is_some() {
@@ -122,7 +127,7 @@ pub async fn parse_pornhub(pool: &HttpPool, url_or_key: &str) -> Result<VideoInf
                 .await
             {
                 check_pornhub_response(&r)?;
-                if let Ok(arr) = r.json::<Vec<Value>>().await {
+                if let Ok(arr) = read_json_limited::<Vec<Value>>(r, MAX_RESPONSE_BYTES).await {
                     for q in arr {
                         let qurl = q["videoUrl"].as_str().unwrap_or("");
                         let qh = q["quality"]

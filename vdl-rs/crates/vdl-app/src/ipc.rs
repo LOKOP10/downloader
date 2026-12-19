@@ -371,8 +371,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
                 .map_err(|e| e.to_string())?
         }
         cmd if cmd.starts_with("parse.")
-            || cmd.starts_with("preview.")
-            || cmd.starts_with("batch.") =>
+            || cmd.starts_with("preview.") =>
         {
             parse::handle(&state, cmd, params).await
         }
@@ -392,7 +391,7 @@ async fn handle_cmd(state: Arc<AppState>, cmd: &str, params: Value) -> Result<Va
 
 #[cfg(test)]
 mod tests {
-    use super::tasks::{build_stem_at, create_album_dir, resolve_download_dir};
+    use super::tasks::{build_stem_at, create_album_dir};
     use super::*;
     use chrono::{Local, TimeZone};
     use std::fs;
@@ -424,24 +423,6 @@ mod tests {
         }
         let actual = parse::media_info_from_ipc(&json!({"info":sample_info()})).unwrap();
         assert_eq!(actual.source, "douyin");
-    }
-
-    #[test]
-    fn single_download_never_creates_author_folder_even_when_enabled() {
-        let base = Path::new(r"F:\Videos");
-        let dir = resolve_download_dir(base, true, false, "原作者");
-        assert_eq!(dir, base);
-    }
-
-    #[test]
-    fn batch_download_respects_create_author_folder_and_sanitizes() {
-        let base = Path::new(r"F:\Videos");
-        assert_eq!(resolve_download_dir(base, false, true, "原作者"), base);
-        assert_eq!(
-            resolve_download_dir(base, true, true, "A//B:C"),
-            base.join("A_B_C")
-        );
-        assert_eq!(resolve_download_dir(base, true, true, "   "), base);
     }
 
     #[test]
@@ -561,6 +542,28 @@ mod tests {
         assert!(state.downloader.all_tasks().is_empty());
         let after_lib: MangaLibraryDoc = load_json_or_default(&lib_path);
         assert!(after_lib.books.is_empty(), "书架中的关联记录也应已移出");
+
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"keep").unwrap();
+        let outside_resp = rt.block_on(dispatch_ipc(
+            state.clone(),
+            IpcRequest {
+                id: 2,
+                cmd: "download.delete_file".into(),
+                params: json!({ "task_id": "", "path": outside.to_string_lossy() }),
+            },
+        ));
+        assert!(!outside_resp.ok, "下载目录外的文件不应被删除");
+        assert!(outside.is_file());
+        let empty_resp = rt.block_on(dispatch_ipc(
+            state.clone(),
+            IpcRequest {
+                id: 3,
+                cmd: "download.delete_file".into(),
+                params: json!({ "task_id": "", "path": "" }),
+            },
+        ));
+        assert!(!empty_resp.ok, "空路径必须被拒绝");
         let _ = fs::remove_dir_all(&dir);
     }
 

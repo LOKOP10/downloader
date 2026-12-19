@@ -1,5 +1,5 @@
 //! Windows 系统代理、手动代理与本地回环直连。
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -185,14 +185,35 @@ impl ProxyManager {
     fn format_description(mode: ProxyMode, active: Option<&str>) -> String {
         match (mode, active) {
             (ProxyMode::Off, _) => "直连（已关闭代理）".to_string(),
-            (ProxyMode::Manual, Some(u)) => format!("手动代理：{u}"),
+            (ProxyMode::Manual, Some(u)) => format!("手动代理：{}", redact_proxy_url(u)),
             (ProxyMode::Manual, None) => "手动代理：地址无效，按直连处理".to_string(),
-            (ProxyMode::System, Some(u)) => format!("跟随系统：{u}"),
+            (ProxyMode::System, Some(u)) => format!("跟随系统：{}", redact_proxy_url(u)),
             (ProxyMode::System, None) => {
                 "跟随系统：未检测到可用代理（未设置或端口不通），按直连处理".to_string()
             }
         }
     }
+}
+
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let Ok(mut parsed) = url::Url::parse(&candidate) else {
+        return trimmed.to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+    }
+    let rendered = parsed.to_string();
+    rendered.trim_end_matches('/').to_string()
 }
 
 pub fn normalize_manual(raw: &str) -> String {
@@ -243,17 +264,23 @@ pub fn normalize_manual(raw: &str) -> String {
 
 pub fn is_loopback(raw_url: &str) -> bool {
     let host = crate::domain::host_of(raw_url);
-    host == "localhost"
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host == "[::1]"
-        || host == "0.0.0.0"
-        || host.starts_with("127.")
+    if host == "localhost" {
+        return true;
+    }
+    host.trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .is_ok_and(|addr| addr.is_loopback())
 }
 
 /// 识别 B 站等国内家宽 PCDN / MCDN 边缘节点：这类节点经由系统本地代理往往直接超时，强制走直连。
 pub fn is_pcdn_url(raw_url: &str) -> bool {
     let host = crate::domain::host_of(raw_url);
+    let is_bili_cdn = ["bilivideo.com", "bilivideo.cn", "bilivideo.net", "hdslb.com"]
+        .iter()
+        .any(|domain| crate::domain::host_is(&host, domain));
+    if !is_bili_cdn {
+        return false;
+    }
     if host.contains(".mcdn.")
         || ((host.starts_with("cn-") || host.starts_with("mcdn-")) && host.contains("bilivideo"))
     {
@@ -376,7 +403,10 @@ mod tests {
     fn loopback_never_uses_proxy() {
         assert!(is_loopback("http://127.0.0.1:54321/media?id=1"));
         assert!(is_loopback("http://localhost:8080/a"));
+        assert!(is_loopback("http://[::1]:8080/a"));
         assert!(!is_loopback("https://www.youtube.com/watch?v=1"));
+        assert!(!is_loopback("https://127.attacker.example/a"));
+        assert!(!is_loopback("https://evil.example\\@127.0.0.1/a"));
         assert!(is_pcdn_url("https://cn-jsnj-fx-02-02.bilivideo.com/upgcxcode/a.m4s?os=bcache"));
         assert!(is_pcdn_url("https://xy123.mcdn.bilivideo.cn/b.m4s"));
         assert!(!is_pcdn_url("https://upos-sz-mirrorhwo1.bilivideo.com/upgcxcode/a.m4s"));
@@ -384,10 +414,26 @@ mod tests {
         assert!(is_pcdn_url("https://x.bilivideo.cn:8082/b.m4s"));
         assert!(is_pcdn_url("https://cn-jsnj-fx-02-02.bilivideo.com:4483/a.m4s"));
         assert!(!is_pcdn_url("https://upos-sz-mirrorhwo1.bilivideo.com:443/upgcxcode/a.m4s"));
+        assert!(!is_pcdn_url("https://example.org:8443/video.mp4"));
+        assert!(!is_pcdn_url("https://example.org/video.mp4?os=bcache"));
 
         let pm = ProxyManager::new(ProxyMode::Manual, "127.0.0.1:7897");
         assert_eq!(pm.active_proxy_for("https://www.youtube.com/watch?v=1").as_deref(), Some("http://127.0.0.1:7897"));
         assert_eq!(pm.active_proxy_for("https://cn-jsnj-fx-02-02.bilivideo.com/a.m4s"), None);
+        assert_eq!(pm.active_proxy_for("https://example.org:8443/video.mp4").as_deref(), Some("http://127.0.0.1:7897"));
+    }
+
+    #[test]
+    fn proxy_credentials_are_redacted_in_description() {
+        assert_eq!(
+            redact_proxy_url("http://user:secret@127.0.0.1:7897"),
+            "http://127.0.0.1:7897"
+        );
+        let pm = ProxyManager::new(ProxyMode::Manual, "http://user:secret@127.0.0.1:7897");
+        let desc = pm.describe_cached();
+        assert!(!desc.contains("secret"));
+        assert!(!desc.contains("user:"));
+        assert!(desc.contains("127.0.0.1:7897"));
     }
 
     #[test]

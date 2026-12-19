@@ -95,10 +95,8 @@ pub fn sanitize_filename_part(raw: &str, max_chars: usize) -> String {
     let mut prev_bad = false;
     let mut count = 0usize;
     for ch in raw.chars() {
-        let is_bad = matches!(
-            ch,
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n'
-        );
+        let is_bad = ch.is_control()
+            || matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|');
         if is_bad {
             if !prev_bad {
                 out.push('_');
@@ -112,6 +110,43 @@ pub fn sanitize_filename_part(raw: &str, max_chars: usize) -> String {
         }
         if count >= max_chars {
             break;
+        }
+    }
+    while out.ends_with([' ', '.']) {
+        out.pop();
+    }
+    let stem = out.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "CONIN$"
+            | "CONOUT$"
+    );
+    if reserved {
+        out.insert(0, '_');
+        if out.chars().count() > max_chars {
+            out = out.chars().take(max_chars).collect();
         }
     }
     out
@@ -652,6 +687,10 @@ mod tests {
     fn sanitize_filename_part_collapses_consecutive_invalid_chars_and_truncates() {
         assert_eq!(sanitize_filename_part("a//b:c\r\nd", 20), "a_b_c_d");
         assert_eq!(sanitize_filename_part("测试标题很长很长", 4), "测试标题");
+        assert_eq!(sanitize_filename_part("CON", 20), "_CON");
+        assert_eq!(sanitize_filename_part("aux.txt", 20), "_aux.txt");
+        assert_eq!(sanitize_filename_part("name. . ", 20), "name");
+        assert_eq!(sanitize_filename_part("a\u{0001}b", 20), "a_b");
     }
 
     #[test]

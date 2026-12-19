@@ -344,7 +344,6 @@ function renderParseResult(res) {
   };
   renderChips();
   document.getElementById("liveGifRow").style.display = hasLive ? "block" : "none";
-  document.getElementById("btnAuthorBatch").style.display = (info.source === "douyin" && info.sec_uid) ? "inline-block" : "none";
 
   const sel = document.getElementById("qualitySelect");
   const fpsBadge = document.getElementById("qualityFpsBadge");
@@ -510,14 +509,6 @@ document.getElementById("btnPasteParse").onclick = async () => {
     switchPage("home");
     useClipboardInput(raw);
   };
-  document.getElementById("btnClipSniffBatch").onclick = () => {
-    const p = state.clipSniffPayload;
-    hideClipSniffBar();
-    if (!p) return;
-    state.lastBatchClipSeen = p.target;
-    switchPage("batch");
-    document.getElementById("batchUserInput").value = p.target;
-  };
 })();
 
 const triggerDownload = async () => {
@@ -571,10 +562,4 @@ document.getElementById("btnCopyUrl").onclick = async () => {
   suppressSelfCopy(selected);
   await navigator.clipboard.writeText(selected);
   toast("已复制直链地址");
-};
-document.getElementById("btnAuthorBatch").onclick = () => {
-  if (!state.currentInfo?.sec_uid) return;
-  document.getElementById("batchUserInput").value = `https://www.douyin.com/user/${state.currentInfo.sec_uid}`;
-  switchPage("batch");
-  document.getElementById("btnBatchFetch").click();
 };

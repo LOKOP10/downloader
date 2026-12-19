@@ -62,7 +62,7 @@ const INSPECT_PAGE: &str = r#"
 window.addEventListener("error", e => window.ipc.postMessage(JSON.stringify({id:0,cmd:"test.error",params:e.message})));
 window.addEventListener("unhandledrejection", e => window.ipc.postMessage(JSON.stringify({id:0,cmd:"test.error",params:String(e.reason)})));
 window.addEventListener("load", () => {
-  const pages = ["home","batch","tasks","videos","manga","tools","settings"];
+  const pages = ["home","tasks","videos","manga","tools","settings"];
   const ask = (cmd,params) => window.ipc.postMessage(JSON.stringify({id:0,cmd,params}));
   const el = id => document.getElementById(id);
   const check = (value,label) => { if (!value) throw new Error(label); };
@@ -348,7 +348,6 @@ window.addEventListener("load", () => {
     if (index === 0) {
       check(typeof window.__vdlDispatch === "function", "脚本未启动");
       check(el("statusRight").textContent.includes("VDL-Test"), "启动数据未注入");
-      el("batchUserInput").value = "https://www.douyin.com/user/example";
       const art = new Image();
       art.src = "ridgeline.webp";
       await art.decode();
@@ -361,14 +360,7 @@ window.addEventListener("load", () => {
     }
     if (index === 2 * pages.length) {
       if (!window.qualitiesTested) { window.qualitiesTested = true; await qualityCases(); return; }
-      document.querySelector('.nav-item[data-page="batch"]').click();
-      document.querySelector('#batchModeTabs [data-mode="links"]').click();
-      el("batchInput").value = "https://one.example/file\nhttps://one.example/file\nhttps://two.example/file";
-      el("btnBatchRunLinks").click();
-      for (let i=0; i<30 && !el("batchLinksLog").textContent.includes("已停止"); i++) await wait(60);
-      check(el("batchLinksLog").textContent.includes("未提交 1 项"), "批量未停止");
-      check(el("batchLinksLog").textContent.includes("去重 1 条"), "去重结果错误");
-      el("btnBatchLogin").click();
+      document.querySelector('.nav-item[data-page="settings"]').click();
       check(el("page-settings").classList.contains("active"), "站点设置入口无效");
       document.querySelector('#page-settings .btn-open-tool').click();
       check(el("page-tools").classList.contains("active"), "媒体工具入口无效");
@@ -400,22 +392,6 @@ window.addEventListener("load", () => {
       document.querySelector('#taskFilterTabs [data-filter="all"]').click();
       window.__vdlDispatch({type:"task_snapshot", tasks:[]});
       await until(() => el("taskList").querySelector(".empty-state"), "清空任务后未恢复空状态");
-    }
-    if (window.testExtended && page === "batch") {
-      document.querySelector('#batchModeTabs [data-mode="links"]').click();
-      check(el("batchLinksPane").offsetHeight > 0, "多行链接面板未显示");
-      await extraShot("links");
-      document.querySelector('#batchModeTabs [data-mode="user"]').click();
-      check(el("batchUserPane").offsetHeight > 0, "作者作品面板未恢复");
-      if (index < pages.length) check(el("btnBatchDownloadSel").disabled, "未选作品时不应允许提交");
-      el("btnBatchFetch").click();
-      check(!el("batchTableBody").childElementCount, "重查作者时残留上次作品");
-      await until(() => !el("btnBatchFetch").disabled && el("batchTableBody").children.length === 2, "未加载作品");
-      check(!el("btnBatchDownloadSel").disabled, "已勾选作品时应允许提交");
-      el("btnBatchNone").click();
-      check(el("btnBatchDownloadSel").disabled, "全不选后仍允许提交");
-      el("btnBatchAll").click();
-      check(document.querySelectorAll(".bchk:checked").length === 1, "增量更新未跳过已下载项");
     }
     if (window.testExtended && (page === "videos" || page === "manga")) {
       const more = el(page === "videos" ? "btnVideosMore" : "btnMangaMore");
@@ -784,7 +760,6 @@ fn webview_renders_original_pages() {
     let mut shots = 0;
     let mut extra_shots = 0;
     let mut downloads = 0;
-    let mut parses = 0;
     let mut held_requests = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(if extended { 85 } else { 55 });
     loop {
@@ -803,9 +778,8 @@ fn webview_renders_original_pages() {
         match req.cmd.as_str() {
             "test.error" => panic!("页面异常 {}", req.params),
             "test.done" => {
-                assert_eq!(shots, 14);
-                assert_eq!(extra_shots, if extended { 16 } else { 0 }, "扩展截图数量");
-                assert_eq!(parses, 1, "明确限制后不应再发请求");
+                assert_eq!(shots, 12);
+                assert_eq!(extra_shots, if extended { 14 } else { 0 }, "扩展截图数量");
                 assert!(held_requests.is_empty(), "仍有未确认的解析结果");
                 break;
             }
@@ -820,7 +794,7 @@ fn webview_renders_original_pages() {
                 let suffix = req.params["value"].as_str().unwrap();
                 assert!(matches!(
                     suffix,
-                    "links" | "menu" | "gif" | "frames" | "bottom" | "queue" | "accounts"
+                    "menu" | "gif" | "frames" | "bottom" | "queue" | "accounts"
                 ));
                 snapshot(&format!("page-{shots:02}-{suffix}.png"), &req.params);
                 extra_shots += 1;
@@ -857,7 +831,7 @@ fn webview_renders_original_pages() {
                     );
                 }
                 snapshot("quality.png", &req.params);
-                view.evaluate_script("window.testNext(14)").unwrap();
+                view.evaluate_script("window.testNext(12)").unwrap();
             }
             "test.volume" => {
                 snapshot("volume.png", &req.params);
@@ -957,16 +931,7 @@ fn webview_renders_original_pages() {
                 downloads += 1;
                 view.evaluate_script(&reply_script(reply)).unwrap();
             }
-            "parse.share" => {
-                parses += 1;
-                assert_eq!(req.params["prepare_preview"], false);
-                let error = vdl_parsers::ShareError::from("[rate_limited] 测试限流".to_owned());
-                let reply = ipc::ipc_result(req.id, Err(error));
-                assert!(reply.data.is_none());
-                view.evaluate_script(&reply_script(reply)).unwrap();
-            }
-            "batch.resolve_user"
-            | "library.videos.load"
+            "library.videos.load"
             | "library.manga.load"
             | "system.pick_files"
             | "system.pick_file"
@@ -974,12 +939,6 @@ fn webview_renders_original_pages() {
             {
                 // 仅拦截临时测试窗口内的选择与列表请求，不打开系统对话框。
                 let data = match req.cmd.as_str() {
-                    "batch.resolve_user" => json!({"sec_uid":"sample","first_page":{
-                        "nickname":"远山","items":[
-                            {"info":{"aweme_id":"1","title":"雪线以北","duration":45000,"quality":"1080P · 60fps"},"downloaded":false},
-                            {"info":{"aweme_id":"2","title":"风向","quality":"1080P"},"downloaded":true}
-                        ]
-                    }}),
                     "library.videos.load" => json!({"items":[
                         {"entry":{"title":"山地观测站 · 日落","path":"station.mp4","duration_ms":321000,"position_ms":62000,"favorite":true},"cover_url":"ridgeline.webp","exists":true,"file_size":32700000},
                         {"entry":{"title":"冬日影像笔记","path":"winter.mp4"},"exists":false}

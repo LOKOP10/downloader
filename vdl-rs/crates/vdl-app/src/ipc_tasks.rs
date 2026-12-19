@@ -9,7 +9,10 @@ use vdl_core::applog;
 use vdl_core::config::AppConfig;
 use vdl_core::download_plan::build_download_candidates;
 use vdl_core::downloader::{copy_file_to_clipboard, DownloadCandidate, EnqueueRequest};
-use vdl_core::library::{find_downloaded_cover, remove_manga_entry};
+use vdl_core::library::{
+    find_downloaded_cover, load_library_json, norm_path_key, remove_manga_entry, MangaLibraryDoc,
+    VideoLibraryDoc,
+};
 use vdl_core::models::{sanitize_filename_part, TaskStatus, VideoInfo};
 use vdl_core::transport::cleanup_temp_artifacts;
 use vdl_parsers::parse_block_reason;
@@ -66,14 +69,8 @@ fn enqueue_download(state: &AppState, params: Value) -> Result<Value, String> {
     let info = media_info_from_ipc(&params)?;
     let selected_idx = params["quality_index"].as_u64().unwrap_or(0) as usize;
     let live_as_gif = params["live_as_gif"].as_bool().unwrap_or(false);
-    let is_batch = params["is_batch"].as_bool().unwrap_or(false);
-    let batch_author = params["batch_author"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&info.author);
     let cfg = state.config.snapshot();
-    let base_dir = PathBuf::from(&cfg.download_path);
-    let target_dir = resolve_download_dir(&base_dir, cfg.create_author_folder, is_batch, batch_author);
+    let target_dir = PathBuf::from(&cfg.download_path);
     let cookie = effective_cookie_for_info(state, &info);
     if info.is_image && !info.image_urls.is_empty() {
         return enqueue_image_album_downloads(state, &info, &target_dir, &cfg, &cookie, live_as_gif);
@@ -243,10 +240,64 @@ fn enqueue_cover(state: &AppState, params: Value) -> Result<Value, String> {
 
 async fn delete_task_file(state: Arc<AppState>, params: Value) -> Result<Value, String> {
     let tid = params["task_id"].as_str().unwrap_or("").to_string();
-    let path = PathBuf::from(params["path"].as_str().unwrap_or(""));
+    let raw_path = params["path"].as_str().unwrap_or("").trim();
+    if raw_path.is_empty() {
+        return Err("删除路径为空".into());
+    }
+    let path = PathBuf::from(raw_path);
+    if !path.is_absolute() {
+        return Err("拒绝删除非绝对路径".into());
+    }
     tokio::task::spawn_blocking(move || {
         let dl_root = PathBuf::from(state.config.snapshot().download_path);
-        if path.is_dir() {
+        let resolved_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if resolved_path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err("拒绝删除包含上级目录跳转的路径".into());
+        }
+        let path_key = norm_path_key(&resolved_path);
+        let raw_path_key = norm_path_key(&path);
+        let root_path = fs::canonicalize(&dl_root).unwrap_or(dl_root.clone());
+        let root_key = norm_path_key(&root_path);
+        let in_download_root = {
+            !root_key.is_empty()
+                && path_key != root_key
+                && path_key.starts_with(&format!("{}\\", root_key.trim_end_matches('\\')))
+        };
+        let task_match = state
+            .downloader
+            .all_tasks()
+            .iter()
+            .any(|task| {
+                let key = norm_path_key(Path::new(&task.save_path));
+                key == path_key || key == raw_path_key
+            });
+        let manga_match = load_library_json::<MangaLibraryDoc>(&state.manga_lib_path())
+            .ok()
+            .is_some_and(|doc| {
+                doc.books
+                    .iter()
+                    .any(|book| {
+                        let key = norm_path_key(Path::new(&book.folder));
+                        key == path_key || key == raw_path_key
+                    })
+            });
+        let video_match = load_library_json::<VideoLibraryDoc>(&state.video_lib_path())
+            .ok()
+            .is_some_and(|doc| {
+                doc.videos
+                    .iter()
+                    .any(|video| {
+                        let key = norm_path_key(Path::new(&video.path));
+                        key == path_key || key == raw_path_key
+                    })
+            });
+        if !in_download_root && !task_match && !manga_match && !video_match {
+            return Err("拒绝删除下载目录和媒体库之外的文件".into());
+        }
+        if resolved_path.is_dir() {
             remove_manga_entry(
                 &state.manga_lib_path(),
                 Some(&dl_root),
@@ -254,21 +305,21 @@ async fn delete_task_file(state: Arc<AppState>, params: Value) -> Result<Value, 
                 true,
             )?;
         } else {
-            if path.is_file() {
-                fs::remove_file(&path).map_err(|e| format!("删除文件失败: {e}"))?;
+            if resolved_path.is_file() {
+                fs::remove_file(&resolved_path).map_err(|e| format!("删除文件失败: {e}"))?;
             }
-            cleanup_temp_artifacts(&path);
-            if let Some(cover) = find_downloaded_cover(&path) {
+            cleanup_temp_artifacts(&resolved_path);
+            if let Some(cover) = find_downloaded_cover(&resolved_path) {
                 let _ = fs::remove_file(cover);
             }
-            let cover_plain = path.with_extension("jpg");
-            if cover_plain.is_file() && path != cover_plain {
+            let cover_plain = resolved_path.with_extension("jpg");
+            if cover_plain.is_file() && resolved_path != cover_plain {
                 let _ = fs::remove_file(cover_plain);
             }
         }
         state.downloader.remove_task(&tid);
         state.downloaded_index.lock().unwrap().take();
-        applog::info("download", format!("已从磁盘删除任务源文件: {}", path.display()));
+        applog::info("download", format!("已从磁盘删除任务源文件: {}", resolved_path.display()));
         Ok(json!({ "deleted": true }))
     })
     .await
@@ -297,24 +348,6 @@ pub(super) fn create_album_dir(target: &Path) -> Result<PathBuf, String> {
     Err("同名下载目录过多".into())
 }
 
-/// 仅在「批量下载作者主页」且开启
-/// `create_author_folder` 时创建作者子文件夹；单个下载始终直接存放在 `base_dir`。
-pub(crate) fn resolve_download_dir(
-    base_dir: &Path,
-    create_author_folder: bool,
-    is_batch: bool,
-    author: &str,
-) -> PathBuf {
-    if !(is_batch && create_author_folder) {
-        return base_dir.to_path_buf();
-    }
-    let safe_author = sanitize_filename_part(author.trim(), 30).trim().to_string();
-    if safe_author.is_empty() {
-        base_dir.to_path_buf()
-    } else {
-        base_dir.join(safe_author)
-    }
-}
 
 fn build_stem(info: &VideoInfo, rule: &str) -> String {
     build_stem_at(info, rule, Local::now())

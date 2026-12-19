@@ -104,7 +104,6 @@ function fillSettingsForm(c, proxyDesc) {
   document.getElementById("cfgMaxConcurrent").value = c.max_concurrent || 3;
   document.getElementById("cfgConns").value = c.segment_connections || 8;
   document.getElementById("cfgNaming").value = c.naming_rule || "unique_id";
-  document.getElementById("cfgAuthorDir").checked = !!c.create_author_folder;
   document.getElementById("cfgDlCover").checked = !!c.download_cover;
   document.getElementById("cfgAutoCopy").checked = !!c.auto_copy_file;
   document.getElementById("cfgClipboardSniff").checked = c.clipboard_sniff !== false;
@@ -128,7 +127,6 @@ function persistSettings(silent = false) {
     max_concurrent: Number(document.getElementById("cfgMaxConcurrent").value) || 3,
     segment_connections: Number(document.getElementById("cfgConns").value) || 8,
     naming_rule: document.getElementById("cfgNaming").value,
-    create_author_folder: document.getElementById("cfgAuthorDir").checked,
     download_cover: document.getElementById("cfgDlCover").checked,
     auto_copy_file: document.getElementById("cfgAutoCopy").checked,
     clipboard_sniff: document.getElementById("cfgClipboardSniff").checked,
@@ -157,7 +155,7 @@ function persistSettings(silent = false) {
 }
 
 // 即时保存绑定
-["cfgTheme", "cfgMica", "cfgReduceMotion", "cfgSegmentDownload", "cfgMaxConcurrent", "cfgConns", "cfgNaming", "cfgAuthorDir", "cfgDlCover", "cfgAutoCopy", "cfgClipboardSniff", "cfgProxyMode"].forEach(id => {
+["cfgTheme", "cfgMica", "cfgReduceMotion", "cfgSegmentDownload", "cfgMaxConcurrent", "cfgConns", "cfgNaming", "cfgDlCover", "cfgAutoCopy", "cfgClipboardSniff", "cfgProxyMode"].forEach(id => {
   document.getElementById(id).onchange = () => persistSettings(true);
 });
 document.getElementById("btnSaveSettings").onclick = () => persistSettings(false);

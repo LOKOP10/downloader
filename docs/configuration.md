@@ -17,7 +17,6 @@ Windows 默认值见 `vdl-rs/crates/vdl-core/src/config.rs` 中的 `AppConfig::d
   "max_concurrent": 3,              // 同时下载数
   "theme": "dark",                  // dark / light / auto
   "accent_color": "deepsea",
-  "create_author_folder": true,     // 按作者建子目录
   "download_cover": false,          // 同时下载封面
   "auto_copy_file": true,           // 下载完成后复制文件到剪贴板
   "mica_effect": false,             // Win11 云母特效（会降低滚动流畅度）

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+encoding_rs.workspace = true
 md-5.workspace = true
 sha2.workspace = true
 regex.workspace = true

@@ -14,14 +14,14 @@ cargo build --release --locked -p vdl-cli --example package_vdl
 
 `package_vdl` 是构建时使用的打包工具。桌面便携包只分发 `vdl-app.exe` 和 `yt-dlp.exe`。命令行程序可另行编译。
 
-`--smoke-test` 检查内嵌启动资源和本地服务。要在独立数据目录中实际渲染深浅两个主题并检查批量停止，可在支持 WebView2 的 Windows 桌面会话中运行以下测试。
+`--smoke-test` 检查内嵌启动资源和本地服务。要在独立数据目录中实际渲染深浅两个主题并检查界面交互，可在支持 WebView2 的 Windows 桌面会话中运行以下测试。
 
 ```powershell
 $env:VDL_UI_TEST_DIR = Join-Path $env:TEMP ('_tmp_vdl_webview_' + [guid]::NewGuid().ToString('N'))
 cargo test --locked -p vdl-app webview_renders_original_pages -- --ignored --test-threads=1
 ```
 
-该测试使用隐藏窗口。截图和 WebView2 测试数据保存在指定的新目录。默认生成 18 张截图。
+该测试使用隐藏窗口。截图和 WebView2 测试数据保存在指定的新目录。默认生成 16 张截图。
 
 可在运行测试命令前设置以下环境变量。每次请使用新的测试目录。
 
@@ -29,7 +29,7 @@ cargo test --locked -p vdl-app webview_renders_original_pages -- --ignored --tes
 | --- | --- |
 | `VDL_UI_TEST_WIDTH` 和 `VDL_UI_TEST_HEIGHT` | 默认 1180 × 780，最小为 880 × 580，单位为逻辑像素。 |
 | `VDL_UI_STRICT=1` | 检查页面和预览的横向溢出、侧栏与首页待机区的纵向溢出，以及弹出菜单是否越界。 |
-| `VDL_UI_EXTENDED=1` | 使用隔离数据验证批量勾选、任务筛选、视频库和本地书架搜索、工具文件区、站点账号及菜单。深浅两种主题共生成 34 张截图。 |
+| `VDL_UI_EXTENDED=1` | 使用隔离数据验证任务筛选、视频库和本地书架搜索、工具文件区、站点账号及菜单。深浅两种主题共生成 30 张截图。 |
 
 - 测试使用合成的 4K 选档和本地视频样本，核对实际预览时画面与独立音轨的时间推进、暂停和切换作品后的释放。模拟站点拒绝时单独检查原因与官网入口。
 - 需要手动验证公开单视频时，可设置 `VDL_PUBLIC_TEST_URL` 和新的 `VDL_UI_TEST_DIR`，运行 `cargo test --locked -p vdl-app public_video_from_home -- --ignored --nocapture --test-threads=1`。仅使用可公开访问的小红书或 YouTube 视频。测试不会读取原有站点配置，解析受限和播放器失败会分别报告。

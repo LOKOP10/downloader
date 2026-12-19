@@ -33,6 +33,7 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
           targets: x86_64-pc-windows-msvc
+          components: clippy
 
       - name: 配置 Cargo 缓存
         uses: actions/cache@v4
@@ -53,6 +54,10 @@ jobs:
         if: matrix.rust != 'stable'
         run: cargo check --workspace --all-targets --locked --target x86_64-pc-windows-msvc
 
+      - name: Rust Clippy
+        if: matrix.rust == 'stable'
+        run: cargo clippy --workspace --all-targets --locked
+
       - name: 运行全量单元测试与集成测试
         if: matrix.rust == 'stable'
         run: cargo test --workspace --locked
@@ -70,3 +75,22 @@ jobs:
             vdl-rs/target/release/vdl-app.exe
             vdl-rs/target/release/vdl-cli.exe
           retention-days: 14
+
+  web-static:
+    name: Website & Desktop UI JS
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 检查官网与桌面 UI 脚本语法
+        run: |
+          node --check website/assets/app.js
+          for file in vdl-rs/crates/vdl-app/ui/app.js vdl-rs/crates/vdl-app/ui/modules/*.js; do
+            node --check "$file"
+          done

@@ -1433,3 +1433,18 @@ async fn media_proxy_switches_promptly_after_upstream_timeout() {
         "挂起节点超时后应立即切换备选源，不应耗时 {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn media_proxy_requires_per_process_token() {
+    let pool = HttpPool::new(ProxyManager::new(ProxyMode::Off, ""));
+    let proxy = MediaProxyServer::start(pool).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for path in ["/media/1", "/local/1"] {
+        let resp = client
+            .get(format!("{}{path}", proxy.base_url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+    }
+}

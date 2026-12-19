@@ -40,12 +40,6 @@ const state = {
   mangaStrip: false,
   mangaZoom: 1.0,
   mangaBarsHidden: false,
-  batchItems: [],
-  batchSecUid: "",
-  batchNickname: "",
-  batchCursor: 0,
-  batchHasMore: false,
-  lastBatchClipSeen: "",
   clipSniffPayload: null,
   clipSniffTimer: null,
   logSeq: 0,
@@ -140,12 +134,10 @@ function onClipboardLinkEvent(msg) {
   const bar = document.getElementById("clipSniffBar");
   const badge = document.getElementById("clipSniffBadge");
   const txt = document.getElementById("clipSniffText");
-  const batchBtn = document.getElementById("btnClipSniffBatch");
   if (!bar || !badge || !txt) return;
   badge.textContent = msg.label || String(msg.platform || "LINK").toUpperCase();
   txt.textContent = msg.target;
   txt.title = msg.raw_text || msg.target;
-  if (batchBtn) batchBtn.style.display = msg.is_user_profile ? "inline-flex" : "none";
   bar.classList.add("show");
   armClipSniffTimer();
 }
@@ -411,7 +403,6 @@ function switchPage(target) {
   if (previous !== target) document.querySelector(".content-stage").scrollTop = 0;
   if (target === "videos") loadVideoLibrary();
   if (target === "manga") loadMangaLibrary();
-  if (target === "batch") checkBatchClipboardPrefill();
   if (target === "settings") {
     ensureSettingsHydrated();
     if (!coreStatusLoaded && !coreStatusRequest) refreshCoreStatus();

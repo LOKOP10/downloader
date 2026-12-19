@@ -98,7 +98,7 @@ const ALL_PLATFORMS: [Platform; 8] = [
     Platform::Youtube,
 ];
 
-const OFFICIAL_TLDS: [&str; 6] = ["com", "tv", "me", "net", "org", "vip"];
+const OFFICIAL_TLDS: [&str; 7] = ["com", "cn", "tv", "me", "net", "org", "vip"];
 
 #[inline]
 fn authority_slice(raw_url: &str) -> &str {
@@ -110,7 +110,10 @@ fn authority_slice(raw_url: &str) -> &str {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(trimmed);
-    without_scheme.split(['/', '?', '#']).next().unwrap_or("")
+    without_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("")
 }
 
 #[inline]
@@ -132,13 +135,18 @@ pub fn host_slice(raw_url: &str) -> &str {
 
 /// 提取 URL 主机名（小写、去掉 userinfo 与端口）。
 pub fn host_of(raw_url: &str) -> String {
-    let slice = host_slice(raw_url);
-    if !slice.is_empty() {
-        return slice.to_ascii_lowercase();
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    if let Ok(parsed) = Url::parse(raw_url.trim()) {
-        if let Some(h) = parsed.host_str() {
-            return h.to_ascii_lowercase();
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+    if let Ok(parsed) = Url::parse(&candidate) {
+        if let Some(host) = parsed.host_str() {
+            return host.trim_end_matches('.').to_ascii_lowercase();
         }
     }
     String::new()
@@ -169,32 +177,26 @@ pub fn host_is(host: &str, keyword: &str) -> bool {
     if !OFFICIAL_TLDS.iter().any(|&t| t.eq_ignore_ascii_case(tld)) {
         return false;
     }
-    // 取紧邻 TLD 前的标签
+    // 取紧邻 TLD 前的标签，必须完整相等。旧实现允许标签后缀匹配，
+    // 会把 evilxiaohongshu.com、evilbilibili.com 这类域名误判为官方站点。
     let before_tld = &h[..last_dot];
-    let (is_first_label, label) = match before_tld.as_bytes().iter().rposition(|&b| b == b'.') {
-        Some(prev_dot) => (false, &before_tld[prev_dot + 1..]),
-        None => (true, before_tld),
-    };
-    if is_first_label {
-        label.eq_ignore_ascii_case(kw)
-    } else {
-        label.len() >= kw.len() && label[label.len() - kw.len()..].eq_ignore_ascii_case(kw)
-    }
+    let label = before_tld.rsplit('.').next().unwrap_or("");
+    label.eq_ignore_ascii_case(kw)
 }
 
 pub fn host_matches(raw_url: &str, keywords: &[&str]) -> bool {
-    let host = host_slice(raw_url);
-    keywords.iter().any(|k| host_is(host, k))
+    let host = host_of(raw_url);
+    keywords.iter().any(|k| host_is(&host, k))
 }
 
 pub fn platform_of_host(raw_url: &str) -> Option<Platform> {
-    let host = host_slice(raw_url);
+    let host = host_of(raw_url);
     if host.is_empty() {
         return None;
     }
     ALL_PLATFORMS
         .into_iter()
-        .find(|p| p.hosts().iter().any(|kw| host_is(host, kw)))
+        .find(|p| p.hosts().iter().any(|kw| host_is(&host, kw)))
 }
 
 pub fn platform_of_source(source: &str) -> Option<Platform> {
@@ -297,10 +299,34 @@ mod tests {
         assert!(host_is("www.douyin.com", "douyin.com"));
         assert!(host_is("v11-weba.douyinvod.com", "douyinvod.com"));
         assert!(!host_is("douyin.com.evil.cn", "douyin.com"));
-        assert!(host_is("scontent.cdninstagram.com", "instagram"));
+        assert!(host_is("scontent.cdninstagram.com", "cdninstagram"));
         assert!(!host_is("instagram.com.evil.cn", "instagram"));
         assert!(!host_is("evilbilibili.com", "bilibili"));
         assert!(!host_is("myxiaohongshu.com", "xiaohongshu"));
+        assert!(!host_is("a.evilxiaohongshu.com", "xiaohongshu"));
+        assert!(!host_is("a.evilbilibili.com", "bilibili"));
+        assert!(!host_is("evilcdninstagram.com", "cdninstagram"));
+        assert_eq!(
+            platform_of_host("https://www.xiaohongshu.com/explore/65a1b2c3d4e5f60708090a1b"),
+            Some(Platform::Xiaohongshu)
+        );
+        assert_eq!(
+            platform_of_host("https://scontent.cdninstagram.com/v/a.mp4"),
+            Some(Platform::Instagram)
+        );
+        assert_eq!(platform_of_host("https://a.evilxiaohongshu.com/explore/1"), None);
+        assert_eq!(
+            platform_of_host(
+                "https://evil.example\\@www.xiaohongshu.com/explore/65a1b2c3d4e5f60708090a1b"
+            ),
+            None
+        );
+        assert_eq!(
+            host_of(
+                "https://evil.example\\@www.xiaohongshu.com/explore/65a1b2c3d4e5f60708090a1b"
+            ),
+            "evil.example"
+        );
     }
 
     #[test]
