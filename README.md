@@ -1,6 +1,6 @@
 # VDL MK.II · 本地媒体工作站
 
-[下载 Windows x64 便携版 v2.2.1 本地修复版 2](https://github.com/LOKOP10/downloader/releases/download/v2.2.1-local-fix2/VideoDownloader-2.2.1-portable-fix.zip) · [查看发布说明和校验值](https://github.com/LOKOP10/downloader/releases/tag/v2.2.1-local-fix2)
+[下载 Windows x64 便携版 v2.2.1 本地修复版 3](https://github.com/LOKOP10/downloader/releases/download/v2.2.1-local-fix3/VideoDownloader-2.2.1-portable-fix.zip) · [查看发布说明和校验值](https://github.com/LOKOP10/downloader/releases/tag/v2.2.1-local-fix3)
 
 便携版只包含 `vdl-app.exe` 和 `yt-dlp.exe`。将两者解压到同一可写目录，双击 `vdl-app.exe`。无需另装 Python、Node.js 或 FFmpeg。
 
