@@ -250,6 +250,9 @@ async fn delete_task_file(state: Arc<AppState>, params: Value) -> Result<Value, 
     }
     tokio::task::spawn_blocking(move || {
         let dl_root = PathBuf::from(state.config.snapshot().download_path);
+        if path_has_symlink_component(&path) {
+            return Err("拒绝删除符号链接路径".into());
+        }
         let resolved_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if resolved_path
             .components()
@@ -324,6 +327,30 @@ async fn delete_task_file(state: Arc<AppState>, params: Value) -> Result<Value, 
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+fn path_has_symlink_component(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    path.ancestors().any(|part| {
+        fs::symlink_metadata(part)
+            .map(|metadata| {
+                metadata.file_type().is_symlink()
+                    || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(windows))]
+fn path_has_symlink_component(path: &Path) -> bool {
+    path.ancestors().any(|part| {
+        fs::symlink_metadata(part)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+    })
 }
 
 pub(super) fn create_album_dir(target: &Path) -> Result<PathBuf, String> {

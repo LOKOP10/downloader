@@ -306,6 +306,9 @@ pub fn extract_sniffable_link(text: &str) -> Option<SniffedLink> {
     let platform = platform_of_host(&url)?;
     let is_user_profile = platform == Platform::Douyin
         && (url.contains("/user/") || url.contains("sec_uid="));
+    if is_user_profile {
+        return None;
+    }
     let raw_text = if trimmed.chars().count() <= 400 { trimmed.to_owned() } else { url.clone() };
     Some(SniffedLink {
         platform: platform.as_str().to_string(),
@@ -620,8 +623,7 @@ mod tests {
         assert_eq!(dy.target, "https://v.douyin.com/rGSuBvJJtOk/");
         assert!(!dy.is_user_profile);
 
-        let user = extract_sniffable_link("https://www.douyin.com/user/MS4wLjABAAAA12345").unwrap();
-        assert!(user.is_user_profile);
+        assert!(extract_sniffable_link("https://www.douyin.com/user/MS4wLjABAAAA12345").is_none());
 
         // 绝不误报纯数字验证码、乱码 token、JSON、CDN媒体直链、不支持域名与超长文档
         assert!(extract_sniffable_link("684920").is_none());
