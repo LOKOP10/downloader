@@ -20,7 +20,7 @@ class VideoViewer extends StatefulWidget {
   final String title;
   final SitePlatform? platform;
 
-  /// 播放时的 Referer 覆盖（Pornhub 的 CDN 直链只认作品页）。
+  /// 播放时的 Referer 覆盖（部分 CDN 直链只认作品页）。
   final String referer;
 
   @override
@@ -45,6 +45,7 @@ class _VideoViewerState extends State<VideoViewer> {
         httpHeaders: AppHttp.headers(
           platform: widget.platform,
           ua: AppHttp.uaMobile,
+          url: widget.url,
           extra: widget.referer.isEmpty ? null : {'Referer': widget.referer},
         ),
       );

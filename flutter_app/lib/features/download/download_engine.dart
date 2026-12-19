@@ -35,7 +35,8 @@ class DownloadProgress {
   final int total;
   final double speed;
 
-  double get ratio => total <= 0 ? 0 : (received / total).clamp(0, 1).toDouble();
+  double get ratio =>
+      total <= 0 ? 0 : (received / total).clamp(0, 1).toDouble();
 
   String get receivedText => sizeText(received);
 
@@ -89,118 +90,139 @@ class Downloader {
     // 每段各来一次等于白等十几秒。
     final client = AppHttp.newClient();
     client.maxConnectionsPerHost = connections.clamp(1, 16) + 2;
-    final total = await _probeTotal(url, headers, client);
-    final parts = planParts(total, connections);
-
-    await target.parent.create(recursive: true);
-    final file = await target.open(mode: FileMode.write);
-    if (total > 0) await file.truncate(total);
-
-    // RandomAccessFile 的写在 Dart 里是异步的：多段并发 setPosition+write
-    // 会撞上 "An async operation is currently pending"。用 Future 链把写串行化，
-    // 网络仍是并行的（瓶颈在网络），只有落盘那一步排队。
-    var writeLock = Future<void>.value();
-    Future<void> writeAt(int position, List<int> chunk) {
-      final task = writeLock.then((_) async {
-        await file.setPosition(position);
-        await file.writeFrom(chunk);
-      });
-      writeLock = task.catchError((Object _) {});
-      return task;
-    }
-
-    var received = 0;
-    var lastBytes = 0;
-    var lastAt = DateTime.now();
-
-    // 速度用的是指数滑动平均（EMA），不是瞬时值：
-    // 网络本来就一顿一顿的，直接显示"最近 150ms 的瞬时速度"会让人以为「时快时慢」，
-    // 平滑之后曲线贴合真实趋势，界面和通知里的数字也不会乱跳。
-    var smoothSpeed = 0.0;
-
-    void report() {
-      final now = DateTime.now();
-      final ms = now.difference(lastAt).inMilliseconds;
-      if (ms >= 300) {
-        final instant = (received - lastBytes) * 1000 / ms;
-        smoothSpeed =
-            smoothSpeed <= 0 ? instant : smoothSpeed * 0.65 + instant * 0.35;
-        lastBytes = received;
-        lastAt = now;
-      }
-      onProgress(DownloadProgress(
-        received: received,
-        total: total > 0 ? total : received,
-        speed: smoothSpeed,
-      ));
-    }
-
     try {
-      if (parts <= 1) {
-        await _fetchRange(
-          url: url,
-          headers: headers,
-          writeAt: writeAt,
-          start: 0,
-          end: total > 0 ? total - 1 : null,
-          onBytes: (n) {
-            received += n;
-            report();
-          },
-          cancelToken: cancelToken,
-          client: client,
-        );
-      } else {
-        final chunk = (total / parts).ceil();
-        var offset = 0;
-        final futures = <Future<void>>[];
-        for (var i = 0; i < parts; i++) {
-          final start = offset;
-          final end = (start + chunk - 1).clamp(0, total - 1);
-          offset = end + 1;
-          if (start > end) break;
-          futures.add(_fetchRange(
-            url: url,
-            headers: headers,
-            writeAt: writeAt,
-            start: start,
-            end: end,
-            onBytes: (n) {
-              received += n;
-              report();
-            },
-            cancelToken: cancelToken,
-            client: client,
-          ));
+      final probe = await _probeTotal(url, headers, client);
+      final total = probe.total;
+      var parts = probe.supportsRanges ? planParts(total, connections) : 1;
+      await target.parent.create(recursive: true);
+
+      // 多段并发先按分段结果写；如果服务器实际忽略了 Range，重新用单连接覆盖目标文件。
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final file = await target.open(mode: FileMode.write);
+        if (total > 0) await file.truncate(total);
+        var writeLock = Future<void>.value();
+        Future<void> writeAt(int position, List<int> chunk) {
+          final task = writeLock.then((_) async {
+            await file.setPosition(position);
+            await file.writeFrom(chunk);
+          });
+          writeLock = task.catchError((Object _) {});
+          return task;
         }
-        await Future.wait(futures);
+
+        var received = 0;
+        var lastBytes = 0;
+        var lastAt = DateTime.now();
+        var smoothSpeed = 0.0;
+        void report() {
+          final now = DateTime.now();
+          final ms = now.difference(lastAt).inMilliseconds;
+          if (ms >= 300) {
+            final instant = (received - lastBytes) * 1000 / ms;
+            smoothSpeed = smoothSpeed <= 0
+                ? instant
+                : smoothSpeed * 0.65 + instant * 0.35;
+            lastBytes = received;
+            lastAt = now;
+          }
+          onProgress(
+            DownloadProgress(
+              received: received,
+              total: total > 0 ? total : received,
+              speed: smoothSpeed,
+            ),
+          );
+        }
+
+        try {
+          if (parts <= 1) {
+            await _fetchRange(
+              url: url,
+              headers: headers,
+              writeAt: writeAt,
+              start: 0,
+              end: total > 0 ? total - 1 : null,
+              expectedTotal: total > 0 ? total : null,
+              allowFullResponse: true,
+              onBytes: (n) {
+                received += n;
+                report();
+              },
+              cancelToken: cancelToken,
+              client: client,
+            );
+          } else {
+            final chunk = (total / parts).ceil();
+            var offset = 0;
+            final futures = <Future<void>>[];
+            for (var i = 0; i < parts; i++) {
+              final start = offset;
+              final end = (start + chunk - 1).clamp(0, total - 1);
+              offset = end + 1;
+              if (start > end) break;
+              futures.add(
+                _fetchRange(
+                  url: url,
+                  headers: headers,
+                  writeAt: writeAt,
+                  start: start,
+                  end: end,
+                  expectedTotal: total,
+                  allowFullResponse: false,
+                  onBytes: (n) {
+                    received += n;
+                    report();
+                  },
+                  cancelToken: cancelToken,
+                  client: client,
+                ),
+              );
+            }
+            try {
+              await Future.wait(futures);
+            } on _RangeUnsupported {
+              if (attempt == 1) rethrow;
+              parts = 1;
+              continue;
+            }
+          }
+          report();
+          return;
+        } finally {
+          await file.close();
+        }
       }
-      report();
     } finally {
-      await file.close();
       // 连接池交给 HttpClient 回收；这里只释放资源（重试/后续请求已在同一个池里）
       client.close();
     }
   }
 
-  Future<int> _probeTotal(
-      String url, Map<String, String>? headers, HttpClient client) async {
-    try {
-      final req = await client.getUrl(Uri.parse(url));
-      (headers ?? AppHttp.headers()).forEach(req.headers.set);
-      req.headers.set('Range', 'bytes=0-0');
-      final resp = await req.close();
-      await resp.drain<void>();
-      if (resp.statusCode == 206) {
-        final range = resp.headers.value('content-range') ?? '';
-        final m = RegExp(r'/(\d+)$').firstMatch(range);
-        if (m != null) return int.tryParse(m.group(1)!) ?? 0;
+  Future<_ProbeResult> _probeTotal(
+    String url,
+    Map<String, String>? headers,
+    HttpClient client,
+  ) async {
+    final req = await client.getUrl(Uri.parse(url));
+    (headers ?? AppHttp.headers()).forEach(req.headers.set);
+    req.headers.set('Range', 'bytes=0-0');
+    final resp = await req.close();
+    await resp.drain<void>();
+    if (resp.statusCode == 206) {
+      final range = _parseContentRange(resp.headers.value('content-range'));
+      if (range != null && range.total > 0) {
+        return _ProbeResult(range.total, true);
       }
-      final len = resp.contentLength;
-      return len > 0 ? len : 0;
-    } catch (_) {
-      return 0;
+      return const _ProbeResult(0, false);
     }
+    if (resp.statusCode >= 400) {
+      throw HttpException(
+        '下载探测失败 HTTP ${resp.statusCode}',
+        uri: Uri.parse(url),
+      );
+    }
+    final len = resp.contentLength;
+    return _ProbeResult(len > 0 ? len : 0, false);
   }
 
   Future<void> _fetchRange({
@@ -209,6 +231,8 @@ class Downloader {
     required Future<void> Function(int position, List<int> chunk) writeAt,
     required int start,
     required int? end,
+    required int? expectedTotal,
+    required bool allowFullResponse,
     required void Function(int) onBytes,
     CancelToken? cancelToken,
     required HttpClient client,
@@ -222,12 +246,96 @@ class Downloader {
     if (resp.statusCode >= 400) {
       throw HttpException('下载失败 HTTP ${resp.statusCode}');
     }
+    int? expectedLength;
+    if (resp.statusCode == 206) {
+      final range = _parseContentRange(resp.headers.value('content-range'));
+      if (range == null ||
+          range.start != start ||
+          (end != null && range.end != end) ||
+          (expectedTotal != null && range.total != expectedTotal)) {
+        throw HttpException('服务器返回了无效的 Content-Range', uri: Uri.parse(url));
+      }
+      expectedLength = range.end - range.start + 1;
+    } else if (resp.statusCode == 200) {
+      if (!allowFullResponse || start != 0) {
+        throw const _RangeUnsupported();
+      }
+      if (expectedTotal != null) {
+        if (resp.contentLength >= 0 && resp.contentLength != expectedTotal) {
+          throw HttpException('响应长度与探测总长度不一致', uri: Uri.parse(url));
+        }
+        expectedLength = expectedTotal;
+      } else if (resp.contentLength >= 0) {
+        expectedLength = resp.contentLength;
+      }
+    } else {
+      throw HttpException(
+        '下载返回了意外的 HTTP ${resp.statusCode}',
+        uri: Uri.parse(url),
+      );
+    }
+    if (expectedLength != null &&
+        resp.contentLength >= 0 &&
+        resp.contentLength != expectedLength) {
+      throw HttpException('响应长度与请求区间不一致', uri: Uri.parse(url));
+    }
     var position = start;
+    var receivedInRange = 0;
     await for (final chunk in resp) {
       cancelToken?.throwIfCancelled();
+      if (end != null && position + chunk.length > end + 1) {
+        throw HttpException('服务器返回内容超出请求区间', uri: Uri.parse(url));
+      }
       await writeAt(position, chunk);
       position += chunk.length;
+      receivedInRange += chunk.length;
       onBytes(chunk.length);
     }
+    if (expectedLength != null && receivedInRange != expectedLength) {
+      throw HttpException(
+        '下载内容提前结束（$receivedInRange/$expectedLength）',
+        uri: Uri.parse(url),
+      );
+    }
+    if (expectedLength == null &&
+        resp.contentLength >= 0 &&
+        receivedInRange != resp.contentLength) {
+      throw HttpException('下载内容长度不完整', uri: Uri.parse(url));
+    }
   }
+}
+
+class _ProbeResult {
+  const _ProbeResult(this.total, this.supportsRanges);
+
+  final int total;
+  final bool supportsRanges;
+}
+
+class _RangeUnsupported implements Exception {
+  const _RangeUnsupported();
+}
+
+class _ContentRange {
+  const _ContentRange(this.start, this.end, this.total);
+
+  final int start;
+  final int end;
+  final int total;
+}
+
+_ContentRange? _parseContentRange(String? value) {
+  if (value == null) return null;
+  final match = RegExp(
+    r'^\s*bytes\s+(\d+)-(\d+)/(\d+)\s*$',
+    caseSensitive: false,
+  ).firstMatch(value);
+  if (match == null) return null;
+  final start = int.tryParse(match.group(1)!);
+  final end = int.tryParse(match.group(2)!);
+  final total = int.tryParse(match.group(3)!);
+  if (start == null || end == null || total == null || end < start) {
+    return null;
+  }
+  return _ContentRange(start, end, total);
 }

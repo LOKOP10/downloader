@@ -276,7 +276,7 @@ class _HomePageState extends State<HomePage> {
       fileName: media.title,
       // B 站 DASH 档位：视频与音频分开，下载后由原生 Muxer 合并
       audioUrl: quality.audioUrl,
-      // Pornhub 这类 CDN 只认作品页做 Referer，解析器会带下来
+      // 部分 CDN 只认作品页做 Referer，解析器会带下来
       referer: media.referer,
     );
     tabRequest.value = 1;

@@ -9,7 +9,7 @@ import 'package:vdl/shared/net/http.dart';
 ///
 /// 为什么必须有这一步：Dart 的 `HttpClient` 和裸 `SecureSocket` 都不读系统代理，
 /// 默认一律 DIRECT。用户开着 Clash 只设了 WiFi 代理时，App 里所有请求仍是直连，
-/// 表现为 hanime1 / Pornhub 的 TLS 握手 30 秒超时（曾真实发生）。
+/// 表现为部分站点的 TLS 握手 30 秒超时（曾真实发生）。
 /// Clash 的 VPN / TUN 全局模式不需要这里配置（TUN 在 IP 层接管）。
 abstract final class ProxyConfig {
   static const MethodChannel _channel = MethodChannel('vdl/net');

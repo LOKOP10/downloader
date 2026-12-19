@@ -65,43 +65,44 @@ abstract final class LinkDetect {
   static SitePlatform? platformOf(String url) {
     final host = _host(normalize(url));
     if (host.isEmpty) return null;
-    if (host == 'iesdouyin.com' || host.endsWith('.iesdouyin.com')) {
+    if (_hostMatches(host, 'iesdouyin.com') || _hostMatches(host, 'douyin.com')) {
       return SitePlatform.douyin;
     }
-    if (host.endsWith('douyin.com')) return SitePlatform.douyin;
     // 小红书：站内域名 + App 分享用的短链（xhslink.com / xhslink.cn）
-    if (host.endsWith('xiaohongshu.com') ||
-        host.endsWith('xhslink.com') ||
-        host.endsWith('xhslink.cn')) {
+    if (_hostMatches(host, 'xiaohongshu.com') ||
+        _hostMatches(host, 'xhslink.com') ||
+        _hostMatches(host, 'xhslink.cn')) {
       return SitePlatform.xhs;
     }
-    if (host.contains('bilibili.com') || host.contains('b23.tv')) {
+    if (_hostMatches(host, 'bilibili.com') || _hostMatches(host, 'b23.tv')) {
       return SitePlatform.bili;
     }
     // X（推特）：站内域名 + t.co 短链
-    if (host == 'x.com' ||
-        host.endsWith('.x.com') ||
-        host.contains('twitter.com') ||
-        host == 't.co' ||
-        host.endsWith('.t.co')) {
+    if (_hostMatches(host, 'x.com') ||
+        _hostMatches(host, 'twitter.com') ||
+        _hostMatches(host, 't.co')) {
       return SitePlatform.x;
     }
-    if (host.contains('pornhub.com')) return SitePlatform.pornhub;
-    if (host.contains('hanime1.me')) return SitePlatform.hanime1;
     // 禁漫：镜像域名很多，按特征词匹配（18comic*、jmcomic*、comic18*、18h.mm）
-    if (host.contains('18comic') ||
-        host.contains('jmcomic') ||
-        host.contains('comic18') ||
-        host == '18h.mm' ||
-        host.endsWith('.18h.mm')) {
+    final jmLabel = host
+        .split('.')
+        .any((label) =>
+            label.startsWith('18comic') ||
+            label.startsWith('jmcomic') ||
+            label.startsWith('comic18'));
+    if (jmLabel || _hostMatches(host, '18h.mm')) {
       return SitePlatform.jm;
     }
     return null;
   }
 
+  static bool _hostMatches(String host, String domain) =>
+      host == domain || host.endsWith('.$domain');
+
   static String _host(String url) {
     try {
-      return Uri.parse(url).host.toLowerCase();
+      final host = Uri.parse(url).host.toLowerCase();
+      return host.endsWith('.') ? host.substring(0, host.length - 1) : host;
     } catch (_) {
       return '';
     }

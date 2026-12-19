@@ -107,7 +107,7 @@ void main() {
       expect(field.controller?.text, 'https://v.douyin.com/abcXyz/');
     });
 
-    testWidgets('别的网站的链接不嗅探（只认这 8 个平台）', (tester) async {
+    testWidgets('别的网站的链接不嗅探（只认支持的平台）', (tester) async {
       // 真机反馈：剪贴板里随手复制的网页链接也会弹「已识别到链接」
       mockClipboard(tester, 'https://example.com/some/docs/page');
       String? got;
@@ -125,7 +125,7 @@ void main() {
       expect(got, isNull);
     });
 
-    testWidgets('Pornhub / hanime1 的链接能嗅探', (tester) async {
+    testWidgets('Pornhub / hanime1 的链接不再嗅探', (tester) async {
       const cases = <String, SitePlatform>{
         'https://www.pornhub.com/view_video.php?viewkey=6a46ec3e259f3':
             SitePlatform.pornhub,
@@ -140,8 +140,8 @@ void main() {
           gotPlatform = platform;
         });
         await sniffer.checkNow();
-        expect(got, entry.key, reason: entry.key);
-        expect(gotPlatform, entry.value, reason: entry.key);
+        expect(got, isNull, reason: entry.key);
+        expect(gotPlatform, isNull, reason: entry.key);
       }
     });
   });

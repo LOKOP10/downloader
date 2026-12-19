@@ -20,14 +20,13 @@ class AppHttp {
       'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1';
 
   static String refererOf(SitePlatform platform) => switch (platform) {
-        SitePlatform.douyin => 'https://www.douyin.com/',
-        SitePlatform.xhs => 'https://www.xiaohongshu.com/',
-        SitePlatform.bili => 'https://www.bilibili.com/',
-        SitePlatform.x => 'https://x.com/',
-        SitePlatform.pornhub => 'https://www.pornhub.com/',
-        SitePlatform.hanime1 => 'https://hanime1.me/',
-        SitePlatform.jm => 'https://18comic.vip/',
-      };
+    SitePlatform.douyin => 'https://www.douyin.com/',
+    SitePlatform.xhs => 'https://www.xiaohongshu.com/',
+    SitePlatform.bili => 'https://www.bilibili.com/',
+    SitePlatform.x => 'https://x.com/',
+    SitePlatform.jm => 'https://18comic.vip/',
+    _ => 'https://www.douyin.com/',
+  };
 
   /// 各站点 Cookie（登录后能拿到更完整的数据；为空按游客访问）。
   static final Map<SitePlatform, String> cookies = {};
@@ -85,6 +84,7 @@ class AppHttp {
     SitePlatform? platform,
     String? ua,
     Map<String, String>? extra,
+    String? url,
   }) {
     final h = <String, String>{
       'User-Agent': ua ?? uaDesktop,
@@ -93,7 +93,12 @@ class AppHttp {
     if (platform != null) {
       h['Referer'] = refererOf(platform);
       final cookie = cookies[platform];
-      if (cookie != null && cookie.isNotEmpty) h['Cookie'] = cookie;
+      if (cookie != null &&
+          cookie.isNotEmpty &&
+          url != null &&
+          allowsPlatformCookie(platform, url)) {
+        h['Cookie'] = cookie;
+      }
     }
     if (extra != null) h.addAll(extra);
     return h;
@@ -108,16 +113,38 @@ class AppHttp {
   }) async {
     final client = newClient();
     try {
-      final req = await client.getUrl(Uri.parse(url));
-      _merge(url, headers(platform: platform, ua: ua, extra: extra))
-          .forEach(req.headers.set);
-      final resp = await req.close().timeout(timeout);
-      _absorb(url, resp);
-      final body = await resp.transform(utf8.decoder).join();
-      if (resp.statusCode >= 400) {
-        throw HttpException('HTTP ${resp.statusCode}', uri: Uri.parse(url));
+      var current = url;
+      for (var i = 0; i < 6; i++) {
+        final uri = Uri.parse(current);
+        if (platform != null &&
+            i > 0 &&
+            !allowsPlatformCookie(platform, current)) {
+          throw HttpException('重定向到非平台域名，已停止', uri: uri);
+        }
+        final req = await client.getUrl(uri);
+        req.followRedirects = false;
+        _merge(
+          current,
+          headers(platform: platform, ua: ua, extra: extra, url: current),
+        ).forEach(req.headers.set);
+        final resp = await req.close().timeout(timeout);
+        _absorb(current, resp);
+        final location = resp.headers.value('location');
+        if (resp.statusCode >= 300 &&
+            resp.statusCode < 400 &&
+            location != null &&
+            location.isNotEmpty) {
+          await resp.drain<void>();
+          current = uri.resolve(location).toString();
+          continue;
+        }
+        final body = await resp.transform(utf8.decoder).join();
+        if (resp.statusCode >= 400) {
+          throw HttpException('HTTP ${resp.statusCode}', uri: uri);
+        }
+        return body;
       }
-      return body;
+      throw HttpException('重定向次数过多', uri: Uri.parse(url));
     } finally {
       client.close(force: true);
     }
@@ -130,8 +157,13 @@ class AppHttp {
     Map<String, String>? extra,
     Duration timeout = const Duration(seconds: 20),
   }) async {
-    final text = await getText(url,
-        platform: platform, ua: ua, extra: extra, timeout: timeout);
+    final text = await getText(
+      url,
+      platform: platform,
+      ua: ua,
+      extra: extra,
+      timeout: timeout,
+    );
     return jsonDecode(text);
   }
 
@@ -149,8 +181,10 @@ class AppHttp {
     final client = newClient(connectTimeout: const Duration(seconds: 12));
     try {
       final req = await client.getUrl(Uri.parse(url));
-      _merge(url, headers(platform: platform, ua: ua, extra: extra))
-          .forEach(req.headers.set);
+      _merge(
+        url,
+        headers(platform: platform, ua: ua, extra: extra, url: url),
+      ).forEach(req.headers.set);
       req.headers.set('Range', 'bytes=0-0');
       final resp = await req.close().timeout(timeout);
       await resp.drain<void>();
@@ -179,20 +213,78 @@ class AppHttp {
     final client = newClient();
     try {
       for (var i = 0; i < 5; i++) {
-        final req = await client.getUrl(Uri.parse(current));
+        final uri = Uri.parse(current);
+        if (platform != null && !allowsPlatformCookie(platform, current)) {
+          throw HttpException('重定向到非平台域名，已停止', uri: uri);
+        }
+        final req = await client.getUrl(uri);
         req.followRedirects = false;
-        _merge(current, headers(platform: platform, ua: ua))
-            .forEach(req.headers.set);
+        _merge(
+          current,
+          headers(platform: platform, ua: ua, url: current),
+        ).forEach(req.headers.set);
         final resp = await req.close().timeout(const Duration(seconds: 15));
         _absorb(current, resp);
         await resp.drain<void>();
         final location = resp.headers.value('location');
         if (location == null || location.isEmpty) return current;
-        current = Uri.parse(current).resolve(location).toString();
+        current = uri.resolve(location).toString();
       }
       return current;
     } finally {
       client.close(force: true);
+    }
+  }
+
+  static bool _hostMatches(String host, String domain) =>
+      host == domain || host.endsWith('.$domain');
+
+  /// 是否允许把该站点的显式 Cookie 发给这个 URL。
+  ///
+  /// 只允许平台自有网页/短链域名；跨站重定向到其他域名时必须停止，
+  /// 不能把登录态发给攻击者控制的主机。
+  static bool allowsPlatformCookie(SitePlatform platform, String url) {
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'http' && uri.scheme != 'https') {
+      return false;
+    }
+    final host = uri.host.toLowerCase();
+    if (host.isEmpty) return false;
+    switch (platform) {
+      case SitePlatform.douyin:
+        return _hostMatches(host, 'douyin.com') ||
+            _hostMatches(host, 'iesdouyin.com') ||
+            _hostMatches(host, 'douyinvod.com') ||
+            _hostMatches(host, 'douyinpic.com');
+      case SitePlatform.xhs:
+        return _hostMatches(host, 'xiaohongshu.com') ||
+            _hostMatches(host, 'xhslink.com') ||
+            _hostMatches(host, 'xhslink.cn') ||
+            _hostMatches(host, 'xhscdn.com');
+      case SitePlatform.bili:
+        return _hostMatches(host, 'bilibili.com') ||
+            _hostMatches(host, 'b23.tv') ||
+            _hostMatches(host, 'bili2233.cn') ||
+            _hostMatches(host, 'bilivideo.com') ||
+            _hostMatches(host, 'bilivideo.cn') ||
+            _hostMatches(host, 'bilivideo.net') ||
+            _hostMatches(host, 'hdslb.com');
+      case SitePlatform.x:
+        return _hostMatches(host, 'x.com') ||
+            _hostMatches(host, 'twitter.com') ||
+            _hostMatches(host, 't.co') ||
+            _hostMatches(host, 'twimg.com');
+      case SitePlatform.jm:
+        return _hostMatches(host, '18comic.vip') ||
+            _hostMatches(host, 'cdngwc.net') ||
+            _hostMatches(host, 'cdnhjk.net') ||
+            _hostMatches(host, 'cdngwc.club') ||
+            _hostMatches(host, 'cdngwc.cc') ||
+            _hostMatches(host, 'jmapiproxy1.cc') ||
+            _hostMatches(host, 'jmapiproxy2.cc') ||
+            _hostMatches(host, 'jmapinodeudzn.net');
+      default:
+        return false;
     }
   }
 }

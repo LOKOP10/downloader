@@ -15,7 +15,8 @@ class JmClient {
   static const _secretTemplate = '18comicAPPContent';
   static const _appVersion = '2.1.7';
 
-  static const uaApp = 'Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) '
+  static const uaApp =
+      'Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 '
       'Chrome/91.0.4472.114 Safari/537.36';
 
@@ -68,37 +69,44 @@ class JmClient {
   /// 为什么值得花这一两秒：禁漫各镜像延迟能差 2~3 倍，一本百页的图是逐张下的，
   /// 选错镜像等于每页都多等一次 RTT。
   Future<void> probeImageDomains(String chapterId, String filename) async {
-    final todo =
-        imageDomains.where((d) => !_imageLatency.containsKey(d)).toList();
+    final todo = imageDomains
+        .where((d) => !_imageLatency.containsKey(d))
+        .toList();
     if (todo.isEmpty) return;
-    await Future.wait(todo.map((domain) async {
-      final client = _newClient();
-      final sw = Stopwatch()..start();
-      try {
-        final request = await client
-            .getUrl(Uri.parse(imageUrl(chapterId, filename, domain)));
-        request.headers.set('user-agent', uaApp);
-        request.headers.set('referer', 'https://' + liveDomain + '/');
-        request.headers.set('Range', 'bytes=0-0');
-        final response =
-            await request.close().timeout(const Duration(seconds: 8));
-        await response.drain<void>();
-        if (response.statusCode == 200 || response.statusCode == 206) {
-          _imageLatency[domain] = sw.elapsedMilliseconds;
+    await Future.wait(
+      todo.map((domain) async {
+        final client = _newClient();
+        final sw = Stopwatch()..start();
+        try {
+          final request = await client.getUrl(
+            Uri.parse(imageUrl(chapterId, filename, domain)),
+          );
+          request.headers.set('user-agent', uaApp);
+          request.headers.set('referer', 'https://' + liveDomain + '/');
+          request.headers.set('Range', 'bytes=0-0');
+          final response = await request.close().timeout(
+            const Duration(seconds: 8),
+          );
+          await response.drain<void>();
+          if (response.statusCode == 200 || response.statusCode == 206) {
+            _imageLatency[domain] = sw.elapsedMilliseconds;
+          }
+        } catch (_) {
+          // 测不通就不记 —— 排序时自然排到后面
+        } finally {
+          client.close(force: true);
         }
-      } catch (_) {
-        // 测不通就不记 —— 排序时自然排到后面
-      } finally {
-        client.close(force: true);
-      }
-    }));
+      }),
+    );
   }
 
   String get liveDomain => _liveDomain.isEmpty ? apiDomains.first : _liveDomain;
 
   bool isJmHost(String host) {
     final lower = host.toLowerCase();
-    return _allowedSuffixes.any((suffix) => lower.endsWith(suffix));
+    return _allowedSuffixes.any(
+      (suffix) => lower == suffix || lower.endsWith('.$suffix'),
+    );
   }
 
   static String _md5Hex(String text) {
@@ -112,7 +120,9 @@ class JmClient {
 
   static String decryptBody(String base64Text, int timestamp, String secret) {
     final raw = base64Decode(base64Text);
-    final key = Uint8List.fromList(utf8.encode(_md5Hex(timestamp.toString() + secret)));
+    final key = Uint8List.fromList(
+      utf8.encode(_md5Hex(timestamp.toString() + secret)),
+    );
     final cipher = ECBBlockCipher(AESEngine())..init(false, KeyParameter(key));
     final out = Uint8List(raw.length);
     for (var offset = 0; offset + 16 <= raw.length; offset += 16) {
@@ -127,9 +137,7 @@ class JmClient {
   }
 
   HttpClient _newClient() {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
-    client.badCertificateCallback = (cert, host, port) => isJmHost(host);
-    return client;
+    return HttpClient()..connectionTimeout = const Duration(seconds: 15);
   }
 
   Map<String, String> _signedHeaders(String secret) {
@@ -149,9 +157,7 @@ class JmClient {
   }) async {
     final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final headers = _signedHeaders(secret);
-    final order = <String>[
-      if (_liveDomain.isNotEmpty) _liveDomain,
-    ];
+    final order = <String>[if (_liveDomain.isNotEmpty) _liveDomain];
     for (final domain in apiDomains) {
       if (domain != _liveDomain) order.add(domain);
     }
@@ -160,12 +166,15 @@ class JmClient {
       final query = params.entries
           .map((e) => e.key + '=' + Uri.encodeQueryComponent(e.value))
           .join('&');
-      final url = 'https://' + domain + path + (query.isEmpty ? '' : '?' + query);
+      final url =
+          'https://' + domain + path + (query.isEmpty ? '' : '?' + query);
       final client = _newClient();
       try {
         final request = await client.getUrl(Uri.parse(url));
         headers.forEach(request.headers.set);
-        final response = await request.close().timeout(const Duration(seconds: 20));
+        final response = await request.close().timeout(
+          const Duration(seconds: 20),
+        );
         final body = await response.transform(utf8.decoder).join();
         if (response.statusCode != 200) {
           lastError = 'HTTP ' + response.statusCode.toString();
@@ -216,11 +225,13 @@ class JmClient {
         if (raw is! Map) continue;
         final id = (raw['id'] ?? '').toString();
         if (id.isEmpty) continue;
-        chapters.add(JmChapter(
-          id: id,
-          name: (raw['name'] ?? '').toString(),
-          sort: _asInt(raw['sort']),
-        ));
+        chapters.add(
+          JmChapter(
+            id: id,
+            name: (raw['name'] ?? '').toString(),
+            sort: _asInt(raw['sort']),
+          ),
+        );
       }
     }
     if (chapters.isEmpty) {
@@ -265,14 +276,18 @@ class JmClient {
       final client = _newClient();
       try {
         final request = await client.getUrl(
-            Uri.parse('https://' + domain + '/media/albums/' + albumId + '.jpg'));
+          Uri.parse('https://' + domain + '/media/albums/' + albumId + '.jpg'),
+        );
         request.headers.set('user-agent', uaApp);
         request.headers.set('referer', 'https://' + domain + '/');
-        final response =
-            await request.close().timeout(const Duration(seconds: 12));
+        final response = await request.close().timeout(
+          const Duration(seconds: 12),
+        );
         if (response.statusCode != 200) {
-          AppLog.instance.add('jm-cover',
-              '封面 ' + domain + ' 返回 HTTP ' + response.statusCode.toString());
+          AppLog.instance.add(
+            'jm-cover',
+            '封面 ' + domain + ' 返回 HTTP ' + response.statusCode.toString(),
+          );
           continue;
         }
         final builder = BytesBuilder(copy: false);
@@ -284,10 +299,16 @@ class JmClient {
           AppLog.instance.add('jm-cover', '封面 ' + domain + ' 返回空内容');
           continue;
         }
-        AppLog.instance.add('jm-cover', '封面 ' + domain + ' 成功，' + bytes.length.toString() + ' 字节');
+        AppLog.instance.add(
+          'jm-cover',
+          '封面 ' + domain + ' 成功，' + bytes.length.toString() + ' 字节',
+        );
         return bytes;
       } catch (error) {
-        AppLog.instance.add('jm-cover', '封面 ' + domain + ' 失败：' + error.toString());
+        AppLog.instance.add(
+          'jm-cover',
+          '封面 ' + domain + ' 失败：' + error.toString(),
+        );
       } finally {
         client.close(force: true);
       }
@@ -343,11 +364,14 @@ class JmClient {
           : ranked[i];
       final client = _newClient();
       try {
-        final request =
-            await client.getUrl(Uri.parse(imageUrl(chapterId, filename, domain)));
+        final request = await client.getUrl(
+          Uri.parse(imageUrl(chapterId, filename, domain)),
+        );
         request.headers.set('user-agent', uaApp);
         request.headers.set('referer', 'https://' + liveDomain + '/');
-        final response = await request.close().timeout(const Duration(seconds: 30));
+        final response = await request.close().timeout(
+          const Duration(seconds: 30),
+        );
         if (response.statusCode != 200) {
           lastError = 'HTTP ' + response.statusCode.toString();
           continue;
@@ -421,7 +445,10 @@ class JmAlbum {
 /// 按实测延迟排序：测到的按毫秒升序在前，没测到的保持原顺序排在最后。
 ///
 /// 抽成顶层纯函数是为了能离线单测（真实测速要联网）。
-List<String> rankDomainsByLatency(List<String> domains, Map<String, int> latency) {
+List<String> rankDomainsByLatency(
+  List<String> domains,
+  Map<String, int> latency,
+) {
   final measured = <String>[];
   final unknown = <String>[];
   for (final domain in domains) {

@@ -1,8 +1,6 @@
 import 'package:vdl/features/parse/bili_parser.dart';
 import 'package:vdl/features/parse/douyin_parser.dart';
-import 'package:vdl/features/parse/hanime1_parser.dart';
 import 'package:vdl/features/parse/media_info.dart';
-import 'package:vdl/features/parse/pornhub_parser.dart';
 import 'package:vdl/features/parse/x_parser.dart';
 import 'package:vdl/features/parse/xhs_parser.dart';
 import 'package:vdl/shared/site.dart';
@@ -16,8 +14,6 @@ abstract final class ParserRegistry {
   static const XhsParser _xhs = XhsParser();
   static const BiliParser _bili = BiliParser();
   static const XParser _x = XParser();
-  static const PornhubParser _pornhub = PornhubParser();
-  static const Hanime1Parser _hanime1 = Hanime1Parser();
 
   /// 该站点是否已经能解析。
   static bool supports(SitePlatform platform) =>
@@ -25,8 +21,6 @@ abstract final class ParserRegistry {
       platform == SitePlatform.xhs ||
       platform == SitePlatform.bili ||
       platform == SitePlatform.x ||
-      platform == SitePlatform.pornhub ||
-      platform == SitePlatform.hanime1 ||
       platform == SitePlatform.jm;
 
   static List<SitePlatform> get readySites =>
@@ -43,9 +37,8 @@ abstract final class ParserRegistry {
       case SitePlatform.x:
         return _x.parse(url);
       case SitePlatform.pornhub:
-        return _pornhub.parse(url);
       case SitePlatform.hanime1:
-        return _hanime1.parse(url);
+        throw ParseException('该站点已停止支持');
 
       case SitePlatform.jm:
         // 禁漫产物是一本书（zip），首页会先拦下来走 JmParser + JmDownloader，

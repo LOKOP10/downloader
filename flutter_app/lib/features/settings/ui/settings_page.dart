@@ -193,19 +193,20 @@ class _SettingsPageState extends State<SettingsPage> {
           const AppSectionLabel('账号'),
           ListenableBuilder(
             listenable: AccountStore.instance,
-            builder: (context, _) => AppCardGroup(children: [
-              for (var i = 0; i < SitePlatform.values.length; i++)
-                AppListTile(
-                  title: SitePlatform.values[i].label,
-                  leadingWidget: _PlatformBadge(platform: SitePlatform.values[i]),
-                  trailingText:
-                      AccountStore.instance.loggedIn(SitePlatform.values[i])
-                          ? '已登录'
-                          : '未登录',
-                  showDivider: i < SitePlatform.values.length - 1,
-                  onTap: () => _openLogin(SitePlatform.values[i]),
-                ),
-            ]),
+            builder: (context, _) {
+              final sites = ParserRegistry.readySites;
+              return AppCardGroup(children: [
+                for (var i = 0; i < sites.length; i++)
+                  AppListTile(
+                    title: sites[i].label,
+                    leadingWidget: _PlatformBadge(platform: sites[i]),
+                    trailingText:
+                        AccountStore.instance.loggedIn(sites[i]) ? '已登录' : '未登录',
+                    showDivider: i < sites.length - 1,
+                    onTap: () => _openLogin(sites[i]),
+                  ),
+              ]);
+            },
           ),
           const SizedBox(height: AppSize.cardGap + 4),
           const AppSectionLabel('外观'),
@@ -324,7 +325,7 @@ class _SettingsPageState extends State<SettingsPage> {
             const Padding(
               padding: EdgeInsets.fromLTRB(20, 4, 20, 16),
               child: Text(
-                '单连接被限速时（如 Pornhub）调大明显更快；站点限流强或手机发热时调小更稳',
+                '单连接被限速时调大明显更快；站点限流强或手机发热时调小更稳',
                 style: TextStyle(fontSize: 11),
               ),
             ),
@@ -346,7 +347,7 @@ class _SettingsPageState extends State<SettingsPage> {
     if (manual != null) return '手动：' + manual;
     final active = ProxyConfig.active;
     if (active != null) return '跟随系统：' + active;
-    return '直连（hanime1 / Pornhub 需要能出网或配代理）';
+    return '直连（需要能访问目标站点或配置代理）';
   }
 
   /// 手动填 host:port；留空 = 跟随系统 WiFi 代理。

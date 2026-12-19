@@ -59,17 +59,21 @@ void main() {
       expect(LinkDetect.platformOf('https://www.xiaohongshu.com/explore/abc'),
           SitePlatform.xhs);
       expect(LinkDetect.platformOf('https://www.pornhub.com/view_video.php?viewkey=abc'),
-          SitePlatform.pornhub);
+          isNull);
       expect(LinkDetect.platformOf('https://hanime1.me/watch?v=408885'),
-          SitePlatform.hanime1);
+          isNull);
+      expect(LinkDetect.platformOf('https://evilxiaohongshu.com/explore/abc'), isNull);
+      expect(LinkDetect.platformOf('https://a.evilbilibili.com/video/x'), isNull);
       expect(LinkDetect.platformOf('https://example.com/a.mp4'), isNull);
     });
 
-    test('两个站点的裸域名（分享文案里常常没有协议头）', () {
+    test('已移除站点的裸域名不识别', () {
       expect(LinkDetect.platformOf('www.pornhub.com/view_video.php?viewkey=6a46ec3e259f3'),
-          SitePlatform.pornhub);
+          isNull);
       expect(LinkDetect.platformOf('hanime1.me/watch?v=408885'),
-          SitePlatform.hanime1);
+          isNull);
+      expect(LinkDetect.platformOf('www.bilibili.com/video/BV1xx411c7mD'),
+          SitePlatform.bili);
     });
   });
 

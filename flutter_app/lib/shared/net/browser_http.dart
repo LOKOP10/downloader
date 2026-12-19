@@ -53,8 +53,7 @@ class BrowserBytes {
 /// Cloudflare 站点专用的「浏览器化」HTTPS 请求。
 ///
 /// 为什么不能直接用 `dart:io` 的 `HttpClient`：
-/// hanime1.me，以及 **Pornhub 的 HLS CDN
-/// （hv-h.phncdn.com）** 都在 Cloudflare 后面，并开了「浏览器完整性检查」。
+/// 部分站点及其 HLS CDN 在 Cloudflare 后面，并开了「浏览器完整性检查」。
 /// **同样一组请求头**，用 `HttpClient` 发出去一律回 403（页面）或 410（m3u8，
 /// 实测），换成裸 TLS（`SecureSocket`）按 Chrome 的顺序手写请求行，同一个 URL、
 /// 同一台机器、同一个代理就回 200（2026-10 实测）。差别在于 `HttpClient` 会自己
@@ -72,7 +71,8 @@ class BrowserBytes {
 ///  · 每次请求都新建 TCP + TLS（约 100~200ms），分片多得靠并发摊平。
 abstract final class BrowserHttp {
   /// 与 `AppHttp.uaDesktop` 一致：CF 认这一套 UA 与头组合，换 UA 会重新被拦。
-  static const ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+  static const ua =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
   /// 进程级代理（形如 `127.0.0.1:7897`），只给桌面实测脚本用。
@@ -114,11 +114,7 @@ abstract final class BrowserHttp {
     Map<String, String>? extra,
     Duration timeout = const Duration(seconds: 60),
   }) =>
-      rawGet(url,
-          referer: referer,
-          extra: extra,
-          cors: true,
-          timeout: timeout);
+      rawGet(url, referer: referer, extra: extra, cors: true, timeout: timeout);
 
   /// 真正干活的那一层：建连 → 发请求 → 收响应（二进制）。
   static Future<BrowserBytes> rawGet(
@@ -143,20 +139,22 @@ abstract final class BrowserHttp {
     final proxyHost = proxy;
     if (proxyHost != null && proxyHost.isNotEmpty) {
       final p = Uri.parse(
-          proxyHost.contains('://') ? proxyHost : 'http://$proxyHost');
+        proxyHost.contains('://') ? proxyHost : 'http://$proxyHost',
+      );
       socket = await Socket.connect(p.host, p.port, timeout: left());
       // 先跟代理握手指令，隧道建立后再在它上面做 TLS
-      socket.write('CONNECT ${uri.host}:$port HTTP/1.1\r\n'
-          'Host: ${uri.host}:$port\r\n'
-          '\r\n');
+      socket.write(
+        'CONNECT ${uri.host}:$port HTTP/1.1\r\n'
+        'Host: ${uri.host}:$port\r\n'
+        '\r\n',
+      );
       final tunnel = _StreamReader(socket);
       final tunnelHead = await tunnel.readHead(left());
       if (tunnelHead == null ||
           !(tunnelHead.startsWith('HTTP/1.1 2') ||
               tunnelHead.startsWith('HTTP/1.0 2'))) {
         socket.destroy();
-        throw HttpException('代理隧道建立失败（${tunnelHead ?? '无响应'}）',
-            uri: uri);
+        throw HttpException('代理隧道建立失败（${tunnelHead ?? '无响应'}）', uri: uri);
       }
     } else {
       socket = await Socket.connect(uri.host, port, timeout: left());
@@ -207,13 +205,15 @@ abstract final class BrowserHttp {
     final accept = cors
         ? 'application/json, text/plain, */*'
         : 'text/html,application/xhtml+xml,application/xml;q=0.9,'
-            'image/avif,image/webp,*/*;q=0.8';
+              'image/avif,image/webp,*/*;q=0.8';
     final sb = StringBuffer()
       ..write('GET $target HTTP/1.1\r\n')
       ..write('Host: ${uri.host}\r\n')
       ..write('Connection: keep-alive\r\n')
-      ..write('sec-ch-ua: "Chromium";v="124", "Google Chrome";v="124", '
-          '"Not-A.Brand";v="99"\r\n')
+      ..write(
+        'sec-ch-ua: "Chromium";v="124", "Google Chrome";v="124", '
+        '"Not-A.Brand";v="99"\r\n',
+      )
       ..write('sec-ch-ua-mobile: ?0\r\n')
       ..write('sec-ch-ua-platform: "Windows"\r\n');
     if (!cors) sb.write('Upgrade-Insecure-Requests: 1\r\n');
@@ -285,8 +285,7 @@ abstract final class BrowserHttp {
 
 /// 从 socket 上按需取字节：先攒够响应头，再按 Content-Length / chunked 取正文。
 class _StreamReader {
-  _StreamReader(Socket socket)
-      : _iterator = StreamIterator<List<int>>(socket);
+  _StreamReader(Socket socket) : _iterator = StreamIterator<List<int>>(socket);
 
   final StreamIterator<List<int>> _iterator;
   final List<int> _buffer = <int>[];
@@ -349,7 +348,9 @@ class _StreamReader {
     if (length != null && length >= 0) {
       final out = <int>[];
       while (out.length < length) {
-        if (buffered == 0 && !await _fill(timeout)) break;
+        if (buffered == 0 && !await _fill(timeout)) {
+          throw const HttpException('响应正文提前结束');
+        }
         out.addAll(_take(length - out.length));
       }
       return out;
@@ -370,26 +371,38 @@ class _StreamReader {
       // 1) 读 chunk 大小行
       var lineEnd = _indexOfCrlf();
       while (lineEnd < 0) {
-        if (!await _fill(timeout)) return out;
+        if (!await _fill(timeout)) {
+          throw const HttpException('chunked 响应提前结束');
+        }
         lineEnd = _indexOfCrlf();
       }
       final line = latin1.decode(_take(lineEnd + 2));
       final token = line.substring(0, line.indexOf('\r')).split(';').first;
-      final size = int.tryParse(token.trim(), radix: 16) ?? 0;
+      final size = int.tryParse(token.trim(), radix: 16);
+      if (size == null || size < 0) {
+        throw const HttpException('chunked 响应块长度无效');
+      }
       if (size == 0) {
         // 结尾块之后可能还有 trailer，正文已经拿齐，直接收工
         return out;
       }
       // 2) 读 size 字节
       while (buffered < size) {
-        if (!await _fill(timeout)) return out;
+        if (!await _fill(timeout)) {
+          throw const HttpException('chunked 响应正文提前结束');
+        }
       }
       out.addAll(_take(size));
       // 3) 吃掉块尾的 CRLF
       while (buffered < 2) {
-        if (!await _fill(timeout)) return out;
+        if (!await _fill(timeout)) {
+          throw const HttpException('chunked 响应块分隔符缺失');
+        }
       }
-      _take(2);
+      final crlf = _take(2);
+      if (crlf.length != 2 || crlf[0] != 13 || crlf[1] != 10) {
+        throw const HttpException('chunked 响应块分隔符无效');
+      }
     }
   }
 

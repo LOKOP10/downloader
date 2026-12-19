@@ -49,9 +49,8 @@ class MediaInfo {
 
   /// 下载与预览时要带的 Referer。
   ///
-  /// 多数站点补站根就行（`AppHttp.refererOf`），但 Pornhub 的 CDN 直链
-  /// **必须带视频页**做 Referer，否则一律 404，所以由解析器显式给出作品页地址。
-  /// 为空时回落到站点根域。
+  /// 多数站点补站根就行（`AppHttp.refererOf`），但部分 CDN 直链必须带
+  /// 视频页做 Referer，所以由解析器显式给出作品页地址；为空时回落到站点根域。
   final String referer;
 
   bool get isImageAlbum => images.isNotEmpty;

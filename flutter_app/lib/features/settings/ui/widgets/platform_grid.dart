@@ -5,7 +5,7 @@ import 'package:vdl/design/widgets/platform_style.dart';
 import 'package:vdl/features/parse/parser_registry.dart';
 import 'package:vdl/shared/site.dart';
 
-/// 平台宫格：列出全部站点，已支持解析的右上角带绿点。
+/// 平台宫格：列出支持的站点。
 ///
 /// 放在设置页底部（首页只留输入与结果，避免一进来就被九宫格占满）。
 class PlatformGrid extends StatelessWidget {
@@ -24,7 +24,7 @@ class PlatformGrid extends StatelessWidget {
         mainAxisSpacing: 14,
         childAspectRatio: 0.9,
         children: [
-          for (final p in SitePlatform.values)
+          for (final p in ParserRegistry.readySites)
             _PlatformCell(
               platform: p,
               ready: ParserRegistry.supports(p),

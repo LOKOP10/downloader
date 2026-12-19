@@ -42,8 +42,8 @@ class DownloadJob {
 
   /// 下载时的 Referer 覆盖。
   ///
-  /// Pornhub 的 CDN 直链只认「视频页」作 Referer（站点根域一律 404），
-  /// 所以由解析器把作品页地址随 MediaInfo 带下来，这里原样写进请求头。
+  /// 部分站点的 CDN 直链只认作品页作 Referer，由解析器随 MediaInfo 带下来，
+  /// 这里原样写进请求头。
   final String? referer;
 
   bool get needsMerge => audioUrl != null && audioUrl!.isNotEmpty;
@@ -82,7 +82,8 @@ class TaskStore extends ChangeNotifier {
     if (_settingsLoaded) return;
     _settingsLoaded = true;
     connections = DownloadSettings.clampConnections(
-        await DownloadSettings.loadConnections());
+      await DownloadSettings.loadConnections(),
+    );
   }
 
   // ---------------- 后台保活 ----------------
@@ -92,7 +93,9 @@ class TaskStore extends ChangeNotifier {
 
   /// 正在跑或排队中的任务数。
   int get activeCount => jobs
-      .where((j) => j.status == TaskStatus.running || j.status == TaskStatus.waiting)
+      .where(
+        (j) => j.status == TaskStatus.running || j.status == TaskStatus.waiting,
+      )
       .length;
 
   /// 任务状态一变就同步前台服务。
@@ -129,7 +132,8 @@ class TaskStore extends ChangeNotifier {
     var speed = 0.0;
     var unknown = false;
     for (final job in jobs) {
-      if (job.status != TaskStatus.running && job.status != TaskStatus.waiting) {
+      if (job.status != TaskStatus.running &&
+          job.status != TaskStatus.waiting) {
         continue;
       }
       final progress = job.progress;
@@ -222,7 +226,11 @@ class TaskStore extends ChangeNotifier {
   }
 
   /// 外部任务上报进度（单位由调用方决定，任务页按页数显示）。
-  void reportExternal(DownloadJob job, {required int done, required int total}) {
+  void reportExternal(
+    DownloadJob job, {
+    required int done,
+    required int total,
+  }) {
     job.progress = DownloadProgress(received: done, total: total, speed: 0);
     notifyListeners();
   }
@@ -249,6 +257,7 @@ class TaskStore extends ChangeNotifier {
     required String title,
     SitePlatform? platform,
     String? fileName,
+    String? fallbackExt,
     String? audioUrl,
     String? referer,
   }) async {
@@ -265,6 +274,7 @@ class TaskStore extends ChangeNotifier {
       url: url,
       platform: platform,
       fileName: name,
+      fallbackExt: fallbackExt ?? '.mp4',
       audioUrl: audioUrl,
       referer: referer,
     );
@@ -274,7 +284,7 @@ class TaskStore extends ChangeNotifier {
 
     // 不 await：下载在后台跑，进度靠 notifyListeners 推给界面
     _run(job).catchError((Object error, StackTrace stack) {
-      debugPrint('下载任务异常：§error');
+      debugPrint('下载任务异常：$error');
     });
     return job;
   }
@@ -289,12 +299,15 @@ class TaskStore extends ChangeNotifier {
       final ext = extensionFor(job.url, fallback: job.fallbackExt);
       final target = File('$dir${Platform.pathSeparator}${job.fileName}$ext');
       job.savePath = target.path;
-      final headers =
-          AppHttp.headers(platform: job.platform, ua: _uaFor(job.platform));
+      final headers = AppHttp.headers(
+        platform: job.platform,
+        ua: _uaFor(job.platform),
+        url: job.url,
+      );
       final referer = job.referer;
       if (referer != null && referer.isNotEmpty) headers['Referer'] = referer;
       if (isHlsUrl(job.url)) {
-        // HLS（Pornhub 这类只给 m3u8 的站）：逐片下载后按序拼接成 TS 流
+        // HLS 站点：逐片下载后按序拼接成 TS 流
         await const HlsDownloader().download(
           url: job.url,
           target: target,
@@ -338,6 +351,13 @@ class TaskStore extends ChangeNotifier {
     } catch (error) {
       job.status = TaskStatus.failed;
       job.error = error.toString();
+      final path = job.savePath;
+      if (path != null) {
+        try {
+          final f = File(path);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
     }
     notifyListeners();
   }
@@ -352,8 +372,7 @@ class TaskStore extends ChangeNotifier {
     Map<String, String> headers,
   ) async {
     final sep = Platform.pathSeparator;
-    final tmpRoot =
-        Directory(Directory.systemTemp.path + sep + '_vdl_mux');
+    final tmpRoot = Directory(Directory.systemTemp.path + sep + '_vdl_mux');
     await tmpRoot.create(recursive: true);
     final stamp = DateTime.now().microsecondsSinceEpoch.toString();
     final videoTmp = File(tmpRoot.path + sep + 'v_' + stamp + '.m4s');
@@ -433,6 +452,7 @@ class TaskStore extends ChangeNotifier {
       }
     }
   }
+
   /// 图集：把选中的若干张图各自入队，**直接平铺在下载目录**，
   /// 文件名「标题_001」「标题_002」…（不再为每个作品新建一层文件夹）。
   Future<int> startGallery({
@@ -449,13 +469,18 @@ class TaskStore extends ChangeNotifier {
       if (index < 0 || index >= urls.length) continue;
       final url = urls[index];
       final name = galleryFileName(base, index);
-      if (jobs.any((j) =>
-          j.url == url && (j.status == TaskStatus.running ||
-              j.status == TaskStatus.waiting))) {
+      if (jobs.any(
+        (j) =>
+            j.url == url &&
+            (j.status == TaskStatus.running || j.status == TaskStatus.waiting),
+      )) {
         continue;
       }
       final job = DownloadJob(
-        id: DateTime.now().microsecondsSinceEpoch.toString() + '-' + index.toString(),
+        id:
+            DateTime.now().microsecondsSinceEpoch.toString() +
+            '-' +
+            index.toString(),
         title: '$base · 第 ${index + 1} 张',
         url: url,
         platform: platform,
@@ -468,8 +493,10 @@ class TaskStore extends ChangeNotifier {
       queued++;
       // 串行排队：6 张图各开 4 连接同时打 CDN，真机上常见「只落了一张，
       // 其余 429/断流」，所以图集一张一张下。
-      _galleryChain = _galleryChain.then((_) => _run(job)).catchError(
-            (Object error, StackTrace stack) {
+      _galleryChain = _galleryChain.then((_) => _run(job)).catchError((
+        Object error,
+        StackTrace stack,
+      ) {
         debugPrint('图集下载异常：$error');
       });
     }
@@ -491,8 +518,10 @@ class TaskStore extends ChangeNotifier {
   }
 
   void retry(String id) {
-    final job = jobs.firstWhere((j) => j.id == id,
-        orElse: () => DownloadJob(id: '', title: '', url: '', fileName: ''));
+    final job = jobs.firstWhere(
+      (j) => j.id == id,
+      orElse: () => DownloadJob(id: '', title: '', url: '', fileName: ''),
+    );
     if (job.id.isEmpty) return;
     // 外部托管任务没法「重试」，重下请回首页再点一次
     if (job.external) return;
@@ -502,6 +531,8 @@ class TaskStore extends ChangeNotifier {
       title: job.title,
       platform: job.platform,
       fileName: job.fileName,
+      fallbackExt: job.fallbackExt,
+      audioUrl: job.audioUrl,
       referer: job.referer,
     );
   }
@@ -534,18 +565,15 @@ class TaskStore extends ChangeNotifier {
   /// 下载用的 User-Agent。
   ///
   /// · B 站：DASH 的 .m4s 只认桌面 UA，安卓 UA 直接 403（实测），所以整站走桌面 UA；
-  /// · Pornhub / hanime1：解析阶段就是用桌面 UA 拿到的直链，
-  ///   下载与探针保持同一个 UA，免得 CDN 按 UA 判来源再回 403。
   static String _uaFor(SitePlatform? platform) {
     switch (platform) {
       case SitePlatform.bili:
-      case SitePlatform.pornhub:
-      case SitePlatform.hanime1:
         return AppHttp.uaDesktop;
       default:
         return AppHttp.uaMobile;
     }
   }
+
   /// 从地址判断落盘扩展名。
   ///
   /// 小红书图片走 CDN 时**路径里没有扩展名**，格式只写在尾巴上
@@ -564,8 +592,8 @@ class TaskStore extends ChangeNotifier {
     }
     // 2) CDN 把格式写在路径尾巴里（取最后一个提示，最贴近文件体）
     final hints = RegExp(
-            r'(?:[!._-])(jpe?g|png|webp|gif|heic|avif|mp4|mov)(?=[!._-]|$)')
-        .allMatches(path);
+      r'(?:[!._-])(jpe?g|png|webp|gif|heic|avif|mp4|mov)(?=[!._-]|$)',
+    ).allMatches(path);
     if (hints.isNotEmpty) {
       final ext = hints.last.group(1)!;
       return ext == 'jpeg' ? '.jpg' : '.${ext}';
@@ -580,8 +608,20 @@ class TaskStore extends ChangeNotifier {
       (Uri.tryParse(url)?.path.toLowerCase() ?? '').endsWith('.m3u8');
 
   static const _knownExts = {
-    'mp4', 'mkv', 'webm', 'mov', 'm4v', 'flv', 'ts',
-    'jpg', 'jpeg', 'png', 'webp', 'gif', 'heic', 'avif',
+    'mp4',
+    'mkv',
+    'webm',
+    'mov',
+    'm4v',
+    'flv',
+    'ts',
+    'jpg',
+    'jpeg',
+    'png',
+    'webp',
+    'gif',
+    'heic',
+    'avif',
   };
 }
 

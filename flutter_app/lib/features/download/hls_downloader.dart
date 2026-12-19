@@ -5,13 +5,11 @@ import 'package:vdl/shared/net/browser_http.dart';
 
 /// HLS（m3u8）下载：把分片按顺序抓下来、顺序拼进同一个文件。
 ///
-/// 为什么需要它：Pornhub 从 2026-10 起不再给 mp4 直链 —— 播放页
-/// `mediaDefinitions` 里那 4 档全是 HLS，`/video/get_media` 端点也退化成
-/// 回整页 HTML。桌面端同一时刻同样拿不到 mp4（已对照验证），所以只能走 HLS。
+/// 为什么需要它：部分站点只提供 m3u8 播放列表，无法从页面取得 mp4 直链，
+/// 因此需要按播放列表逐片下载并拼接。
 ///
-/// 为什么不用 `AppHttp` / `HttpClient`：分片所在的 `hv-h.phncdn.com` 也在
-/// Cloudflare 后面，`HttpClient` 取 m3u8 直接回 **410**（body 只有 1 字节），
-/// 换成 `BrowserHttp`（裸 TLS + Chrome 头序）同一个 URL 就回 200（2026-10 实测）。
+/// 为什么不用 `AppHttp` / `HttpClient`：部分 CDN 在 Cloudflare 后面，
+/// `HttpClient` 可能被拒绝，`BrowserHttp`（裸 TLS + Chrome 头序）兼容性更好，
 /// 所以整条 HLS 链路都走 [BrowserHttp]。
 ///
 /// 产物是**拼好的 TS 流**（.ts）：分片本身就是 MPEG-TS，直接首尾相接就是一个
@@ -20,7 +18,7 @@ import 'package:vdl/shared/net/browser_http.dart';
 ///
 /// 已知边界：
 ///  · 只支持明文分片；遇到 `#EXT-X-KEY` 直接报错，不静默产出花屏文件；
-///  · 分片带时效签名（Pornhub 是 1~2 小时），过期要重新解析；
+///  · 分片可能带时效签名，过期要重新解析；
 ///  · 进度按「码率 × 总时长」估算总字节，最后一片后校正到实际字节。
 class HlsDownloader {
   const HlsDownloader();
@@ -54,6 +52,7 @@ class HlsDownloader {
 
     await target.parent.create(recursive: true);
     final file = await target.open(mode: FileMode.write);
+    var completed = false;
     try {
       final estimated = playlist.estimatedBytes;
       var received = 0;
@@ -69,11 +68,13 @@ class HlsDownloader {
           lastBytes = received;
           lastAt = now;
         }
-        onProgress(DownloadProgress(
-          received: received,
-          total: estimated > 0 ? estimated : received,
-          speed: speed,
-        ));
+        onProgress(
+          DownloadProgress(
+            received: received,
+            total: estimated > 0 ? estimated : received,
+            speed: speed,
+          ),
+        );
       }
 
       // 分片地址先全部展开（相对路径按 playlist 的地址解析）
@@ -86,8 +87,9 @@ class HlsDownloader {
       final pending = <int, Future<List<int>>>{};
       var next = 0;
       for (var index = 0; index < urls.length; index++) {
+        cancelToken?.throwIfCancelled();
         while (pending.length < _concurrency && next < urls.length) {
-          pending[next] = _fetchBytes(urls[next], referer, extra);
+          pending[next] = _fetchBytes(urls[next], referer, extra, cancelToken);
           next++;
         }
         final bytes = await pending.remove(index)!;
@@ -96,13 +98,17 @@ class HlsDownloader {
         received += bytes.length;
         report();
       }
-      onProgress(DownloadProgress(
-        received: received,
-        total: received,
-        speed: 0,
-      ));
+      onProgress(
+        DownloadProgress(received: received, total: received, speed: 0),
+      );
+      completed = true;
     } finally {
       await file.close();
+      if (!completed) {
+        try {
+          if (await target.exists()) await target.delete();
+        } catch (_) {}
+      }
     }
   }
 
@@ -114,6 +120,7 @@ class HlsDownloader {
   ) async {
     cancelToken?.throwIfCancelled();
     final text = await _fetchText(url, referer, extra);
+    cancelToken?.throwIfCancelled();
     if (_isMaster(text)) {
       final variants = _parseVariants(text, url);
       if (variants.isEmpty) {
@@ -121,6 +128,7 @@ class HlsDownloader {
       }
       final best = variants.reduce((a, b) => b.bandwidth > a.bandwidth ? b : a);
       final media = await _fetchText(best.url, referer, extra);
+      cancelToken?.throwIfCancelled();
       return _parseMedia(media, best.url, bandwidth: best.bandwidth);
     }
     return _parseMedia(text, url);
@@ -139,8 +147,10 @@ class HlsDownloader {
       timeout: const Duration(seconds: 30),
     );
     if (!res.ok) {
-      throw HttpException('取 m3u8 失败 HTTP ${res.statusCode}',
-          uri: Uri.parse(url));
+      throw HttpException(
+        '取 m3u8 失败 HTTP ${res.statusCode}',
+        uri: Uri.parse(url),
+      );
     }
     return res.body;
   }
@@ -149,7 +159,9 @@ class HlsDownloader {
     String url,
     String referer,
     Map<String, String> extra,
+    CancelToken? cancelToken,
   ) async {
+    cancelToken?.throwIfCancelled();
     final res = await BrowserHttp.getBytes(
       url,
       referer: referer,
@@ -157,13 +169,34 @@ class HlsDownloader {
       timeout: const Duration(seconds: 90),
     );
     if (!res.ok) {
-      throw HttpException('分片下载失败 HTTP ${res.statusCode}',
-          uri: Uri.parse(url));
+      throw HttpException('分片下载失败 HTTP ${res.statusCode}', uri: Uri.parse(url));
+    }
+    cancelToken?.throwIfCancelled();
+    final expected = int.tryParse(res.header('content-length'));
+    if (expected != null && expected >= 0 && res.bytes.length != expected) {
+      throw HttpException(
+        '分片长度不完整（${res.bytes.length}/$expected）',
+        uri: Uri.parse(url),
+      );
     }
     return res.bytes;
   }
 
   static bool _isMaster(String text) => text.contains('#EXT-X-STREAM-INF');
+
+  static bool playlistIsEncrypted(String text) {
+    for (final line in text.split(RegExp(r'\r?\n'))) {
+      final trimmed = line.trim();
+      if (!trimmed.startsWith('#EXT-X-KEY:')) continue;
+      final attributes = trimmed.substring('#EXT-X-KEY:'.length);
+      final method = RegExp(
+        r'(?:^|,)\s*METHOD=([^,\s]+)',
+        caseSensitive: false,
+      ).firstMatch(attributes)?.group(1)?.toUpperCase();
+      if (method != null && method != 'NONE') return true;
+    }
+    return false;
+  }
 
   static List<_Variant> _parseVariants(String text, String baseUrl) {
     final lines = text
@@ -175,7 +208,8 @@ class HlsDownloader {
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i];
       if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
-      final bandwidth = int.tryParse(
+      final bandwidth =
+          int.tryParse(
             RegExp(r'BANDWIDTH=(\d+)').firstMatch(line)?.group(1) ?? '',
           ) ??
           0;
@@ -195,7 +229,7 @@ class HlsDownloader {
     String baseUrl, {
     int bandwidth = 0,
   }) {
-    if (text.contains('#EXT-X-KEY') && !text.contains('METHOD=NONE')) {
+    if (playlistIsEncrypted(text)) {
       throw const HttpException('这个 HLS 流是加密的（#EXT-X-KEY），暂不支持');
     }
     final lines = text

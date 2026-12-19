@@ -10,14 +10,12 @@ Flutter 安卓端：粘贴分享链接 → 解析 → 多连接下载。包名 `
 | 小红书 | 笔记详情页 SSR（`window.__INITIAL_STATE__`），短链自动展开 | 游客可用，带 `xsec_token` 更稳 |
 | B站 | view + playurl 接口；DASH（1080P/1080P+/4K，音视频分离，下完用原生 MediaMuxer 合并）+ durl 兜底（720P，单文件），b23.tv 短链自动展开 | 720P 游客可用；1080P 以上需填 `SESSDATA` |
 | X（推特） | syndication 公开接口（token = `((id/1e15)*PI)` 的 36 进制），t.co 短链自动展开 | 免登录；敏感/受限推文取不到 |
-| Pornhub | 播放页 `flashvars` 取直链；2026-10 起站点只发 HLS，自动改走 m3u8 分片拼接 | 免登录，按 IP 限流 |
-| hanime1 | `/watch?v=<id>` 页面里的 3 个 `<source>`（1080/720/480）+ 1 字节 Range 探针 | 免登录，页面无时长字段 |
 | 禁漫天堂 | 移动端 App 接口（签名 + AES 解密 + 图片切片重排），多章本子逐章合并 | 游客可下大部分；官方整本打包接口需登录 |
 
 设置页的「支持的平台」宫格里，已接入的站点右上角有绿点；新增站点只需写一个
 解析器 + 在 `lib/features/parse/parser_registry.dart` 登记一行，首页与下载链路零改动。
 
-剪贴板嗅探**只认上表这 8 个平台**：回到前台时读到链接会先判站点，
+剪贴板嗅探**只认上表这 5 个平台**：回到前台时读到链接会先判站点，
 不属于这些站点的链接（文档、代码仓库、新闻…）既不提示也不回填输入框
 （以前拿「能抠出 URL」当判据，随手复制的网页链接也会弹提示）。
 
@@ -27,10 +25,15 @@ Flutter 安卓端：粘贴分享链接 → 解析 → 多连接下载。包名 `
 
 ## 构建
 
-```bash
+```powershell
+# Windows 本机需同时设置 Flutter 使用的 Android SDK
+$env:ANDROID_HOME = 'F:\path\to\android-sdk'
+$env:ANDROID_SDK_ROOT = 'F:\path\to\android-sdk'
 flutter build apk --release
 # 产物：build/app/outputs/flutter-apk/app-release.apk
 ```
+
+Release 构建需要 `flutter_app/android/key.properties`（或等价的本地签名配置），文件中提供 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`；缺少签名材料时构建会明确失败，避免误发 debug 签名包。
 
 ## 测试与实测脚本
 
@@ -38,8 +41,6 @@ flutter build apk --release
 flutter test                                  # 单元 / 组件测试
 dart run tool/check_douyin.dart [分享链接]     # 抖音解析 + 下载端到端
 dart run tool/check_xhs.dart <分享链接>        # 小红书解析 + 下载端到端
-dart run tool/check_pornhub.dart <作品链接> --proxy 127.0.0.1:7897 # Pornhub（HLS）
-dart run tool/check_hanime1.dart <作品链接> --proxy 127.0.0.1:7897 # hanime1
 dart run tool/check_downloader.dart           # 下载引擎单/多连接一致性
 ```
 
@@ -49,7 +50,7 @@ dart run tool/check_downloader.dart           # 下载引擎单/多连接一致�
 ## 落盘命名
 
 - 单文件：`下载目录/标题.<真实格式>`，扩展名按地址判断（`TaskStore.extensionFor`）。
-- HLS 作品（Pornhub 现况）：`下载目录/标题.ts` —— 分片就是 MPEG-TS，按序拼接即可播放，
+- HLS 作品（m3u8 流）：`下载目录/标题.ts` —— 分片就是 MPEG-TS，按序拼接即可播放，
   项目不引 ffmpeg，所以**不假装是 mp4**（ExoPlayer / VLC 都能播）。
 - 图集：`下载目录/标题_001.jpg`、`标题_002.jpg` … **平铺在下载目录**（不建子文件夹），逐张串行下载。
 - 小红书图片地址的**路径里没有扩展名**，格式只写在尾巴上
@@ -154,28 +155,11 @@ dart run tool/check_downloader.dart           # 下载引擎单/多连接一致�
   解析走纯 HTTP；失败时按提示换链接或填 Cookie。
 - 图文作品只保存静态图，不还原 Live Photo 的视频轨。
 
-## Pornhub / hanime1 两个站点的坑
-
-三者都走纯 HTTP，但拦人的地方不一样，代码里各自留了注释，这里只记结论：
-
-- **Cloudflare（hanime1 / Pornhub 的 HLS CDN）**：同一个 URL、同一组请求头，
-  `HttpClient` 一律 403（页面）或 410（m3u8），换成裸 TLS 按 Chrome 的头顺序手写请求就 200
-  —— `lib/shared/net/browser_http.dart` 就是干这个的，只给这三家用，普通站点继续走 `AppHttp`。
-- **Pornhub 发流方式变了（2026-10）**：`mediaDefinitions` 只剩 HLS，唯一的 mp4
-  `get_media` 端点会回整页 HTML（桌面端同一时刻也拿不到 mp4，已对照验证）。
-  解析器做成「mp4 优先、HLS 兜底」，HLS 交给 `HlsDownloader` 逐片下载 + 按序拼接。
-- **Pornhub 限流**：短时间连续请求后页面「能打开但没 flashvars」，隔几秒重试即可恢复，
-  所以页面与 `get_media` 都做了退避重试。
-- **Pornhub Referer**：CDN 直链不带**作品页** Referer 一律 404，所以 `MediaInfo.referer`
-  由解析器显式带下来，下载与预览都用它（不是站点根域）。
-- **hanime1**：页面没有时长字段，`duration` 留 0、界面显示 `--`，不猜；
-  直链是 `?secure=<签名>,<过期>` 的，解析后搁太久再下会 403，重试要重新解析。
-
 ## 保存位置（两套配置，互不影响）
 
 | 配置 | 键 | 管什么 |
 |---|---|---|
-| 视频 / 图片保存位置 | `download.dir` | 普通视频、图集图片（含 Pornhub / hanime1 的成品） |
+| 视频 / 图片保存位置 | `download.dir` | 普通视频、图集图片 |
 | 漫画保存位置 | `manga.dir` | 禁漫整本的 `.zip`（书架扫描这个目录） |
 
 设置页两行分别显示**当前生效的完整路径**，保存成功后 toast 也报完整路径。
